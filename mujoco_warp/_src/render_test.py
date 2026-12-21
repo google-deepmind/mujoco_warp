@@ -376,6 +376,31 @@ class RenderTest(parameterized.TestCase):
     self.assertNotEqual(np.unique(rgb[0]).shape[0], 1)
     np.testing.assert_array_equal(rgb[0], rgb[1])
 
+  @parameterized.product(backend=_BACKENDS)
+  def test_render_texture_raw_embedded(self, backend: str):
+    """A scene with a raw-embedded texture renders the same image as its eager compile."""
+    # TODO(team): Remove once released MuJoCo includes mjEMBED_RAW.
+    if not hasattr(mujoco.mjtEmbed, "mjEMBED_RAW"):
+      self.skipTest("Requires MuJoCo with mjEMBED_RAW")
+    path = os.path.join(os.path.dirname(test_data.__file__), "mug", "mug.xml")
+    spec = mujoco.MjSpec.from_file(path)
+    spec.textures[0].embed = mujoco.mjtEmbed.mjEMBED_RAW
+    mjm_raw = spec.compile()
+    self.assertGreaterEqual(mjm_raw.tex_adr[0], 0, "tex_adr")
+    self.assertEqual(mjm_raw.tex_width[0], 0, "tex_width")
+    self.assertEqual(mjm_raw.tex_height[0], 0, "tex_height")
+    mjm, mjd, m, d = test_data.fixture("mug/mug.xml")
+    m_raw, d_raw = mjw.put_model(mjm_raw), mjw.put_data(mjm_raw, mjd)
+
+    rgb = []
+    for mjm_i, m_i, d_i in ((mjm, m, d), (mjm_raw, m_raw, d_raw)):
+      rc = mjw.create_render_context(mjm_i, cam_res=(64, 64), render_rgb=True, use_textures=True, backend=backend)
+      mjw.render(m_i, d_i, rc)
+      rgb.append(rc.rgb_data.numpy().copy())
+
+    self.assertNotEqual(np.unique(rgb[0]).shape[0], 1)
+    np.testing.assert_array_equal(rgb[0], rgb[1])
+
   def test_render_graph_capture(self):
     mjm, mjd, m, d = test_data.fixture("humanoid/humanoid.xml")
     rc = mjw.create_render_context(

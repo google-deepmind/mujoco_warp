@@ -266,6 +266,7 @@ class TypesTest(parameterized.TestCase):
       "tex_colorspace",
       "tex_contenttypeadr",
       "tex_data",
+      "tex_datanum",
       "tex_height",
       "tex_nchannel",
       "tex_pathadr",

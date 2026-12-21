@@ -500,6 +500,33 @@ class RenderUtilTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "missing.png"):
       mjw.create_render_context(mjm_missing, cam_res=(16, 16), use_textures=True)
 
+  def test_texture_raw_embedded(self):
+    """A raw-embedded texture uploads the same pixels as its eager compile."""
+    # TODO(team): Remove once released MuJoCo includes mjEMBED_RAW.
+    if not hasattr(mujoco.mjtEmbed, "mjEMBED_RAW"):
+      self.skipTest("Requires MuJoCo with mjEMBED_RAW")
+    path = os.path.join(os.path.dirname(test_data.__file__), "mug", "mug.xml")
+    mjm = mujoco.MjModel.from_xml_path(path)
+    spec = mujoco.MjSpec.from_file(path)
+    spec.textures[0].embed = mujoco.mjtEmbed.mjEMBED_RAW
+    mjm_raw = spec.compile()
+    self.assertGreaterEqual(mjm_raw.tex_adr[0], 0, "tex_adr")
+    self.assertEqual(mjm_raw.tex_width[0], 0, "tex_width")
+    self.assertEqual(mjm_raw.tex_height[0], 0, "tex_height")
+    self.assertGreater(mjm_raw.tex_datanum[0], 0, "tex_datanum")
+
+    np.testing.assert_array_equal(render_util.texture_pixels(mjm_raw, 0), render_util.texture_pixels(mjm, 0))
+    tex, tex_raw = render_util.create_warp_texture(mjm, 0), render_util.create_warp_texture(mjm_raw, 0)
+    self.assertEqual((tex_raw.width, tex_raw.height), (tex.width, tex.height), "texture size")
+    data, data_raw = (np.zeros((tex.height, tex.width, 4), dtype=np.float32) for _ in range(2))
+    tex.copy_to(data)
+    tex_raw.copy_to(data_raw)
+    self.assertGreater(np.count_nonzero(data), 0, "texture data")
+    np.testing.assert_array_equal(data_raw, data)
+
+    rc = mjw.create_render_context(mjm_raw, render_rgb=True, use_textures=True)
+    self.assertEqual(rc.textures.shape, (mjm.ntex,), "textures")
+
   def test_render_context_lighting_flags(self):
     mjm, _, _, _ = test_data.fixture(
       xml="""
