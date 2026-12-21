@@ -28,6 +28,7 @@ from absl.testing import parameterized
 import mujoco_warp as mjw
 from mujoco_warp import ConeType
 from mujoco_warp import DisableBit
+from mujoco_warp import EnableBit
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
 from mujoco_warp._src import io
@@ -48,6 +49,25 @@ def _islands(m, on: bool):
     m.opt.disableflags &= ~int(DisableBit.ISLAND)
   else:
     m.opt.disableflags |= int(DisableBit.ISLAND)
+
+
+def _pool_h(m, d, ctx):
+  """Group (w, i)'s n x n H from its upper tiles in the pool (as island_solver._dof_row)."""
+  H, ntiles, tilebase = (a.numpy() for a in (ctx.H, ctx.ntile, ctx.tilebase))
+  large = island_solver._large_nv(m)
+
+  def block(w, i, n):
+    tile, ntile = island_solver._TILE, ntiles[w, i]
+    if large and n > large:
+      tile = island_solver._large_tile(m, d)
+      ntile = (n + tile - 1) // tile
+    base = tilebase[w, i] * island_solver._TILE**2
+    r, c = np.triu_indices(n)
+    hess = np.zeros((n, n))
+    hess[r, c] = H[w].reshape(-1)[base + tile * tile * ((r // tile) * ntile + c // tile) + tile * (r % tile) + c % tile]
+    return hess + np.triu(hess, 1).T
+
+  return block
 
 
 def _megakernel_groups():
@@ -142,8 +162,11 @@ def _sleep_chains(equality: str) -> str:
   """
 
 
-def _fixture(dense: bool = True, merge: bool = True, cone: int = ConeType.PYRAMIDAL):
-  """Islands of every kind: single boxes, stacks (every factorization), a weld, an arm, a chain."""
+def _fixture(dense: bool = True, merge: bool = True, cone: int = ConeType.PYRAMIDAL, sleep: bool = False):
+  """Islands of every kind: single boxes, stacks (every factorization), a weld, an arm, a chain.
+
+  sleep: with sleep enabled and the 12-box stack's top box asleep, its contact in the stack's rows.
+  """
   # the chain (18 DOFs) is a group wider than a tile; the arm's first hinge is past its limit
   mjm, mjd, m, _ = test_data.fixture(
     xml="""
@@ -185,8 +208,11 @@ def _fixture(dense: bool = True, merge: bool = True, cone: int = ConeType.PYRAMI
       <equality><weld body1="w0" body2="w1"/></equality>
     </mujoco>
     """,
-    overrides={"opt.cone": cone},
+    overrides={"opt.cone": cone, **({"opt.enableflags": int(EnableBit.SLEEP)} if sleep else {})},
   )
+  if sleep:
+    top = mjm.body_treeid[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "t11")]
+    mjd.tree_asleep[top] = top
   # the first single box slides (its contacts have a velocity); the second welded box spins (the
   # weld loads every DOF of the pair)
   mjd.qvel[20] = 1.0
@@ -477,7 +503,8 @@ class IslandSolverTest(parameterized.TestCase):
     mujoco.mj_fullM(mjm, mjd, M)
     J = _dense_J(d)
     D = d.efc.D.numpy()[0]
-    H, row2dof = ctx.H.numpy()[0], ctx.row2dof.numpy()[0]
+    row2dof = ctx.row2dof.numpy()[0]
+    block = _pool_h(m, d, ctx)
     row_quad = ctx.row_quad.numpy()[0]
     iefc2efc = d.map_iefc2efc.numpy()[0]
     g = island.group_buffers(m, d)
@@ -489,7 +516,7 @@ class IslandSolverTest(parameterized.TestCase):
     for i in range(g.ngroup.numpy()[0]):
       # groups with dense rows (single trees) and sparse ones alike: a block of the pool
       ndense += width[i] > 0
-      c, tilebase, vbase = ctx.ntile.numpy()[0, i], ctx.tilebase.numpy()[0, i], ctx.vbase.numpy()[0, i]
+      c, vbase = ctx.ntile.numpy()[0, i], ctx.vbase.numpy()[0, i]
       ntiles.append(c)
       dofs = row2dof[vbase : vbase + island_nv[i]]
       rows = range(island_iefcadr[i], island_iefcadr[i] + island_nefc[i])
@@ -500,11 +527,7 @@ class IslandSolverTest(parameterized.TestCase):
         if row_quad[r]:
           Jr = J[iefc2efc[r], dofs]
           Hi += D[iefc2efc[r]] * np.outer(Jr, Jr)
-      for a in range(len(dofs)):
-        for b in range(a, len(dofs)):
-          T = island_solver._TILE
-          entry = H[T * (tilebase + (a // T) * c + b // T) + a % T, b % T]
-          np.testing.assert_allclose(entry, Hi[a, b], rtol=1e-4, atol=1e-4, err_msg=f"group {i} ({a}, {b})")
+      np.testing.assert_allclose(block(0, i, len(dofs)), Hi, rtol=1e-4, atol=1e-4, err_msg=f"group {i}")
     # a block over one tile per side
     self.assertGreater(max(ntiles), 1)
     # H holds the rows that are quadratic at the end
@@ -546,7 +569,8 @@ class IslandSolverTest(parameterized.TestCase):
     _prefill(d)
     ctx = island_solver.solve(m, d)
     g = island.group_buffers(m, d)
-    H, U, niter = ctx.H.numpy(), ctx.U.numpy(), ctx.niter.numpy()
+    U, niter = ctx.U.numpy(), ctx.niter.numpy()
+    block = _pool_h(m, d, ctx)
     nblocked = 0
     for w in range(d.nworld):
       for i in range(g.ngroup.numpy()[w]):
@@ -556,19 +580,17 @@ class IslandSolverTest(parameterized.TestCase):
         nblocked += 1
         # U packs the group's factor row-major; H keeps its upper tiles in the pool
         tile = island_solver._TILE
-        ntile, tilebase = ctx.ntile.numpy()[w, i], ctx.tilebase.numpy()[w, i]
-        size = ntile * tile
-        factor = np.triu(U[w].reshape(-1)[tilebase * tile * tile :][: size * size].reshape(size, size)[:n, :n])
-        r, c = np.triu_indices(n)
-        hess = np.zeros((n, n))
-        hess[r, c] = H[w, tile * (tilebase + (r // tile) * ntile + c // tile) + r % tile, c % tile]
-        hess = hess + np.triu(hess, 1).T
+        size = ctx.ntile.numpy()[w, i] * tile
+        factor = np.triu(
+          U[w].reshape(-1)[ctx.tilebase.numpy()[w, i] * tile * tile :][: size * size].reshape(size, size)[:n, :n]
+        )
+        hess = block(w, i, n)
         np.testing.assert_allclose(factor.T @ factor, hess, atol=1e-5 * np.abs(hess).max(), err_msg=f"world {w}")
     self.assertGreater(nblocked, 0)
     self.assertGreater(niter.max(), 1)
 
-  def test_blocked_cone_leaves(self):
-    """A blocked group whose cone contact leaves the cone is factored again without it."""
+  def test_large_cone_leaves(self):
+    """A large group whose cone contact leaves the cone is factored again without it."""
     # a body of 50 DOFs slides slowly on the plane; gravity lifts it off
     mjm, mjd, m, _ = test_data.fixture(
       xml="""
@@ -607,17 +629,12 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertGreater(n, island_solver._ONE_TILE_NV)
     self.assertGreater(ctx.niter.numpy()[0, group], 1)
     self.assertNotIn(mujoco.mjtConstraintState.mjCNSTRSTATE_CONE, d.efc.state.numpy()[0, : d.nefc.numpy()[0]])
+    # the last direction solves H, without the cone contact's curvature
+    hess = _pool_h(m, d, ctx)(0, group, n)
+    rows = slice(ctx.vbase.numpy()[0, group], ctx.vbase.numpy()[0, group] + n)
+    grad, search = ctx.grad.numpy()[0, rows, 0], ctx.search.numpy()[0, rows, 0]
+    np.testing.assert_allclose(hess @ search, -grad, atol=1e-3 * np.abs(grad).max())
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-4, atol=1e-3)
-    # the factor is that of H, which never holds cone contacts
-    tile = island_solver._TILE
-    ntile, tilebase = ctx.ntile.numpy()[0, group], ctx.tilebase.numpy()[0, group]
-    size = ntile * tile
-    factor = np.triu(ctx.U.numpy()[0].reshape(-1)[tilebase * tile * tile :][: size * size].reshape(size, size)[:n, :n])
-    r, c = np.triu_indices(n)
-    hess = np.zeros((n, n))
-    hess[r, c] = ctx.H.numpy()[0, tile * (tilebase + (r // tile) * ntile + c // tile) + r % tile, c % tile]
-    hess = hess + np.triu(hess, 1).T
-    np.testing.assert_allclose(factor.T @ factor, hess, atol=1e-5 * np.abs(hess).max())
 
   def test_gradient_scale(self):
     """The stored gradient times grad_scale is the gradient at the final point.
@@ -1235,6 +1252,31 @@ class IslandSolverTest(parameterized.TestCase):
     # a stiff chain: both solves stop at the tolerance
     np.testing.assert_allclose(qacc[1], qacc[0], rtol=1e-3, atol=1e-3 * np.abs(qacc[0]).max())
 
+  @parameterized.parameters(True, False)
+  def test_max_nv(self, conditional):
+    """Without conditional graph nodes, models of more than MAX_NV DOFs keep the world solver."""
+    self.enterContext(mock.patch.object(island, "MAX_NV", 48))
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <geom type="plane" size="10 10 .1"/>
+          <replicate count="9" offset="1 0 0">
+            <body pos="0 0 .099">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    m.opt.graph_conditional = conditional
+    self.assertEqual(island.island_rows(m), conditional)
+    mjw.forward(m, d)
+    self.assertEqual(d.island_order, conditional)
+
   def test_put_data_rows(self):
     """put_data loads MuJoCo's rows, in type order: the world solver solves them."""
     self.enterContext(mock.patch.object(island, "MIN_NV", 0))
@@ -1484,9 +1526,9 @@ class IslandSolverTest(parameterized.TestCase):
       ):
         mjw.forward(m, d)
       results.append((d.qacc.numpy(), d.qfrc_constraint.numpy()))
-    # groups of one tile, of one tile of up to 48 DOFs, and blocked ones
+    # groups of one tile, of one tile of up to 48 DOFs, and blocked ones (elliptic: large ones)
     group_count = contexts[-1].group_count.numpy()
-    self.assertTrue((group_count[1:4] > 0).all())
+    self.assertTrue((group_count[[1, 2, 4 if cone == ConeType.ELLIPTIC else 3]] > 0).all())
     self.assertGreater(d.solver_niter.numpy().max(), 2)
     if cone == ConeType.ELLIPTIC:
       # contacts in the cone's middle zone in groups of every kind: (dense rows, list)
@@ -1831,6 +1873,103 @@ class IslandSolverTest(parameterized.TestCase):
       finite = np.isfinite(x0)
       np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-3 * np.abs(x0[finite]).max(), err_msg=name)
 
+  @parameterized.named_parameters(
+    dict(testcase_name="pyramidal", capture=False, conditional=True, multiblock=True, cone=ConeType.PYRAMIDAL, sleep=False),
+    dict(
+      testcase_name="pyramidal_capture", capture=True, conditional=True, multiblock=True, cone=ConeType.PYRAMIDAL, sleep=False
+    ),
+    dict(
+      testcase_name="pyramidal_one_block",
+      capture=False,
+      conditional=True,
+      multiblock=False,
+      cone=ConeType.PYRAMIDAL,
+      sleep=False,
+    ),
+    dict(testcase_name="elliptic", capture=False, conditional=True, multiblock=True, cone=ConeType.ELLIPTIC, sleep=False),
+    dict(
+      testcase_name="elliptic_capture_one_block",
+      capture=True,
+      conditional=True,
+      multiblock=False,
+      cone=ConeType.ELLIPTIC,
+      sleep=False,
+    ),
+    dict(
+      testcase_name="elliptic_capture_no_conditional",
+      capture=True,
+      conditional=False,
+      multiblock=True,
+      cone=ConeType.ELLIPTIC,
+      sleep=False,
+    ),
+    dict(
+      testcase_name="pyramidal_sleep", capture=False, conditional=True, multiblock=True, cone=ConeType.PYRAMIDAL, sleep=True
+    ),
+    dict(testcase_name="elliptic_sleep", capture=False, conditional=True, multiblock=True, cone=ConeType.ELLIPTIC, sleep=True),
+  )
+  def test_large_groups(self, capture, conditional, multiblock, cone, sleep):
+    """Large groups, solved as the world solver solves a world, solve as in their block.
+
+    Elliptic groups of more than one tile are always large: they solve as the world solver does.
+    Without conditional graph nodes no group is large: the megakernel factors them blocked.
+    """
+    if not multiblock:
+      # a block per group, as the world solver's for many worlds
+      self.enterContext(mock.patch.object(solver, "_CHOLESKY_MULTIBLOCK_MAX_NWORLD", 0))
+    elliptic = cone == ConeType.ELLIPTIC
+    mjm, mjd, m, _ = _fixture(cone=cone, sleep=sleep)
+    qpos, qvel = _world_states(mjm, mjd)
+    m.opt.graph_conditional = conditional
+    rng = np.random.default_rng(0)
+    rhs = rng.standard_normal((4, mjm.nv))
+    results = []
+    for large in (True, False):
+      with contextlib.ExitStack() as stack:
+        if large:
+          # the 54 and 72 DOF stacks are large (pyramidal: below their size)
+          stack.enter_context(mock.patch.object(island_solver, "_LARGE_NV", 50))
+        elif elliptic:
+          m.opt.disableflags |= int(mjw.DisableBit.ISLAND)
+        else:
+          stack.enter_context(mock.patch.object(island_solver, "_large_nv", return_value=0))
+        d = mjw.put_data(mjm, mjd, nworld=4, njmax=1024)
+        d.qpos.assign(qpos)
+        d.qvel.assign(qvel)
+        d.qacc_warmstart.zero_()
+        for out in (d.qacc, d.qfrc_constraint):
+          out.fill_(wp.inf)
+        if capture:
+          with wp.ScopedCapture() as cap:
+            mjw.forward(m, d)
+          wp.capture_launch(cap.graph)
+        else:
+          mjw.forward(m, d)
+        result = [d.qacc.numpy().copy(), d.qfrc_constraint.numpy().copy(), d.solver_niter.numpy().copy()]
+        if not capture:
+          # the Hessian solve of another right-hand side (solve_hessian) takes the same path
+          ctx = solver.create_solver_context(m, d)
+          solver.init_context(m, d, ctx, grad=True)
+          grad = np.zeros(ctx.grad.shape)
+          grad[:, : mjm.nv] = rhs
+          ctx.grad.assign(grad)
+          ctx.search.fill_(wp.inf)
+          solver.solve_hessian(m, d, ctx)
+          result.append(ctx.search.numpy()[:, : mjm.nv].copy())
+        if not (elliptic and not large):
+          # the solve again, for its lists (4: large groups)
+          group_count = island_solver.solve(m, d).group_count.numpy()
+          self.assertEqual(group_count[4] > 0, large and conditional)
+        results.append(result)
+        m.opt.disableflags &= ~int(mjw.DisableBit.ISLAND)
+    self.assertGreater(results[0][2].max(), 2)
+    # the world solver's iterations are the slowest island's; its sums are in another order
+    tol = 1e-3 if elliptic else 1e-4
+    if not elliptic:
+      np.testing.assert_array_equal(results[0][2], results[1][2])
+    for x0, x1 in zip(results[1][:2] + results[1][3:], results[0][:2] + results[0][3:]):
+      np.testing.assert_allclose(x1, x0, rtol=tol, atol=tol * np.abs(x0).max())
+
   @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)
   def test_worlds(self, cone):
     """Worlds in different states solve as each does alone."""
@@ -1904,31 +2043,6 @@ class IslandSolverTest(parameterized.TestCase):
       results.append(d.qacc.numpy()[0])
     # the same solve up to the order of atomic sums
     np.testing.assert_allclose(results[0], results[1], rtol=1e-5, atol=1e-6)
-
-  @parameterized.parameters((53, False), (53, True), (54, False))
-  def test_max_nv(self, max_nv, sleep):
-    """Models of more than island.MAX_NV DOFs keep the world solver, sleeping or not."""
-    self.enterContext(mock.patch.object(island, "MAX_NV", max_nv))
-    option = '<option jacobian="sparse"><flag sleep="enable"/></option>' if sleep else '<option jacobian="sparse"/>'
-    _, _, m, d = test_data.fixture(
-      xml=f"""
-      <mujoco>
-        {option}
-        <worldbody>
-          <geom type="plane" size="10 10 .1"/>
-          <replicate count="9" offset="1 0 0">
-            <body pos="0 0 .099"><freejoint/><geom type="box" size=".1 .1 .1"/></body>
-          </replicate>
-        </worldbody>
-      </mujoco>
-      """
-    )
-    islands = m.nv <= max_nv
-    self.assertEqual(island.island_rows(m), islands)
-    # make_data and put_data allocate the island buffers only for models that take island rows
-    self.assertEqual(d.island_groups.group_nv.shape[0] > 0, islands)
-    mjw.forward(m, d)
-    self.assertEqual(d.island_order, islands)
 
   def test_dense_rows_budget(self):
     """Dense rows leave room for the rows staying sparse: no overflow where all-sparse rows fit."""

@@ -2967,7 +2967,7 @@ class IslandContext:
   row2dof: array("nworld", "*", int)
   dof2row: array("nworld", "*", int)
   dof_poolrow: array("nworld", "*", int)
-  dof_local: array("nworld", "*", int)
+  dof_poolcol: array("nworld", "*", int)
   # DOFs in tile-aligned island rows (padding is zero)
   qacc: array("nworld", "*", float)
   Ma: array("nworld", "*", float)
@@ -3006,9 +3006,10 @@ class IslandContext:
   # the search direction is unchanged: the group is done or stable (as the world solver's)
   search_unchanged: array("nworld", "*", bool)
   grad_scale: array("nworld", "*", float)
-  # compacted lists of (world * ntree + group), see _group_layout
-  group_count: array(4, int)
-  group_list: array(4, "*", int)
+  # compacted lists of (world * ntree + group), see _group_layout: 0 all, 1 and 2 one tile, 3
+  # blocked, 4 large (solved as the world solver solves a world)
+  group_count: array(5, int)
+  group_list: array(5, "*", int)
   # all False: the initial J'DJ of every world
   world_done: array("nworld", bool)
 
@@ -3426,8 +3427,8 @@ class SolverContext:
   cone_coef: Optional[wp.array] = None
   cone_weight: Optional[wp.array] = None
   cone_base: Optional[wp.array] = None
-  # sparse elliptic Newton: first rows of the contacts in the cone's middle zone per world, where
-  # ctx.h is the incremental base Hessian without their curvature (None otherwise)
+  # sparse elliptic Newton where ctx.h is the incremental base Hessian without the curvature of the
+  # contacts in the cone's middle zone (None otherwise); up to one tile it lists their first rows
   cone_ids: Optional[wp.array] = None
   # only allocated when the sparse-tile pattern is detected from the values of H
   h_tile_nz: Optional[wp.array3d[int]] = None

@@ -1623,8 +1623,8 @@ _MERGE = True
 MERGE_NV = 32
 # models of up to MIN_NV DOFs are the world solver's problem: it factors their Hessian as one tile
 MIN_NV = types.H_ONE_TILE_MAX
-# models of more DOFs keep the world solver: an island of hundreds of DOFs is solved by one block,
-# far slower than the world solver's factorization over many blocks
+# without conditional graph nodes, models of more DOFs keep the world solver: their islands are
+# factored in one block (see island_solver._large_nv)
 MAX_NV = 256
 
 
@@ -2333,10 +2333,12 @@ def island_layout(
 def island_rows(m: types.Model) -> bool:
   """Whether rows are built in island order for the island solver (unless mjDSBL_ISLAND).
 
-  Sleep solves the awake islands of models of up to MAX_NV DOFs; otherwise the world solver holds
-  the sleeping DOFs.
+  Sleep solves the awake islands of models the island solver takes; otherwise the world solver
+  holds the sleeping DOFs.
   """
-  if m.opt.disableflags & types.DisableBit.ISLAND or m.ntree == 0 or m.nv > MAX_NV:
+  if m.opt.disableflags & types.DisableBit.ISLAND or m.ntree == 0:
+    return False
+  if m.nv > MAX_NV and not m.opt.graph_conditional:
     return False
   sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
   if not sleep and (m.nv <= MIN_NV or m.ntree <= 1):

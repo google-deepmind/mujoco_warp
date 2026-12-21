@@ -20,11 +20,14 @@ DOFs are gathered into tile-aligned rows, and its inertia and Hessian are dense 
 _TILE x _TILE tiles in a per-world pool, solved by a block of the group megakernels. Where
 _onchip_groups allows, groups of up to _ONE_TILE_NV DOFs (with elliptic cones those with dense
 rows) are instead solved from the Jacobian by solver.solve_megakernel_onchip, in registers and
-shared memory. Every island is solved with
-its own step size and convergence test, as MuJoCo's island solver does. Kernels run over the work
-that exists: rows, DOFs, islands and the tile pairs of each island's Hessian.
+shared memory. The groups of more DOFs than the world solver's megakernel takes (_large_nv) are
+solved as the world solver solves a world: a launch per phase, its kernels taking the groups as
+problems (solver.PoolProblems). Every island is solved with its own step size and convergence
+test, as MuJoCo's island solver does. Kernels run over the work that exists: rows, DOFs, islands
+and the tile pairs of each island's Hessian.
 """
 
+import dataclasses
 import functools
 from typing import Any
 
@@ -32,11 +35,13 @@ import warp as wp
 
 from mujoco_warp._src import island
 from mujoco_warp._src import smooth
+from mujoco_warp._src import solver
 from mujoco_warp._src import support
 from mujoco_warp._src import types
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_factorize_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_newton_tile_func
+from mujoco_warp._src.block_cholesky import ctz64
 from mujoco_warp._src.block_cholesky import solve_search_sums
 from mujoco_warp._src.solver import JTDAJ_THREADS_PER_GROUP
 from mujoco_warp._src.solver import MEGAKERNEL_STAGE_ROWS
@@ -69,6 +74,9 @@ _TILE = 32
 # groups up to this many DOFs (two pool tiles per side) are factored as one tile, larger ones
 # blocked, as the world solver factors its H
 _ONE_TILE_NV = types.H_ONE_TILE_MAX
+# pyramidal groups of more DOFs are solved as the world solver solves a world of more DOFs: a launch
+# per phase, sparse tiles over several blocks (elliptic ones above _ONE_TILE_NV, see _large_nv)
+_LARGE_NV = types.SPARSE_BLOCK_CHOLESKY_DIM
 
 
 def _island_pool_size(nv: int, ntree: int, tile: int) -> tuple[int, int]:
@@ -125,9 +133,24 @@ def _blocked(ndof: int) -> bool:
 
 
 @wp.func
-def _ntile(ndof: int) -> int:
-  """Pool tiles per side; groups factored blocked have a row more (the augmented Cholesky's)."""
-  return wp.where(_blocked(ndof), (ndof + _TILE) // _TILE, (ndof + _TILE - 1) // _TILE)
+def _ntile(ndof: int, large: int) -> int:
+  """Pool tiles per side; groups factored blocked have a row more (the augmented Cholesky's).
+
+  Not large groups (more than large DOFs, large 0: none): they are factored as the world's H.
+  """
+  augmented = _blocked(ndof) and not (large > 0 and ndof > large)
+  return wp.where(augmented, (ndof + _TILE) // _TILE, (ndof + _TILE - 1) // _TILE)
+
+
+def _megakernel_blocked_rows(m: types.Model) -> int:
+  """_blocked_rows of the groups the megakernel factors blocked: up to _large_nv DOFs, 0 for none.
+
+  Elliptic groups of more than one tile are large.
+  """
+  large = _large_nv(m)
+  if m.nv <= _ONE_TILE_NV or (large and m.opt.cone == types.ConeType.ELLIPTIC):
+    return 0
+  return _blocked_rows(min(m.nv, large) if large else m.nv)
 
 
 def _blocked_rows(nv: int) -> int:
@@ -136,34 +159,41 @@ def _blocked_rows(nv: int) -> int:
 
 
 @wp.func
-def _group_rows(ntile: int, ndof: int, blocked_rows: int) -> int:
-  # groups factored blocked: the blocked Cholesky's static vector size
-  return wp.where(ntile > 0 and _blocked(ndof), blocked_rows, ntile * _TILE)
+def _group_rows(ntile: int, ndof: int, blocked_rows: int, large_rows: int, large: int) -> int:
+  # groups factored blocked: the blocked Cholesky's static vector size; large groups the world
+  # solver's (more than large DOFs, large 0: none)
+  rows = wp.where(ntile > 0 and _blocked(ndof), blocked_rows, ntile * _TILE)
+  return wp.where(large > 0 and ndof > large, large_rows, rows)
 
 
 @wp.func
-def _list_class(ntile: int, ndof: int) -> int:
-  """A listed group's list besides list 0: 1, 2 (one tile of that many tiles) or 3 (blocked)."""
-  return wp.where(ntile > 0 and _blocked(ndof), 3, ntile)
+def _list_class(ntile: int, ndof: int, large: int) -> int:
+  """A listed group's list besides list 0: 1, 2 (one tile of so many tiles), 3 (blocked) or 4.
+
+  List 4: blocked groups of more than large DOFs (large 0: none), factored over several blocks.
+  """
+  c = wp.where(ntile > 0 and _blocked(ndof), 3, ntile)
+  return wp.where(c == 3 and large > 0 and ndof > large, 4, c)
 
 
 @wp.func
-def _in_lists_12(ntile: int, ndof: int) -> int:
+def _in_lists_12(ntile: int, ndof: int, large: int) -> int:
   # lists 1 and 2 counted in 16-bit fields (of a chunk of at most island.SCAN_CHUNK groups)
-  c = _list_class(ntile, ndof)
+  c = _list_class(ntile, ndof, large)
   return wp.where(c == 1, 1, wp.where(c == 2, 1 << 16, 0))
 
 
 @wp.func
-def _in_list_3(ntile: int, ndof: int) -> int:
-  return int(_list_class(ntile, ndof) == 3)
+def _in_lists_34(ntile: int, ndof: int, large: int) -> int:
+  c = _list_class(ntile, ndof, large)
+  return wp.where(c == 3, 1, wp.where(c == 4, 1 << 16, 0))
 
 
 @cache_kernel
-def _group_layout(ntree: int, blocked_rows: int, chunk: int, onchip: int = 0):
+def _group_layout(ntree: int, blocked_rows: int, chunk: int, onchip: int = 0, large: int = 0, large_rows: int = 0):
   # onchip: the groups solved on-chip (see _onchip_groups) are done for the megakernels and for
-  # the kernels of their rows. With _ONCHIP_ALL a world without blocked groups also skips H's
-  # assembly; in a world with one, the other groups' DOFs have no pool row (_dofs), and the
+  # the kernels of their rows. With _ONCHIP_ALL a world without blocked or large groups also skips
+  # H's assembly; in a world with one, the other groups' DOFs have no pool row (_dofs), and the
   # assembly skips their entries.
   ONCHIP = onchip
   # a chunk of trees or groups at a time in shared memory: larger models take more passes
@@ -235,7 +265,7 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int, onchip: int = 0):
           alpha_out[worldid, g] = 0.0
           improvement_out[worldid, g] = 0.0
           ndof = group_nv_in[worldid, g]
-          ntile = _ntile(ndof)
+          ntile = _ntile(ndof, wp.static(large))
           if wp.static(ONCHIP == _ONCHIP_ALL):
             done = not _blocked(ndof)
           elif wp.static(ONCHIP == _ONCHIP_DENSE):
@@ -275,57 +305,72 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int, onchip: int = 0):
     n1 = int(0)
     n2 = int(0)
     n3 = int(0)
+    n4 = int(0)
     for gc in range(NCH):
       tiles = wp.tile_load(ntile_out[worldid], shape=K, offset=gc * K)
       nvs = wp.tile_load(group_nv_in[worldid], shape=K, offset=gc * K)
-      n12 = wp.tile_sum(wp.tile_map(_in_lists_12, tiles, nvs))[0]
+      larges = wp.tile_full(K, wp.static(large), dtype=int)
+      n12 = wp.tile_sum(wp.tile_map(_in_lists_12, tiles, nvs, larges))[0]
       n1 += n12 & 0xFFFF
       n2 += n12 >> 16
-      n3 += wp.tile_sum(wp.tile_map(_in_list_3, tiles, nvs))[0]
-    # list 0: all; lists 1, 2: factored as one tile; 3: blocked (one lane: a CPU block is a thread)
+      n34 = wp.tile_sum(wp.tile_map(_in_lists_34, tiles, nvs, larges))[0]
+      n3 += n34 & 0xFFFF
+      n4 += n34 >> 16
+    # list 0: all; lists 1, 2: factored as one tile; 3: blocked; 4: large (one lane: a CPU block
+    # is a thread)
     start = wp.vec4i(0)
+    start4 = int(0)
     if lane == 0:
-      count = wp.vec4i(n1 + n2 + n3, n1, n2, n3)
+      count = wp.vec4i(n1 + n2 + n3 + n4, n1, n2, n3)
       for k in range(4):
         if count[k] > 0:
           start[k] = wp.atomic_add(group_count_out, k, count[k])  # kernel_analyzer: ignore[atomic]
-    base = wp.tile_zeros(shape=(4,), dtype=int, storage="shared")
+      if n4 > 0:
+        start4 = wp.atomic_add(group_count_out, 4, n4)  # kernel_analyzer: ignore[atomic]
+    base = wp.tile_zeros(shape=(5,), dtype=int, storage="shared")
     for k in range(4):
       wp.tile_scatter_add(base, k, start[k], lane == 0)
+    wp.tile_scatter_add(base, 4, start4, lane == 0)
     tile_sync()
     off12 = wp.tile_zeros(shape=(K,), dtype=int, storage="shared")
-    off3 = wp.tile_zeros(shape=(K,), dtype=int, storage="shared")
+    off34 = wp.tile_zeros(shape=(K,), dtype=int, storage="shared")
     c1 = int(0)
     c2 = int(0)
     c3 = int(0)
+    c4 = int(0)
     tilebase = int(0)
     nrow = int(0)
     for gc in range(NCH):
       g0 = gc * K
       tiles = wp.tile_load(ntile_out[worldid], shape=K, offset=g0)
       nvs = wp.tile_load(group_nv_in[worldid], shape=K, offset=g0)
-      flags12 = wp.tile_map(_in_lists_12, tiles, nvs)
-      flags3 = wp.tile_map(_in_list_3, tiles, nvs)
+      larges = wp.tile_full(K, wp.static(large), dtype=int)
+      flags12 = wp.tile_map(_in_lists_12, tiles, nvs, larges)
+      flags34 = wp.tile_map(_in_lists_34, tiles, nvs, larges)
       wp.tile_assign(off12, wp.tile_scan_exclusive(flags12))
-      wp.tile_assign(off3, wp.tile_scan_exclusive(flags3))
+      wp.tile_assign(off34, wp.tile_scan_exclusive(flags34))
       tile_sync()
       for k in range(lane, wp.min(K, ngroup - g0), lanes):
         g = g0 + k
         ntile = ntile_out[worldid, g]
         if ntile > 0:
-          c = _list_class(ntile, group_nv_in[worldid, g])
+          c = _list_class(ntile, group_nv_in[worldid, g], wp.static(large))
           o12 = off12[k]
+          o34 = off34[k]
           o1 = c1 + (o12 & 0xFFFF)
           o2 = c2 + (o12 >> 16)
-          o3 = c3 + off3[k]
-          oc = wp.where(c == 1, o1, wp.where(c == 2, o2, o3))
+          o3 = c3 + (o34 & 0xFFFF)
+          o4 = c4 + (o34 >> 16)
+          oc = wp.where(c == 1, o1, wp.where(c == 2, o2, wp.where(c == 3, o3, o4)))
           packed = worldid * ntree + g
-          group_list_out[0, base[0] + o1 + o2 + o3] = packed
+          group_list_out[0, base[0] + o1 + o2 + o3 + o4] = packed
           group_list_out[c, base[c] + oc] = packed
       n12 = wp.tile_sum(flags12)[0]
       c1 += n12 & 0xFFFF
       c2 += n12 >> 16
-      c3 += wp.tile_sum(flags3)[0]
+      n34 = wp.tile_sum(flags34)[0]
+      c3 += n34 & 0xFFFF
+      c4 += n34 >> 16
       sizes = wp.tile_map(wp.mul, tiles, tiles)
       wp.tile_store(
         tilebase_out[worldid],
@@ -335,7 +380,14 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int, onchip: int = 0):
       tilebase += wp.tile_sum(sizes)[0]
       # blocked_rows as a tile, not captured by a nested func: the kernel cache does not hash
       # captures of functions passed to tile_map
-      rows = wp.tile_map(_group_rows, tiles, nvs, wp.tile_full(K, wp.static(blocked_rows), dtype=int))
+      rows = wp.tile_map(
+        _group_rows,
+        tiles,
+        nvs,
+        wp.tile_full(K, wp.static(blocked_rows), dtype=int),
+        wp.tile_full(K, wp.static(large_rows), dtype=int),
+        wp.tile_full(K, wp.static(large), dtype=int),
+      )
       wp.tile_store(
         vbase_out[worldid], wp.tile_map(wp.add, wp.tile_scan_exclusive(rows), wp.tile_full(K, nrow, dtype=int)), offset=g0
       )
@@ -343,7 +395,7 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int, onchip: int = 0):
       tile_sync()
     if lane == 0:
       # (the flag skips a world's rows in H's assembly)
-      world_done_out[worldid] = wp.static(ONCHIP == _ONCHIP_ALL) and n3 == 0
+      world_done_out[worldid] = wp.static(ONCHIP == _ONCHIP_ALL) and n3 == 0 and n4 == 0
       # the row of the DOFs outside the groups (see _dofs)
       iqacc_out[worldid, iqacc_out.shape[1] - 1] = 0.0
       search_out[worldid, iqacc_out.shape[1] - 1, 0] = 0.0
@@ -512,6 +564,7 @@ def _pool_seed(
   # In:
   nblock: int,
   glist: int,
+  large: int,
   group_count_in: wp.array[int],
   group_list_in: wp.array2d[int],
   row2dof_in: wp.array2d[int],
@@ -525,7 +578,8 @@ def _pool_seed(
   """Each group's block of M in the H pool, with quadratic DOF friction rows' D on the diagonal.
 
   The groups of list glist: all of them, or the blocked ones where every other one is solved
-  on-chip.
+  on-chip. Not the large groups (more than large DOFs): _seed_large seeds them as the world solver
+  does.
 
   DOF friction rows have no JTDAJ block (as in _update_gradient_init_h_sparse).
   """
@@ -539,6 +593,8 @@ def _pool_seed(
       continue
     n = island_nv_in[worldid, g]
     ntile = ntile_in[worldid, g]
+    if _list_class(ntile, n, large) == 4:
+      continue
     tilebase = tilebase_in[worldid, g]
     vbase = vbase_in[worldid, g]
     if ntile == 1:
@@ -1145,35 +1201,47 @@ def _dof_row(
   tilebase_in: wp.array2d[int],
   ntile_in: wp.array2d[int],
   vbase_in: wp.array2d[int],
+  group_nv_in: wp.array2d[int],
+  large: int,
+  large_tile: int,
   nrow: int,
   in_pool: bool,
   # Out:
   row2dof_out: wp.array2d[int],
   dof2row_out: wp.array2d[int],
   dof_poolrow_out: wp.array2d[int],
-  dof_local_out: wp.array2d[int],
+  dof_poolcol_out: wp.array2d[int],
 ) -> int:
-  """A DOF's aligned row (-1 outside the awake groups), pool row (first tile column) and index.
+  """A DOF's aligned row (-1 outside the awake groups) and its parts of H's entries in the pool.
 
+  H's entry (a, b), a <= b, of a group is pool float poolrow[a] + poolcol[b]: tiles of _TILE, those
+  of large groups (more than large DOFs) of large_tile, as the world solver's (m.M_tile_size).
   in_pool: the DOF's group has its H in the pool; else the pool row stays -1, and the sparse H
   assembly skips the group's entries.
   """
   row = int(-1)
   poolrow = int(-1)
-  local = int(-1)
+  col = int(-1)
   if g >= 0:
     ntile = ntile_in[worldid, g]
     if ntile > 0:
       local = map_dof2idof_in[worldid, dofid] - group_idofadr_in[worldid, g]
       row = vbase_in[worldid, g] + local
+      T = _TILE
+      if large > 0:
+        ndof = group_nv_in[worldid, g]
+        if ndof > large:
+          T = large_tile
+          ntile = (ndof + T - 1) // T
+      col = T * T * (local // T) + local % T
       if in_pool:
-        poolrow = _TILE * (tilebase_in[worldid, g] + (local // _TILE) * ntile) + local % _TILE
+        poolrow = _TILE * _TILE * tilebase_in[worldid, g] + T * T * (local // T) * ntile + T * (local % T)
       row2dof_out[worldid, row] = dofid
   # a row of a group can have nonzeros on a sleeping tree's DOFs, which are in no group: they map
   # to the last row, where the start point and the search stay zero
   dof2row_out[worldid, dofid] = wp.where(row >= 0, row, nrow - 1)
   dof_poolrow_out[worldid, dofid] = poolrow
-  dof_local_out[worldid, dofid] = local
+  dof_poolcol_out[worldid, dofid] = col
   return row
 
 
@@ -1195,6 +1263,8 @@ def _dofs(
   tilebase_in: wp.array2d[int],
   ntile_in: wp.array2d[int],
   vbase_in: wp.array2d[int],
+  large: int,
+  large_tile: int,
   onchip: bool,
   # Data out:
   qacc_out: wp.array2d[float],
@@ -1204,7 +1274,7 @@ def _dofs(
   row2dof_out: wp.array2d[int],
   dof2row_out: wp.array2d[int],
   dof_poolrow_out: wp.array2d[int],
-  dof_local_out: wp.array2d[int],
+  dof_poolcol_out: wp.array2d[int],
   iqacc_out: wp.array2d[float],
   iqfrc_smooth_out: wp.array2d[float],
   iMa_out: wp.array2d[float],
@@ -1229,12 +1299,15 @@ def _dofs(
     tilebase_in,
     ntile_in,
     vbase_in,
+    group_nv_in,
+    large,
+    large_tile,
     iqacc_out.shape[1],
     in_pool,
     row2dof_out,
     dof2row_out,
     dof_poolrow_out,
-    dof_local_out,
+    dof_poolcol_out,
   )
   if row >= 0:
     iqacc_out[worldid, row] = qacc0_in[worldid, dofid]
@@ -1268,7 +1341,7 @@ def _create_context(
     row2dof=wp.empty((nworld, nrow), dtype=int),
     dof2row=wp.empty((nworld, nv), dtype=int),
     dof_poolrow=wp.empty((nworld, nv), dtype=int),
-    dof_local=wp.empty((nworld, nv), dtype=int),
+    dof_poolcol=wp.empty((nworld, nv), dtype=int),
     qacc=wp.empty((nworld, nrow), dtype=float),
     Ma=wp.empty((nworld, nrow), dtype=float),
     qfrc_smooth=wp.empty((nworld, nrow), dtype=float),
@@ -1297,9 +1370,9 @@ def _create_context(
     state_changed=wp.empty((nworld, ntree), dtype=bool),
     search_unchanged=wp.empty((nworld, ntree), dtype=bool),
     grad_scale=wp.empty((nworld, ntree), dtype=float),
-    group_count=wp.empty(4, dtype=int),
+    group_count=wp.empty(5, dtype=int),
     world_done=wp.empty(nworld, dtype=bool),
-    group_list=wp.empty((4, nworld * ntree), dtype=int),
+    group_list=wp.empty((5, nworld * ntree), dtype=int),
   )
 
 
@@ -1348,6 +1421,7 @@ def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
       g.group_nv,
       _nblock(d),
       3 if onchip == _ONCHIP_ALL else 0,
+      _large_nv(m),
       ctx.group_count,
       ctx.group_list,
       ctx.row2dof,
@@ -1361,10 +1435,11 @@ def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
   )
 
 
-def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: int = 0):
+def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: int = 0, lg=None):
   """H = M + J'DJ over the quadratic rows at the start point.
 
-  The megakernel adds the contacts in the cone's middle zone of an elliptic model when it factors.
+  The megakernels and _factor_large add the contacts in the cone's middle zone of an elliptic model
+  when they factor.
   onchip: not the groups solved on-chip (_ONCHIP_DENSE: those with dense rows; _ONCHIP_ALL: all but
   the blocked ones).
   """
@@ -1372,7 +1447,7 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
   def sparse_h():
     # dense rows have no constraint groups
     block_dim = m.block_dim.update_gradient_JTDAJ_sparse
-    kernel = JTDACJ_sparse(types.ConeType.PYRAMIDAL, 3, block_dim, _TILE)
+    kernel = JTDACJ_sparse(types.ConeType.PYRAMIDAL, 3, block_dim, True)
     groups_per_world = jtdaj_groups_per_world(d.nworld, d.njmax, kernel)
     wp.launch(
       kernel,
@@ -1393,7 +1468,7 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
         d.efc.D,
         d.efc.state,
         ctx.dof_poolrow,
-        ctx.dof_local,
+        ctx.dof_poolcol,
         ctx.row_jaref,
         ctx.world_done,
         groups_per_world,
@@ -1433,6 +1508,9 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
     )
 
   _seed_pool(m, d, ctx, g, onchip)
+  # the large groups' H, updated from here on
+  if lg is not None:
+    _seed_large(m, d, ctx, lg)
   sparse_h()
   if not onchip:
     dense_h()
@@ -1484,6 +1562,126 @@ def _problems(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.
   problems.changed = ctx.changed.reshape(flat)
   problems.state_changed = ctx.state_changed.reshape(flat)
   return problems
+
+
+@functools.lru_cache(maxsize=None)
+def _search_products(width: int):
+  """M search over a group's DOFs and J search over its rows; every lane of the group calls it."""
+  row_dot = _row_dot(width)
+
+  @wp.func
+  def search_products(
+    # Model:
+    M_mulm_rowadr: wp.array[int],
+    M_mulm_entry: wp.array[wp.uint64],
+    # Data in:
+    M_in: wp.array2d[float],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    # In:
+    row2dof_in: wp.array2d[int],
+    dof2row_in: wp.array2d[int],
+    search_in: wp.array2d[float],
+    worldid: int,
+    row0: int,
+    nrow: int,
+    block: wp.vec4i,
+    vbase: int,
+    n: int,
+    lane: int,
+    lanes: int,
+    # Out:
+    mv_out: wp.array2d[float],
+    row_jv_out: wp.array2d[float],
+  ):
+    _mul_m_rows(M_mulm_rowadr, M_mulm_entry, M_in, row2dof_in, search_in, worldid, vbase, n, lane, lanes, mv_out)
+    for r in range(lane, nrow, lanes):
+      row_jv_out[worldid, row0 + r] = row_dot(
+        efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, dof2row_in, search_in, worldid, row0 + r, block, vbase
+      )
+
+  return search_products
+
+
+@functools.lru_cache(maxsize=None)
+def _update_rows():
+  """Force and state of a group's rows at the new point (as _rows); every lane calls it.
+
+  Returns the lane's counts of rows flipped in or out of the quadratic zone (weighted in row_w),
+  rows that changed state and cone rows.
+  """
+  ROW = constraint_row(False)
+
+  @wp.func
+  def update_rows(
+    # Model:
+    opt_impratio_invsqrt: wp.array[float],
+    # Data in:
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    contact_efc_address_in: wp.array2d[int],
+    efc_type_in: wp.array2d[int],
+    efc_id_in: wp.array2d[int],
+    efc_D_in: wp.array2d[float],
+    efc_frictionloss_in: wp.array2d[float],
+    # In:
+    worldid: int,
+    row0: int,
+    nrow: int,
+    lane: int,
+    lanes: int,
+    row_jaref_in: wp.array2d[float],
+    # Data out:
+    efc_force_out: wp.array2d[float],
+    efc_state_out: wp.array2d[int],
+    # Out:
+    cone_coef_out: wp.array2d[types.vec6],
+    cone_weight_out: wp.array2d[float],
+    cone_base_out: wp.array2d[int],
+    row_quad_out: wp.array2d[bool],
+    row_w_out: wp.array2d[float],
+  ) -> wp.vec3i:
+    flips = wp.vec3i(0)
+    for r in range(lane, nrow, lanes):
+      row = row0 + r
+      constraint_type = efc_type_in[worldid, row]
+      old_state = efc_state_out[worldid, row]
+      state = ROW(
+        opt_impratio_invsqrt,
+        contact_friction_in,
+        contact_dim_in,
+        contact_efc_address_in,
+        efc_type_in,
+        efc_id_in,
+        efc_D_in,
+        efc_frictionloss_in,
+        worldid,
+        row,
+        is_equality_row(constraint_type),
+        is_friction_row(constraint_type),
+        row_jaref_in,
+        efc_force_out,
+        efc_state_out,
+        cone_coef_out,
+        cone_weight_out,
+        cone_base_out,
+      )
+      if old_state != state:
+        flips[1] += 1
+      if state == types.ConstraintState.CONE.value:
+        flips[2] += 1
+      quad = state == types.ConstraintState.QUADRATIC.value
+      w = float(0.0)
+      if quad != row_quad_out[worldid, row]:
+        row_quad_out[worldid, row] = quad
+        w = wp.where(quad, efc_D_in[worldid, row], -efc_D_in[worldid, row])
+        flips[0] += 1
+      row_w_out[worldid, row] = w
+    return flips
+
+  return update_rows
 
 
 @cache_kernel
@@ -1539,8 +1737,8 @@ def _megakernel(
   elif elliptic:
     full_cone = _tile_newton_cone(_TILE, 1, max_condim)
     half_cone = _tile_newton_cone(_TILE // 2, 1, max_condim)
-  ROW = constraint_row(False)
-  row_dot = _row_dot(width)
+  search_products = _search_products(width)
+  update_rows = _update_rows()
   record_done = _record_done(warn_overflow)
   BLOCKED = blocked_rows > 0
   ITERATE = iterate
@@ -1548,7 +1746,8 @@ def _megakernel(
     if not blocked_only:
       newton48 = _tile_newton(_ONE_TILE_NV, 2)
     if BLOCKED:
-      # elliptic cones: H and the cone contacts are in the factor's place
+      # elliptic cones (no large groups, see _large_nv): H and the cone contacts are in the
+      # factor's place
       factorize = create_blocked_cholesky_augmented_factorize_solve_newton_func(
         BS, blocked_rows, blocked_rows, 0 if elliptic else _TILE
       )
@@ -1689,20 +1888,28 @@ def _megakernel(
         if not first:
           # M search and J search, unless the search direction is kept
           if not search_unchanged_out[u]:
-            _mul_m_rows(M_mulm_rowadr, M_mulm_entry, M_in, row2dof_in, search_out, worldid, vbase, n, lane, lanes, mv_out)
-            for r in range(lane, nrow, lanes):
-              row_jv_out[worldid, row0 + r] = wp.static(row_dot)(
-                efc_J_rownnz_in,
-                efc_J_rowadr_in,
-                efc_J_colind_in,
-                efc_J_in,
-                dof2row_in,
-                search_out,
-                worldid,
-                row0 + r,
-                block,
-                vbase,
-              )
+            wp.static(search_products)(
+              M_mulm_rowadr,
+              M_mulm_entry,
+              M_in,
+              efc_J_rownnz_in,
+              efc_J_rowadr_in,
+              efc_J_colind_in,
+              efc_J_in,
+              row2dof_in,
+              dof2row_in,
+              search_out,
+              worldid,
+              row0,
+              nrow,
+              block,
+              vbase,
+              n,
+              lane,
+              lanes,
+              mv_out,
+              row_jv_out,
+            )
           tile_sync()
 
           linesearch(
@@ -1758,42 +1965,29 @@ def _megakernel(
 
           # force and state of the rows at the new point (as _rows); rows that flip are weighted
           # rows flipped in or out of the quadratic zone, rows that changed state, cone rows
-          flips = wp.vec3i(0)
-          for r in range(lane, nrow, lanes):
-            row = row0 + r
-            constraint_type = efc_type_in[worldid, row]
-            old_state = efc_state_out[worldid, row]
-            state = wp.static(ROW)(
-              opt_impratio_invsqrt,
-              contact_friction_in,
-              contact_dim_in,
-              contact_efc_address_in,
-              efc_type_in,
-              efc_id_in,
-              efc_D_in,
-              efc_frictionloss_in,
-              worldid,
-              row,
-              is_equality_row(constraint_type),
-              is_friction_row(constraint_type),
-              row_jaref_out,
-              efc_force_out,
-              efc_state_out,
-              cone_coef_out,
-              cone_weight_out,
-              cone_base_out,
-            )
-            if old_state != state:
-              flips[1] += 1
-            if state == types.ConstraintState.CONE.value:
-              flips[2] += 1
-            quad = state == types.ConstraintState.QUADRATIC.value
-            w = float(0.0)
-            if quad != row_quad_out[worldid, row]:
-              row_quad_out[worldid, row] = quad
-              w = wp.where(quad, efc_D_in[worldid, row], -efc_D_in[worldid, row])
-              flips[0] += 1
-            row_w_out[worldid, row] = w
+          flips = wp.static(update_rows)(
+            opt_impratio_invsqrt,
+            contact_friction_in,
+            contact_dim_in,
+            contact_efc_address_in,
+            efc_type_in,
+            efc_id_in,
+            efc_D_in,
+            efc_frictionloss_in,
+            worldid,
+            row0,
+            nrow,
+            lane,
+            lanes,
+            row_jaref_out,
+            efc_force_out,
+            efc_state_out,
+            cone_coef_out,
+            cone_weight_out,
+            cone_base_out,
+            row_quad_out,
+            row_w_out,
+          )
           flips = wp.tile_reduce(wp.add, wp.tile(flips, preserve_type=True))[0]
           ncone = flips[2]
           # the linesearch has set the flag for a step that is rounding noise
@@ -2116,19 +2310,20 @@ def _megakernel(
           tile_sync()
           continue
 
-        # the convergence test (as solver._solve_done)
-        grad_dot = float(0.0)
-        for la in range(lane, n, lanes):
-          grad_dot += grad_out[worldid, vbase + la] * grad_out[worldid, vbase + la]
-        grad_dot = wp.tile_reduce(wp.add, wp.tile(grad_dot))[0]
-        grad_scale = problems.grad_scale[u]
-        converged = newton_converged(
-          opt_tolerance[worldid % opt_tolerance.shape[0]],
-          scale_in[u],
-          alpha_out[u],
-          improvement_out[u],
-          grad_dot * grad_scale * grad_scale,
-          newton_decrement_out[u] * grad_scale * grad_scale,
+        converged = _group_converged(
+          opt_tolerance,
+          scale_in,
+          alpha_out,
+          improvement_out,
+          newton_decrement_out,
+          grad_out,
+          problems,
+          u,
+          worldid,
+          vbase,
+          n,
+          lane,
+          lanes,
         )
         finished = converged or niter >= opt_iterations
         if lane == 0:
@@ -2268,7 +2463,7 @@ def _launch_megakernel(
   flat = d.nworld * m.ntree
   problems = _problems(m, d, ctx, g)
   block_dim = _MEGAKERNEL_BLOCK_DIM
-  if wide and m.opt.cone == types.ConeType.ELLIPTIC and m.nv > _ONE_TILE_NV:
+  if wide and m.opt.cone == types.ConeType.ELLIPTIC and _megakernel_blocked_rows(m):
     block_dim = _MEGAKERNEL_REFACTOR_BLOCK_DIM
   wp.launch_tiled(
     _megakernel(
@@ -2276,7 +2471,7 @@ def _launch_megakernel(
       m.opt.ls_iterations,
       int(m.opt.warn_overflow),
       wide,
-      _blocked_rows(m.nv) if m.nv > _ONE_TILE_NV else 0,
+      _megakernel_blocked_rows(m),
       m.opt.iterations > 0 or rhs,
       block_dim,
       m.opt.cone == types.ConeType.ELLIPTIC,
@@ -2353,12 +2548,19 @@ def _launch_megakernel(
 
 
 def _launch_megakernels(
-  m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, rhs: bool = False, onchip: int = 0
+  m: types.Model,
+  d: types.Data,
+  ctx: types.IslandContext,
+  g: types.IslandGroups,
+  lg: "_Large | None",
+  rhs: bool = False,
+  onchip: int = 0,
 ):
   """Runs the groups to convergence, a block each, the kernels beside each other.
 
   onchip: the groups it names (see _onchip_groups) in kernels with their state on-chip; the
-  megakernels are left with the others.
+  megakernels are left with the others. The large groups (list 4) are solved by rounds as the world
+  solver solves a world (_solve_large).
 
   A kernel takes as long as its slowest group, however few groups it has, and the kernels solve
   different groups: while capturing, every kernel but the last is on a stream of its own.
@@ -2380,6 +2582,9 @@ def _launch_megakernels(
   for stream in streams:
     if stream is not None:
       wp.wait_stream(stream)
+  if lg is not None:
+    # after the join: a graph conditional (capture_while) needs the capture without forked work
+    _solve_large(m, d, ctx, g, lg, rhs)
 
 
 def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: int):
@@ -2389,6 +2594,7 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
   quadratic rows, and the contacts in the cone's middle zone are added to what is factored.
   """
   elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+  lg = _large_setup(m, d, ctx, g)
   # the groups solved on-chip start from the Jacobian: the others need the rows and H
   if onchip != _ONCHIP_ALL or m.nv > _ONE_TILE_NV:
     init_kernel = _init_rows(island.dense_width(m), not elliptic)
@@ -2435,8 +2641,8 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
     iterate = m.opt.iterations > 0
     if iterate:
       # H = M + J'DJ over the quadratic rows, in kernels over all rows and groups
-      _assemble_h(m, d, ctx, g, onchip)
-  _launch_megakernels(m, d, ctx, g, onchip=onchip)
+      _assemble_h(m, d, ctx, g, onchip, lg)
+  _launch_megakernels(m, d, ctx, g, lg, onchip=onchip)
 
   nrow = ctx.qacc.shape[1]
   # warp slots striding over the groups, several per block (full occupancy; no tile operations)
@@ -2468,7 +2674,7 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
 def _layout(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: int = 0):
   """The awake groups' lists, pool tiles and rows, counted from a zeroed group_count."""
   wp.launch_tiled(
-    _group_layout(m.ntree, _blocked_rows(m.nv), island.SCAN_CHUNK, onchip),
+    _group_layout(m.ntree, _megakernel_blocked_rows(m), island.SCAN_CHUNK, onchip, _large_nv(m), _blocked_rows(m.nv)),
     dim=d.nworld,
     inputs=[
       m.tree_dofadr,
@@ -2543,6 +2749,8 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
       ctx.tilebase,
       ctx.ntile,
       ctx.vbase,
+      _large_nv(m),
+      _large_tile(m, d),
       onchip == _ONCHIP_ALL,
     ],
     outputs=[
@@ -2552,7 +2760,7 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
       ctx.row2dof,
       ctx.dof2row,
       ctx.dof_poolrow,
-      ctx.dof_local,
+      ctx.dof_poolcol,
       ctx.qacc,
       ctx.qfrc_smooth,
       ctx.Ma,
@@ -2687,12 +2895,15 @@ def _hessian_dofs(
   tilebase_in: wp.array2d[int],
   ntile_in: wp.array2d[int],
   vbase_in: wp.array2d[int],
+  group_nv_in: wp.array2d[int],
+  large: int,
+  large_tile: int,
   grad_in: wp.array2d[float],
   # Out:
   row2dof_out: wp.array2d[int],
   dof2row_out: wp.array2d[int],
   dof_poolrow_out: wp.array2d[int],
-  dof_local_out: wp.array2d[int],
+  dof_poolcol_out: wp.array2d[int],
   igrad_out: wp.array2d[float],
   rhs_out: wp.array2d[float],
 ):
@@ -2707,12 +2918,15 @@ def _hessian_dofs(
     tilebase_in,
     ntile_in,
     vbase_in,
+    group_nv_in,
+    large,
+    large_tile,
     igrad_out.shape[1],
     True,
     row2dof_out,
     dof2row_out,
     dof_poolrow_out,
-    dof_local_out,
+    dof_poolcol_out,
   )
   grad = grad_in[worldid, dofid]
   if row >= 0:
@@ -2747,7 +2961,7 @@ def _hessian_search(
   # In:
   done_in: wp.array[bool],
   dof2row_in: wp.array2d[int],
-  dof_local_in: wp.array2d[int],
+  dof_poolcol_in: wp.array2d[int],
   isearch_in: wp.array2d[float],
   grad_in: wp.array2d[float],
   minv_grad_in: wp.array2d[float],
@@ -2758,7 +2972,7 @@ def _hessian_search(
   worldid, dofid = wp.tid()
   if done_in[worldid]:
     return
-  if dof_local_in[worldid, dofid] >= 0:
+  if dof_poolcol_in[worldid, dofid] >= 0:
     search_out[worldid, dofid] = isearch_in[worldid, dof2row_in[worldid, dofid]]
     return
   if tree_awake_in:
@@ -2865,12 +3079,24 @@ def solve_hessian(m: types.Model, d: types.Data, solver_ctx: types.SolverContext
   wp.launch(
     _hessian_dofs,
     dim=(d.nworld, m.nv),
-    inputs=[d.map_dof2idof, g.dof_group, g.group_idofadr, ctx.tilebase, ctx.ntile, ctx.vbase, solver_ctx.grad],
-    outputs=[ctx.row2dof, ctx.dof2row, ctx.dof_poolrow, ctx.dof_local, ctx.grad.reshape((d.nworld, nrow)), rhs],
+    inputs=[
+      d.map_dof2idof,
+      g.dof_group,
+      g.group_idofadr,
+      ctx.tilebase,
+      ctx.ntile,
+      ctx.vbase,
+      g.group_nv,
+      _large_nv(m),
+      _large_tile(m, d),
+      solver_ctx.grad,
+    ],
+    outputs=[ctx.row2dof, ctx.dof2row, ctx.dof_poolrow, ctx.dof_poolcol, ctx.grad.reshape((d.nworld, nrow)), rhs],
   )
   wp.launch(_skip_done, dim=(d.nworld, m.ntree), inputs=[solver_ctx.done], outputs=[ctx.done, ctx.world_done])
-  _assemble_h(m, d, ctx, g)
-  _launch_megakernels(m, d, ctx, g, rhs=True)
+  lg = _large_setup(m, d, ctx, g)
+  _assemble_h(m, d, ctx, g, lg=lg)
+  _launch_megakernels(m, d, ctx, g, lg, rhs=True)
   minv_grad = None
   if solve_m:
     minv_grad = wp.empty((d.nworld, m.nv), dtype=float)
@@ -2884,10 +3110,1399 @@ def solve_hessian(m: types.Model, d: types.Data, solver_ctx: types.SolverContext
       d.tree_awake if m.opt.enableflags & types.EnableBit.SLEEP else None,
       solver_ctx.done,
       ctx.dof2row,
-      ctx.dof_local,
+      ctx.dof_poolcol,
       ctx.search.reshape((d.nworld, nrow)),
       solver_ctx.grad,
       minv_grad,
     ],
     outputs=[solver_ctx.search],
   )
+
+
+def _large_tile(m: types.Model, d: types.Data) -> int:
+  """The tile size of the large groups' H.
+
+  A block per group: the world solver's (16 up to types.CHOLESKY_LARGE_DIM DOFs), which keeps three
+  times as many blocks resident. The multi-block factorization launches once per tile column:
+  tiles of 32 halve the launches.
+  """
+  return m.M_tile_size if d.nworld > solver._CHOLESKY_MULTIBLOCK_MAX_NWORLD else _TILE
+
+
+def _large_nv(m: types.Model) -> int:
+  """The DOFs above which a group is large where one is possible, else 0.
+
+  As the world solver's megakernel bound (solver._megakernel_supported): elliptic cones solve a
+  world of more than types.H_ONE_TILE_MAX DOFs, pyramidal ones of more than _LARGE_NV, in a launch
+  per phase.
+  """
+  if not m.opt.graph_conditional:
+    # the rounds would all run: the megakernel iterates on its own (and island.MAX_NV)
+    return 0
+  if m.opt.cone == types.ConeType.ELLIPTIC:
+    large = _ONE_TILE_NV
+  elif m.opt.iterations > 0:
+    large = _LARGE_NV
+  else:
+    # without iterations, the megakernel finds no direction (pyramidal groups factor blocked)
+    return 0
+  return large if m.nv > large else 0
+
+
+@dataclasses.dataclass
+class _Large:
+  """The large groups' factorization state, a problem per position in list 4."""
+
+  pool: solver.PoolProblems
+  done: wp.array[bool]
+  factor: wp.array[int]
+  row_mask: wp.array3d[wp.uint64]
+  col_mask: wp.array3d[wp.uint64]
+  is_diag: wp.array2d[int]
+  col_list: wp.array3d[int]
+  col_cnt: wp.array2d[int]
+  rhs_work: wp.array3d[float]
+  flips: wp.array[wp.vec3i]
+  nhead: wp.array[int]
+  heads: wp.array2d[int]
+  head_nrow: wp.array2d[int]
+  world_nblock: wp.array[int]
+  world_blocks: wp.array2d[int]
+  # rows flipped in or out of the quadratic zone, per world (as solver's quad_changed_ids)
+  world_nflip: wp.array[int]
+  world_flips: wp.array2d[int]
+  factor_mode: wp.array[int]
+  # elliptic cones: whether a problem's factor holds the curvature of cone contacts
+  factor_cone: wp.array[bool] | None
+  round: wp.array[int]
+  active: wp.array[int]
+  # problems per tile count, and a problem's place among those of its count (_large_order)
+  ntile_count: wp.array[int]
+  ntile_slot: wp.array[int]
+
+
+def _create_large(m: types.Model, d: types.Data, nrow: int) -> _Large:
+  elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+  # a world has at most nv // (large + 1) large groups
+  n = d.nworld * (m.nv // (_large_nv(m) + 1))
+  nt = (m.nv + _large_tile(m, d) - 1) // _large_tile(m, d)
+  nwords = (nt + 63) // 64
+  pool = solver.PoolProblems()
+  pool.world = wp.empty(n, dtype=int)
+  pool.base = wp.empty(n, dtype=int)
+  pool.ntile = wp.empty(n, dtype=int)
+  pool.vbase = wp.empty(n, dtype=int)
+  pool.ndof = wp.empty(n, dtype=int)
+  pool.unit = wp.empty(n, dtype=int)
+  return _Large(
+    pool=pool,
+    done=wp.empty(n, dtype=bool),
+    factor=wp.empty(n, dtype=int),
+    row_mask=wp.empty((n, nt, nwords), dtype=wp.uint64),
+    col_mask=wp.empty((n, nt, nwords), dtype=wp.uint64),
+    is_diag=wp.empty((n, nt), dtype=int),
+    # (the multi-block factorization's)
+    col_list=wp.empty((n, nt, nt) if d.nworld <= solver._CHOLESKY_MULTIBLOCK_MAX_NWORLD else (0, 0, 0), dtype=int),
+    col_cnt=wp.empty((n, nt), dtype=int),
+    rhs_work=wp.empty((d.nworld, nrow, 1), dtype=float),
+    flips=wp.empty(n, dtype=wp.vec3i),
+    nhead=wp.empty(n, dtype=int),
+    heads=wp.empty((d.nworld, d.njmax), dtype=int),
+    head_nrow=wp.empty((d.nworld, d.njmax), dtype=int),
+    world_nblock=wp.empty(d.nworld if elliptic else 0, dtype=int),
+    world_blocks=wp.empty((d.nworld, d.njmax) if elliptic else (0, 0), dtype=int),
+    world_nflip=wp.empty(d.nworld, dtype=int),
+    world_flips=wp.empty((d.nworld, d.njmax), dtype=int),
+    factor_mode=wp.empty(d.nworld * m.ntree, dtype=int),
+    factor_cone=wp.zeros(n, dtype=bool) if elliptic else None,
+    round=wp.empty(1, dtype=int),
+    active=wp.empty(1, dtype=int),
+    ntile_count=wp.zeros(nt + 1, dtype=int),
+    ntile_slot=wp.empty(n, dtype=int),
+  )
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _large_order(
+  # In:
+  group_count_in: wp.array[int],
+  group_list_in: wp.array2d[int],
+  ntile_in: wp.array[int],
+  # Out:
+  ntile_count_out: wp.array[int],
+  ntile_slot_out: wp.array[int],
+):
+  """Counts the large groups by their tiles, for _large_init's order."""
+  p = wp.tid()
+  if p < group_count_in[4]:
+    # the order among those of a count is the blocks', not the results'
+    ntile_slot_out[p] = wp.atomic_add(ntile_count_out, ntile_in[group_list_in[4, p]], 1)  # kernel_analyzer: ignore[atomic]
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _large_init(
+  # Model:
+  ntree: int,
+  # In:
+  group_count_in: wp.array[int],
+  group_list_in: wp.array2d[int],
+  tilebase_in: wp.array[int],
+  ntile_in: wp.array[int],
+  vbase_in: wp.array[int],
+  group_nv_in: wp.array[int],
+  ntile_count_in: wp.array[int],
+  ntile_slot_in: wp.array[int],
+  large_tile: int,
+  # Out:
+  round_out: wp.array[int],
+  active_out: wp.array[int],
+  pool_world_out: wp.array[int],
+  pool_base_out: wp.array[int],
+  pool_ntile_out: wp.array[int],
+  pool_vbase_out: wp.array[int],
+  pool_ndof_out: wp.array[int],
+  pool_unit_out: wp.array[int],
+  nhead_out: wp.array[int],
+  flips_out: wp.array[wp.vec3i],
+  factor_mode_out: wp.array[int],
+  done_out: wp.array[bool],
+):
+  """A problem of the factorization per large group: its factor is its block of the U pool.
+
+  The largest first: the factorization's blocks start in problem order, and a large problem
+  started last would be its tail.
+  """
+  p = wp.tid()
+  count = group_count_in[4]
+  nhead_out[p] = 0
+  flips_out[p] = wp.vec3i(0)
+  if p == 0:
+    round_out[0] = 0
+    active_out[0] = count
+  # all are seeded at the start (_seed_large)
+  done_out[p] = p >= count
+  if p >= count:
+    pool_unit_out[p] = -1
+    return
+  u = group_list_in[4, p]
+  nt = ntile_in[u]
+  ndof = group_nv_in[u]
+  r = ntile_slot_in[p]
+  for t in range(nt + 1, ntile_count_in.shape[0]):
+    r += ntile_count_in[t]
+  pool_unit_out[r] = u
+  factor_mode_out[u] = 0
+  pool_world_out[r] = u // ntree
+  pool_base_out[r] = _TILE * _TILE * tilebase_in[u]
+  pool_ntile_out[r] = (ndof + large_tile - 1) // large_tile
+  pool_vbase_out[r] = vbase_in[u]
+  pool_ndof_out[r] = ndof
+
+
+@wp.func
+def _head(
+  # Data in:
+  contact_efc_address_in: wp.array2d[int],
+  efc_id_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  row: int,
+  tp: int,
+) -> int:
+  """The contact of a contact's first row, -1 for other rows, -2 for a contact's others.
+
+  tp: the row's type. A contact's rows have its first row's columns: its first leads them (a JTDAJ
+  block).
+  """
+  if tp == types.ConstraintType.CONTACT_PYRAMIDAL or tp == types.ConstraintType.CONTACT_ELLIPTIC:
+    conid = efc_id_in[worldid, row]
+    if contact_efc_address_in[conid, 0] == row:
+      return conid
+    return -2
+  return -1
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _large_heads(
+  # Data in:
+  contact_dim_in: wp.array[int],
+  contact_efc_address_in: wp.array2d[int],
+  efc_type_in: wp.array2d[int],
+  efc_id_in: wp.array2d[int],
+  # In:
+  pool_unit_in: wp.array[int],
+  lanes: int,
+  group_nefc_in: wp.array[int],
+  problems: IslandProblems,
+  # Out:
+  nhead_out: wp.array[int],
+  heads_out: wp.array2d[int],
+  head_nrow_out: wp.array2d[int],
+):
+  """A large group's rows that lead the rows with their columns (_head), listed in its rows."""
+  p, lane = wp.tid()
+  u = pool_unit_in[p]
+  if u < 0:
+    return
+  worldid = u // problems.ntree
+  row0 = problems.rowadr[u]
+  for r in range(lane, group_nefc_in[u], lanes):
+    row = row0 + r
+    tp = efc_type_in[worldid, row]
+    conid = _head(contact_efc_address_in, efc_id_in, worldid, row, tp)
+    if conid > -2:
+      n = int(1)
+      if conid >= 0:
+        nmax = contact_dim_in[conid]
+        if tp == types.ConstraintType.CONTACT_PYRAMIDAL:
+          nmax = 2 * (nmax - 1)
+        # a contact that overflows njmax keeps only its leading rows
+        while n < nmax and contact_efc_address_in[conid, n] >= 0:
+          n += 1
+      k = wp.atomic_add(nhead_out, p, 1)  # kernel_analyzer: ignore[atomic]
+      heads_out[worldid, row0 + k] = row
+      head_nrow_out[worldid, row0 + k] = n
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _large_round_begin(
+  # Out:
+  active_out: wp.array[int],
+  world_nblock_out: wp.array[int],
+  world_nflip_out: wp.array[int],
+):
+  worldid = wp.tid()
+  if worldid == 0:
+    active_out[0] = 0
+  if worldid < world_nblock_out.shape[0]:
+    world_nblock_out[worldid] = 0
+  world_nflip_out[worldid] = 0
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _large_round_end(
+  # Out:
+  round_out: wp.array[int],
+):
+  round_out[0] = round_out[0] + 1
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _large_mask_init(
+  # In:
+  pool_unit_in: wp.array[int],
+  pool_ntile_in: wp.array[int],
+  factor_mode_in: wp.array[int],
+  # Out:
+  done_out: wp.array[bool],
+  factor_out: wp.array[int],
+  col_mask_out: wp.array3d[wp.uint64],
+  tile_is_diag_out: wp.array2d[int],
+  factor_cone_out: wp.array[bool],
+):
+  """Which problems find a direction, and the empty tile masks of those that factorize.
+
+  No tile of a group is solved as diagonal (tile_is_diag 1: see solver._symbolic_h_tile_transpose).
+  """
+  p, tk = wp.tid()
+  u = pool_unit_in[p]
+  mode = int(0)
+  if u >= 0:
+    mode = factor_mode_in[u]
+  if tk == 0:
+    done_out[p] = mode == 0
+    factor_out[p] = int(mode == 2)
+    if factor_cone_out and mode == 2:
+      factor_cone_out[p] = False
+  if mode != 2:
+    return
+  for w in range(col_mask_out.shape[2]):
+    col_mask_out[p, tk, w] = wp.uint64(0)
+  tile_is_diag_out[p, tk] = int(tk < pool_ntile_in[p])
+
+
+@cache_kernel
+def _large_mark(nwords: int, tile: int):
+  """The tiles of H with entries of M, quadratic rows or cone contacts, where they factorize.
+
+  As solver._mark_h_tile_pattern_efc: a row's tiles collected in registers, an atomic per tile;
+  M's rows give its tiles, as the world solver's M_tile_colmask.
+  With world_blocks (elliptic cones), also the world's list of the cone contacts, whose curvature
+  is added for the factorization (solver._newton_direction_elliptic), and which problems hold one.
+  """
+  NWORDS = nwords
+  tiles_t = wp.types.vector(length=nwords, dtype=wp.uint64)
+
+  @wp.func
+  def add(tiles: tiles_t, t: int) -> tiles_t:
+    w = t // 64
+    tiles[w] = tiles[w] | (wp.uint64(1) << wp.uint64(t - 64 * w))
+    return tiles
+
+  @wp.func
+  def mark(p: int, tiles: tiles_t, col_mask_out: wp.array3d[wp.uint64]):
+    # tiles (a, b), a < b, of the set
+    for wb in range(wp.static(NWORDS)):
+      rest = tiles[wb]
+      while rest != wp.uint64(0):
+        b = ctz64(rest)
+        rest = rest & (rest - wp.uint64(1))
+        for wa in range(wb + 1):
+          below = tiles[wa]
+          if wa == wb:
+            below = below & ((wp.uint64(1) << wp.uint64(b)) - wp.uint64(1))
+          if below != wp.uint64(0):
+            wp.atomic_or(col_mask_out[p, 64 * wb + b], wa, below)
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    nv: int,
+    dof_parentid: wp.array[int],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
+    # Data in:
+    efc_type_in: wp.array2d[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_state_in: wp.array2d[int],
+    # In:
+    pool_unit_in: wp.array[int],
+    lanes: int,
+    factor_in: wp.array[int],
+    nhead_in: wp.array[int],
+    heads_in: wp.array2d[int],
+    head_nrow_in: wp.array2d[int],
+    row2dof_in: wp.array2d[int],
+    dof2row_in: wp.array2d[int],
+    problems: IslandProblems,
+    # Out:
+    col_mask_out: wp.array3d[wp.uint64],
+    world_nblock_out: wp.array[int],
+    world_blocks_out: wp.array2d[int],
+    factor_cone_out: wp.array[bool],
+  ):
+    p, lane = wp.tid()
+    if factor_in[p] == 0:
+      return
+    u = pool_unit_in[p]
+    worldid = u // problems.ntree
+    vbase = problems.dofadr[u]
+    n = problems.ndof[u]
+    for la in range(lane, n, lanes):
+      # M's rows of the leaf DOFs, their ancestors, cover M (a group's trees are whole and in
+      # order, see _mul_m_rows; a DOF's first child follows it)
+      dof = row2dof_in[worldid, vbase + la]
+      if dof + 1 < nv:
+        if dof_parentid[dof + 1] == dof:
+          continue
+      adr = M_rowadr[dof]
+      tiles = tiles_t()
+      for k in range(adr, adr + M_rownnz[dof]):
+        tiles = add(tiles, (la - dof + M_colind[k]) // wp.static(tile))
+      mark(p, tiles, col_mask_out)
+    row0 = problems.rowadr[u]
+    for h in range(lane, nhead_in[p], lanes):
+      row = heads_in[worldid, row0 + h]
+      # rows in H: quadratic ones and cone contacts (whose rows follow the first, as solver's)
+      quad = bool(False)
+      cone = bool(False)
+      for q in range(head_nrow_in[worldid, row0 + h]):
+        state = efc_state_in[worldid, row + q]
+        if q == 0:
+          # a cone contact's rows share its first row's state
+          cone = state == types.ConstraintState.CONE.value
+        quad = quad or state == types.ConstraintState.QUADRATIC.value or state == types.ConstraintState.CONE.value
+      if quad:
+        if world_blocks_out:
+          if cone:
+            b = wp.atomic_add(world_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+            world_blocks_out[worldid, b] = row
+            factor_cone_out[p] = True
+        rowadr = efc_J_rowadr_in[worldid, row]
+        tiles = tiles_t()
+        for i in range(efc_J_rownnz_in[worldid, row]):
+          li = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + i]] - vbase
+          # not the DOFs of a sleeping tree, which are outside the group
+          if li >= 0 and li < n:
+            tiles = add(tiles, li // wp.static(tile))
+        mark(p, tiles, col_mask_out)
+
+  return kernel
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _large_rhs(
+  # In:
+  pool_world_in: wp.array[int],
+  pool_vbase_in: wp.array[int],
+  pool_ndof_in: wp.array[int],
+  done_in: wp.array[bool],
+  grad_in: wp.array3d[float],
+  # Out:
+  rhs_work_out: wp.array3d[float],
+):
+  """The forward substitution's right-hand side: the gradient (zero on the padding)."""
+  p, r = wp.tid()
+  if done_in[p]:
+    return
+  w = pool_world_in[p]
+  row = pool_vbase_in[p] + r
+  rhs_work_out[w, row, 0] = wp.where(r < pool_ndof_in[p], grad_in[w, row, 0], 0.0)
+
+
+def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lg: _Large):
+  """The large groups' directions: the world solver's sparse-tile Cholesky, in U.
+
+  A block per group above solver._CHOLESKY_MULTIBLOCK_MAX_NWORLD worlds, else over several blocks;
+  refactorized where H changed.
+  """
+  flat = d.nworld * m.ntree
+  n, nt, T = lg.col_cnt.shape[0], lg.col_cnt.shape[1], _large_tile(m, d)
+  pool = lg.pool
+  wp.launch(
+    _large_mask_init,
+    dim=(n, nt),
+    inputs=[pool.unit, pool.ntile, lg.factor_mode],
+    outputs=[lg.done, lg.factor, lg.col_mask, lg.is_diag, lg.factor_cone],
+  )
+  wp.launch(
+    _large_mark(lg.col_mask.shape[2], T),
+    dim=(n, _large_lanes(d)),
+    inputs=[
+      m.nv,
+      m.dof_parentid,
+      m.M_rownnz,
+      m.M_rowadr,
+      m.M_colind,
+      d.efc.type,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.state,
+      pool.unit,
+      _large_lanes(d),
+      lg.factor,
+      lg.nhead,
+      lg.heads,
+      lg.head_nrow,
+      ctx.row2dof,
+      ctx.dof2row,
+      _problems(m, d, ctx, g),
+    ],
+    outputs=[lg.col_mask, lg.world_nblock, lg.world_blocks, lg.factor_cone],
+  )
+  elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+  if elliptic:
+    _large_cone_contacts(m, d, ctx, lg, 1.0)
+  wp.launch(
+    _large_rhs,
+    dim=(n, nt * T),
+    inputs=[pool.world, pool.vbase, pool.ndof, lg.done, ctx.grad],
+    outputs=[lg.rhs_work],
+  )
+  # the symbolic factorization where they factorize (solver._symbolic_cholesky_sparse_tiles)
+  done, factor = lg.done, lg.factor
+  wp.launch(solver._symbolic_h_tile_cholesky(nt, True), dim=n, inputs=[done, factor, factor], outputs=[lg.col_mask])
+  wp.launch(
+    solver._symbolic_h_tile_transpose(nt, True, False, d.nworld <= solver._CHOLESKY_MULTIBLOCK_MAX_NWORLD),
+    dim=(n, nt),
+    inputs=[done, lg.col_mask, factor, factor],
+    outputs=[lg.row_mask, lg.is_diag, lg.col_list, lg.col_cnt],
+  )
+  # as the world solver: a block per problem for many worlds (solver._use_multiblock_cholesky)
+  if d.nworld > solver._CHOLESKY_MULTIBLOCK_MAX_NWORLD:
+    wp.launch_tiled(
+      solver._update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(T, nt * T, nt * T, False, True, True),
+      dim=n,
+      inputs=[done, ctx.grad, lg.rhs_work, ctx.H, lg.row_mask, lg.col_mask, lg.is_diag, factor, factor, pool, ctx.U],
+      outputs=[ctx.search, ctx.search_dot.reshape(flat), ctx.newton_decrement.reshape(flat)],
+      block_dim=m.block_dim.update_gradient_cholesky_blocked,
+    )
+  else:
+    solver._factor_solve_cholesky_sparse_tiles_multiblock(
+      m,
+      d,
+      done,
+      ctx.H,
+      ctx.U,
+      lg.row_mask,
+      lg.col_mask,
+      lg.is_diag,
+      lg.col_list,
+      lg.col_cnt,
+      lg.rhs_work,
+      ctx.grad,
+      ctx.search,
+      factor,
+      factor,
+      True,
+      False,
+      ctx.search_dot.reshape(flat),
+      ctx.newton_decrement.reshape(flat),
+      pool,
+      T,
+    )
+  if elliptic:
+    _large_cone_contacts(m, d, ctx, lg, -1.0)
+
+
+@cache_kernel
+def _large_test(warn_overflow: int):
+  """The convergence test of a round but the first (as _megakernel's), a block per large group."""
+  record_done = _record_done(warn_overflow)
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_tolerance: wp.array[float],
+    opt_iterations: int,
+    # In:
+    round_in: wp.array[int],
+    pool_unit_in: wp.array[int],
+    scale_in: wp.array[float],
+    alpha_in: wp.array[float],
+    improvement_in: wp.array[float],
+    newton_decrement_in: wp.array[float],
+    grad_in: wp.array2d[float],
+    problems: IslandProblems,
+    # Data out:
+    solver_niter_out: wp.array[int],
+    overflow_out: wp.array[int],
+    # Out:
+    done_out: wp.array[bool],
+    search_unchanged_out: wp.array[bool],
+    factor_mode_out: wp.array[int],
+    flips_out: wp.array[wp.vec3i],
+    active_out: wp.array[int],
+  ):
+    p, lane = wp.tid()
+    u = pool_unit_in[p]
+    if u < 0:
+      return
+    if done_out[u]:
+      return
+    if lane == 0:
+      factor_mode_out[u] = 0
+      flips_out[p] = wp.vec3i(0)
+    if round_in[0] >= 1:
+      worldid = u // problems.ntree
+      niter = problems.niter[u]
+      converged = _group_converged(
+        opt_tolerance,
+        scale_in,
+        alpha_in,
+        improvement_in,
+        newton_decrement_in,
+        grad_in,
+        problems,
+        u,
+        worldid,
+        problems.dofadr[u],
+        problems.ndof[u],
+        lane,
+        wp.block_dim(),
+      )
+      finished = converged or niter >= opt_iterations
+      if finished:
+        if lane == 0:
+          search_unchanged_out[u] = True
+          wp.static(record_done)(opt_iterations, worldid, niter, converged, solver_niter_out, overflow_out)
+          done_out[u] = True
+        return
+      if lane == 0:
+        search_unchanged_out[u] = _stable(niter, problems.state_changed[u])
+    if lane == 0:
+      # still solving: another round
+      wp.atomic_add(active_out, 0, 1)  # kernel_analyzer: ignore[atomic]
+
+  return kernel
+
+
+@wp.func
+def _group_converged(
+  # Model:
+  opt_tolerance: wp.array[float],
+  # In:
+  scale_in: wp.array[float],
+  alpha_in: wp.array[float],
+  improvement_in: wp.array[float],
+  newton_decrement_in: wp.array[float],
+  grad_in: wp.array2d[float],
+  problems: IslandProblems,
+  u: int,
+  worldid: int,
+  vbase: int,
+  n: int,
+  lane: int,
+  lanes: int,
+) -> bool:
+  """A group's convergence test (as solver._solve_done); every lane of the block calls it."""
+  grad_dot = float(0.0)
+  for la in range(lane, n, lanes):
+    grad_dot += grad_in[worldid, vbase + la] * grad_in[worldid, vbase + la]
+  grad_dot = wp.tile_reduce(wp.add, wp.tile(grad_dot))[0]
+  grad_scale = problems.grad_scale[u]
+  return newton_converged(
+    opt_tolerance[worldid % opt_tolerance.shape[0]],
+    scale_in[u],
+    alpha_in[u],
+    improvement_in[u],
+    grad_dot * grad_scale * grad_scale,
+    newton_decrement_in[u] * grad_scale * grad_scale,
+  )
+
+
+@wp.func
+def _large_unit(pool_unit_in: wp.array[int], done_in: wp.array[bool], p: int) -> int:
+  """The group of large problem p, -1 for none or a done one."""
+  u = pool_unit_in[p]
+  if u >= 0:
+    if done_in[u]:
+      u = -1
+  return u
+
+
+@cache_kernel
+def _large_search(width: int):
+  """M search and J search of the large groups (as _megakernel's), lanes over all their work."""
+  search_products = _search_products(width)
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    M_mulm_rowadr: wp.array[int],
+    M_mulm_entry: wp.array[wp.uint64],
+    # Data in:
+    M_in: wp.array2d[float],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    # In:
+    round_in: wp.array[int],
+    pool_unit_in: wp.array[int],
+    lanes: int,
+    group_nefc_in: wp.array[int],
+    row2dof_in: wp.array2d[int],
+    dof2row_in: wp.array2d[int],
+    search_in: wp.array2d[float],
+    done_in: wp.array[bool],
+    search_unchanged_in: wp.array[bool],
+    problems: IslandProblems,
+    # Out:
+    mv_out: wp.array2d[float],
+    row_jv_out: wp.array2d[float],
+  ):
+    p, lane = wp.tid()
+    u = _large_unit(pool_unit_in, done_in, p)
+    if u < 0 or round_in[0] == 0:
+      return
+    if search_unchanged_in[u]:
+      return
+    wp.static(search_products)(
+      M_mulm_rowadr,
+      M_mulm_entry,
+      M_in,
+      efc_J_rownnz_in,
+      efc_J_rowadr_in,
+      efc_J_colind_in,
+      efc_J_in,
+      row2dof_in,
+      dof2row_in,
+      search_in,
+      u // problems.ntree,
+      problems.rowadr[u],
+      group_nefc_in[u],
+      wp.vec4i(0),
+      problems.dofadr[u],
+      problems.ndof[u],
+      lane,
+      lanes,
+      mv_out,
+      row_jv_out,
+    )
+
+  return kernel
+
+
+@cache_kernel
+def _large_linesearch(ls_iterations: int, warn_overflow: int, cone: int):
+  """The large groups' linesearch (as _megakernel's), a block per group as the world solver's."""
+  linesearch = linesearch_iterative_kernel_func(ls_iterations, cone, False, True, True, warn_overflow, False, False, True, True)
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_tolerance: wp.array[float],
+    opt_ls_tolerance: wp.array[float],
+    opt_impratio_invsqrt: wp.array[float],
+    # Data in:
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    contact_efc_address_in: wp.array2d[int],
+    efc_type_in: wp.array2d[int],
+    efc_id_in: wp.array2d[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_D_in: wp.array2d[float],
+    efc_frictionloss_in: wp.array2d[float],
+    njmax_in: int,
+    # In:
+    round_in: wp.array[int],
+    pool_unit_in: wp.array[int],
+    group_nefc_in: wp.array[int],
+    iqfrc_smooth_in: wp.array2d[float],
+    scale_in: wp.array[float],
+    mv_in: wp.array2d[float],
+    problems: IslandProblems,
+    # Data out:
+    efc_force_out: wp.array2d[float],
+    efc_state_out: wp.array2d[int],
+    overflow_out: wp.array[int],
+    # Out:
+    iqacc_out: wp.array2d[float],
+    iMa_out: wp.array2d[float],
+    search_out: wp.array2d[float],
+    row_jaref_out: wp.array2d[float],
+    row_jv_out: wp.array2d[float],
+    row_cone_out: wp.array2d[wp.vec3],
+    done_out: wp.array[bool],
+    alpha_out: wp.array[float],
+    improvement_out: wp.array[float],
+    search_dot_out: wp.array[float],
+    newton_decrement_out: wp.array[float],
+    search_unchanged_out: wp.array[bool],
+  ):
+    p, lane = wp.tid()
+    u = _large_unit(pool_unit_in, done_out, p)
+    if u < 0 or round_in[0] == 0:
+      return
+    wp.static(linesearch)(
+      0,
+      opt_tolerance,
+      opt_ls_tolerance,
+      opt_impratio_invsqrt,
+      group_nefc_in,
+      group_nefc_in,
+      group_nefc_in,
+      iqfrc_smooth_in,
+      contact_friction_in,
+      contact_dim_in,
+      contact_efc_address_in,
+      efc_type_in,
+      efc_id_in,
+      efc_J_rownnz_in,
+      efc_J_rowadr_in,
+      efc_J_colind_in,
+      efc_J_in,
+      efc_D_in,
+      efc_frictionloss_in,
+      njmax_in,
+      u,
+      lane,
+      scale_in,
+      problems.grad_scale,
+      newton_decrement_out,
+      search_unchanged_out,
+      row_jaref_out,
+      search_out,
+      search_dot_out,
+      mv_in,
+      row_jv_out,
+      row_cone_out,
+      done_out,
+      problems,
+      iqacc_out,
+      efc_force_out,
+      efc_state_out,
+      iMa_out,
+      overflow_out,
+      row_jaref_out,
+      row_jv_out,
+      row_cone_out,
+      improvement_out,
+      alpha_out,
+      search_unchanged_out,
+      # the gradient is grad_scale times the stored one while the states hold
+      problems.grad_scale,
+    )
+
+  return kernel
+
+
+@cache_kernel
+def _large_rows():
+  """The large groups' rows at the new point (as _megakernel's), lanes over all their rows."""
+  update_rows = _update_rows()
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_impratio_invsqrt: wp.array[float],
+    # Data in:
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    contact_efc_address_in: wp.array2d[int],
+    efc_type_in: wp.array2d[int],
+    efc_id_in: wp.array2d[int],
+    efc_D_in: wp.array2d[float],
+    efc_frictionloss_in: wp.array2d[float],
+    # In:
+    round_in: wp.array[int],
+    pool_unit_in: wp.array[int],
+    lanes: int,
+    group_nefc_in: wp.array[int],
+    done_in: wp.array[bool],
+    row_jaref_in: wp.array2d[float],
+    problems: IslandProblems,
+    # Data out:
+    efc_force_out: wp.array2d[float],
+    efc_state_out: wp.array2d[int],
+    # Out:
+    cone_coef_out: wp.array2d[types.vec6],
+    cone_weight_out: wp.array2d[float],
+    cone_base_out: wp.array2d[int],
+    row_quad_out: wp.array2d[bool],
+    row_w_out: wp.array2d[float],
+    flips_out: wp.array[wp.vec3i],
+    world_nflip_out: wp.array[int],
+    world_flips_out: wp.array2d[int],
+  ):
+    p, lane = wp.tid()
+    u = _large_unit(pool_unit_in, done_in, p)
+    if u < 0:
+      return
+    worldid = u // problems.ntree
+    row0 = problems.rowadr[u]
+    nrow = group_nefc_in[u]
+    if round_in[0] == 0:
+      # H holds the quadratic rows of the start point (_assemble_h; elliptic cones: _rows)
+      for r in range(lane, nrow, lanes):
+        row_quad_out[worldid, row0 + r] = efc_state_out[worldid, row0 + r] == types.ConstraintState.QUADRATIC.value
+      return
+    flips = wp.static(update_rows)(
+      opt_impratio_invsqrt,
+      contact_friction_in,
+      contact_dim_in,
+      contact_efc_address_in,
+      efc_type_in,
+      efc_id_in,
+      efc_D_in,
+      efc_frictionloss_in,
+      worldid,
+      row0,
+      nrow,
+      lane,
+      lanes,
+      row_jaref_in,
+      efc_force_out,
+      efc_state_out,
+      cone_coef_out,
+      cone_weight_out,
+      cone_base_out,
+      row_quad_out,
+      row_w_out,
+    )
+    if flips[0] > 0 or flips[1] > 0 or flips[2] > 0:
+      wp.atomic_add(flips_out, p, flips)  # kernel_analyzer: ignore[atomic]
+    if flips[0] > 0:
+      # the flipped rows in the world's list, as solver's quad_changed_ids
+      k = wp.atomic_add(world_nflip_out, worldid, flips[0])  # kernel_analyzer: ignore[atomic]
+      for r in range(lane, nrow, lanes):
+        if row_w_out[worldid, row0 + r] != 0.0:
+          world_flips_out[worldid, k] = row0 + r
+          k += 1
+
+  return kernel
+
+
+@wp.func
+def _large_stable(round: int, flips: wp.vec3i, niter: int, state_changed: bool) -> bool:
+  # the linesearch has set the flag for a step that is rounding noise; the curvature of a contact
+  # in the cone's middle zone changes with every iterate
+  return _stable(niter, round > 0 and (flips[1] > 0 or flips[2] > 0 or state_changed))
+
+
+@cache_kernel
+def _large_jforce(block_dim: int):
+  """The large groups' J'force, a block per group as the world solver's (_scatter_qfrc_blocks).
+
+  The blocks are the rows that lead the rows with their columns (_large_heads).
+  """
+  scatter = solver._scatter_qfrc_blocks(True)
+
+  # as solver._update_constraint_init_qfrc_constraint_blocks: registers bound to fit block_dim
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    module_options={"block_dim": block_dim},
+    launch_bounds=block_dim if block_dim > 32 else None,
+  )
+  def kernel(
+    # Data in:
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_force_in: wp.array2d[float],
+    # In:
+    round_in: wp.array[int],
+    pool_unit_in: wp.array[int],
+    nhead_in: wp.array[int],
+    heads_in: wp.array2d[int],
+    head_nrow_in: wp.array2d[int],
+    dof2row_in: wp.array2d[int],
+    done_in: wp.array[bool],
+    flips_in: wp.array[wp.vec3i],
+    problems: IslandProblems,
+  ):
+    p, lane = wp.tid()
+    u = _large_unit(pool_unit_in, done_in, p)
+    if u < 0:
+      return
+    if _large_stable(round_in[0], flips_in[p], problems.niter[u], problems.state_changed[u]):
+      return
+    worldid = u // problems.ntree
+    wp.static(scatter)(
+      heads_in,
+      head_nrow_in,
+      efc_J_rownnz_in,
+      efc_J_rowadr_in,
+      efc_J_colind_in,
+      efc_J_in,
+      efc_force_in,
+      worldid,
+      problems.rowadr[u],
+      nhead_in[p],
+      lane,
+      dof2row_in,
+      problems.frc,
+    )
+
+  return kernel
+
+
+@cache_kernel
+def _large_grad(rhs: bool, elliptic: bool):
+  """The large groups' gradients (as _megakernel's), lanes over all their DOFs; which factorize."""
+  RHS = rhs
+  ELLIPTIC = elliptic
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_iterations: int,
+    # Data in:
+    efc_J_in: wp.array3d[float],
+    efc_force_in: wp.array2d[float],
+    # In:
+    round_in: wp.array[int],
+    pool_unit_in: wp.array[int],
+    lanes: int,
+    ntile_in: wp.array[int],
+    iMa_in: wp.array2d[float],
+    iqfrc_smooth_in: wp.array2d[float],
+    flips_in: wp.array[wp.vec3i],
+    factor_cone_in: wp.array[bool],
+    problems: IslandProblems,
+    # Out:
+    grad_out: wp.array2d[float],
+    done_out: wp.array[bool],
+    search_unchanged_out: wp.array[bool],
+    factor_mode_out: wp.array[int],
+  ):
+    p, lane = wp.tid()
+    u = _large_unit(pool_unit_in, done_out, p)
+    if u < 0:
+      return
+    rnd = round_in[0]
+    flips = flips_in[p]
+    if not _large_stable(rnd, flips, problems.niter[u], problems.state_changed[u]):
+      if wp.static(not RHS):
+        _group_gradient(
+          efc_J_in,
+          efc_force_in,
+          iMa_in,
+          iqfrc_smooth_in,
+          u // problems.ntree,
+          wp.vec4i(0),
+          problems.dofadr[u],
+          ntile_in[u] * _TILE,
+          lane,
+          lanes,
+          problems.frc,
+          grad_out,
+        )
+      if lane == 0:
+        # the multi-block factorization finds the direction (factorizing if H changed); elliptic
+        # cones: also with cone contacts now or in the factor, whose curvature changes with every
+        # iterate (solver._newton_direction_elliptic)
+        refactor = problems.changed[u] or flips[0] > 0 or rnd == 0
+        if wp.static(ELLIPTIC):
+          refactor = refactor or flips[2] > 0 or factor_cone_in[p]
+        factor_mode_out[u] = wp.where(refactor, 2, 1)
+        if opt_iterations == 0 and wp.static(not RHS):
+          # (elliptic cones) no direction is used
+          factor_mode_out[u] = 0
+        problems.changed[u] = False
+        problems.grad_scale[u] = 1.0
+    if lane == 0:
+      if rnd > 0:
+        # a contact in the cone's middle zone: the curvature changes with every iterate
+        if flips[1] > 0 or flips[2] > 0:
+          problems.state_changed[u] = True
+      else:
+        # no test at the start point
+        search_unchanged_out[u] = False
+        if opt_iterations == 0 or wp.static(RHS):
+          done_out[u] = True
+
+  return kernel
+
+
+def _large_lanes(d: types.Data) -> int:
+  """Lanes per large group of the wide kernels: about the device's threads over the worlds."""
+  if not d.qacc.device.is_cuda:
+    return 32
+  lanes = d.qacc.device.sm_count * 2048 // d.nworld
+  return max(32, min(1024, 1 << (max(lanes, 1).bit_length() - 1)))
+
+
+def _seed_large(m: types.Model, d: types.Data, ctx: types.IslandContext, lg: "_Large"):
+  """H = M (identity on padding) for the large groups not done: the world solver's initial H."""
+  nt, T = lg.col_cnt.shape[1], _large_tile(m, d)
+  wp.launch(
+    solver._update_gradient_init_h_sparse(True, False, False, False, T),
+    dim=(lg.pool.unit.shape[0], nt * T, solver._INIT_H_SECTOR),
+    inputs=[
+      m.nv,
+      m.dof_treeid,
+      m.M_elemid,
+      m.h_invperm,
+      d.nf,
+      d.M,
+      d.tree_awake,
+      d.efc.D,
+      d.efc.state,
+      d.dof_frictionadr,
+      lg.done,
+      lg.pool,
+      ctx.row2dof,
+    ],
+    # the pool as rows of T (the problems' H starts at a float of base)
+    outputs=[ctx.H.reshape((d.nworld, -1, T))],
+  )
+
+
+def _large_cone_contacts(m: types.Model, d: types.Data, ctx: types.IslandContext, lg: "_Large", scale: float):
+  """Adds (scale 1) or removes (scale -1) the curvature of the large groups' cone contacts in H.
+
+  As solver._newton_direction_elliptic, over the contacts _large_mark lists.
+  """
+  kernel = solver._add_cone_contacts_sparse(max(3, int(m.nmaxcondim)), False, False, True)
+  groups_per_world = jtdaj_groups_per_world(d.nworld, d.njmax, kernel)
+  wp.launch(
+    kernel,
+    dim=(d.nworld, groups_per_world, JTDAJ_THREADS_PER_GROUP),
+    inputs=[
+      m.opt.impratio_invsqrt,
+      m.h_perm,
+      d.contact.friction,
+      d.contact.dim,
+      d.efc.id,
+      lg.world_blocks,
+      lg.world_nblock,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.D,
+      d.efc.state,
+      ctx.dof_poolrow,
+      ctx.dof_poolcol,
+      ctx.row_jaref,
+      ctx.world_done,
+      None,
+      groups_per_world,
+      scale,
+    ],
+    outputs=[ctx.H],
+  )
+
+
+def _large_round(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lg: _Large, rhs: bool):
+  """A round of the large groups: the world solver's iteration in a launch per phase."""
+  flat = d.nworld * m.ntree
+  nrow = ctx.qacc.shape[1]
+  n = lg.pool.unit.shape[0]
+  unit = lg.pool.unit
+  lanes = _large_lanes(d)
+  problems = _problems(m, d, ctx, g)
+  grad = ctx.grad.reshape((d.nworld, nrow))
+  search = ctx.search.reshape((d.nworld, nrow))
+  done = ctx.done.reshape(flat)
+  wp.launch(_large_round_begin, dim=d.nworld, outputs=[lg.active, lg.world_nblock, lg.world_nflip])
+  wp.launch(
+    _large_search(island.dense_width(m)),
+    dim=(n, lanes),
+    inputs=[
+      m.M_mulm_rowadr,
+      m.M_mulm_entry,
+      d.M,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      lg.round,
+      unit,
+      lanes,
+      g.group_nefc.reshape(flat),
+      ctx.row2dof,
+      ctx.dof2row,
+      search,
+      done,
+      ctx.search_unchanged.reshape(flat),
+      problems,
+    ],
+    outputs=[ctx.mv, ctx.row_jv],
+  )
+  wp.launch_tiled(
+    _large_linesearch(m.opt.ls_iterations, int(m.opt.warn_overflow), int(m.opt.cone)),
+    dim=n,
+    inputs=[
+      m.opt.tolerance,
+      m.opt.ls_tolerance,
+      m.opt.impratio_invsqrt,
+      d.contact.friction,
+      d.contact.dim,
+      d.contact.efc_address,
+      d.efc.type,
+      d.efc.id,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.D,
+      d.efc.frictionloss,
+      d.njmax,
+      lg.round,
+      unit,
+      g.group_nefc.reshape(flat),
+      ctx.qfrc_smooth,
+      ctx.scale.reshape(flat),
+      ctx.mv,
+      problems,
+    ],
+    outputs=[
+      d.efc.force,
+      d.efc.state,
+      d.overflow,
+      ctx.qacc,
+      ctx.Ma,
+      search,
+      ctx.row_jaref,
+      ctx.row_jv,
+      ctx.row_cone,
+      done,
+      ctx.alpha.reshape(flat),
+      ctx.improvement.reshape(flat),
+      ctx.search_dot.reshape(flat),
+      ctx.newton_decrement.reshape(flat),
+      ctx.search_unchanged.reshape(flat),
+    ],
+    block_dim=m.block_dim.linesearch_iterative,
+  )
+  wp.launch(
+    _large_rows(),
+    dim=(n, lanes),
+    inputs=[
+      m.opt.impratio_invsqrt,
+      d.contact.friction,
+      d.contact.dim,
+      d.contact.efc_address,
+      d.efc.type,
+      d.efc.id,
+      d.efc.D,
+      d.efc.frictionloss,
+      lg.round,
+      unit,
+      lanes,
+      g.group_nefc.reshape(flat),
+      done,
+      ctx.row_jaref,
+      problems,
+    ],
+    outputs=[d.efc.force, d.efc.state, None, None, None, ctx.row_quad, ctx.row_w, lg.flips, lg.world_nflip, lg.world_flips],
+  )
+  # H's rank-1 updates by the flipped rows (solver._update_h_incremental)
+  flip_kernel = solver._update_gradient_h_incremental_sparse(0, False, True, False)
+  slots = jtdaj_groups_per_world(d.nworld, d.njmax, flip_kernel)
+  wp.launch(
+    flip_kernel,
+    dim=(d.nworld, slots, JTDAJ_THREADS_PER_GROUP),
+    inputs=[
+      m.h_perm,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.D,
+      d.efc.state,
+      lg.world_flips,
+      lg.world_nflip,
+      slots,
+      ctx.dof_poolrow,
+      ctx.dof_poolcol,
+    ],
+    outputs=[ctx.H],
+  )
+  # J'force: the gradient of solve_hessian is given
+  if not rhs:
+    # a block per group, sized as the world solver's (solver._update_qfrc_constraint_blocks)
+    jforce_dim = 1
+    if d.qacc.device.is_cuda:
+      probe = _large_jforce(32)
+      block_size, _ = wp.get_suggested_block_size(probe, d.qacc.device)
+      jforce_dim = max(1, min(block_size, efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, probe, num_waves=1)))
+    wp.launch_tiled(
+      _large_jforce(jforce_dim),
+      dim=n,
+      inputs=[
+        d.efc.J_rownnz,
+        d.efc.J_rowadr,
+        d.efc.J_colind,
+        d.efc.J,
+        d.efc.force,
+        lg.round,
+        unit,
+        lg.nhead,
+        lg.heads,
+        lg.head_nrow,
+        ctx.dof2row,
+        done,
+        lg.flips,
+        problems,
+      ],
+      block_dim=jforce_dim,
+    )
+  wp.launch(
+    _large_grad(rhs, m.opt.cone == types.ConeType.ELLIPTIC),
+    dim=(n, lanes),
+    inputs=[
+      m.opt.iterations,
+      d.efc.J,
+      d.efc.force,
+      lg.round,
+      unit,
+      lanes,
+      ctx.ntile.reshape(flat),
+      ctx.Ma,
+      ctx.qfrc_smooth,
+      lg.flips,
+      lg.factor_cone,
+      problems,
+    ],
+    outputs=[grad, done, ctx.search_unchanged.reshape(flat), lg.factor_mode],
+  )
+  _factor_large(m, d, ctx, g, lg)
+  wp.launch_tiled(
+    _large_test(int(m.opt.warn_overflow)),
+    dim=n,
+    inputs=[
+      m.opt.tolerance,
+      m.opt.iterations,
+      lg.round,
+      unit,
+      ctx.scale.reshape(flat),
+      ctx.alpha.reshape(flat),
+      ctx.improvement.reshape(flat),
+      ctx.newton_decrement.reshape(flat),
+      grad,
+      problems,
+    ],
+    outputs=[d.solver_niter, d.overflow, done, ctx.search_unchanged.reshape(flat), lg.factor_mode, lg.flips, lg.active],
+    block_dim=_TILE,
+  )
+  wp.launch(_large_round_end, dim=1, outputs=[lg.round])
+
+
+def _large_setup(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups) -> "_Large | None":
+  """The large groups' state and problems for a step, None for models without large groups."""
+  if not _large_nv(m):
+    return None
+  flat = d.nworld * m.ntree
+  lg = _create_large(m, d, ctx.qacc.shape[1])
+  pool = lg.pool
+  wp.launch(
+    _large_order,
+    dim=pool.unit.shape[0],
+    inputs=[ctx.group_count, ctx.group_list, ctx.ntile.reshape(flat)],
+    outputs=[lg.ntile_count, lg.ntile_slot],
+  )
+  wp.launch(
+    _large_init,
+    dim=pool.unit.shape[0],
+    inputs=[
+      m.ntree,
+      ctx.group_count,
+      ctx.group_list,
+      ctx.tilebase.reshape(flat),
+      ctx.ntile.reshape(flat),
+      ctx.vbase.reshape(flat),
+      g.group_nv.reshape(flat),
+      lg.ntile_count,
+      lg.ntile_slot,
+      _large_tile(m, d),
+    ],
+    outputs=[
+      lg.round,
+      lg.active,
+      pool.world,
+      pool.base,
+      pool.ntile,
+      pool.vbase,
+      pool.ndof,
+      pool.unit,
+      lg.nhead,
+      lg.flips,
+      lg.factor_mode,
+      lg.done,
+    ],
+  )
+  return lg
+
+
+def _solve_large(
+  m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lg: "_Large", rhs: bool = False
+):
+  """The groups of list 4 by rounds, as the world solver's iterations.
+
+  A round is the world solver's iteration in a launch per phase, ending with the convergence test,
+  which counts the groups that take another.
+  """
+  lanes = _large_lanes(d)
+  wp.launch(
+    _large_heads,
+    dim=(lg.pool.unit.shape[0], lanes),
+    inputs=[
+      d.contact.dim,
+      d.contact.efc_address,
+      d.efc.type,
+      d.efc.id,
+      lg.pool.unit,
+      lanes,
+      g.group_nefc.reshape(d.nworld * m.ntree),
+      _problems(m, d, ctx, g),
+    ],
+    outputs=[lg.nhead, lg.heads, lg.head_nrow],
+  )
+  if rhs:
+    _large_round(m, d, ctx, g, lg, rhs)
+  else:
+    # (only with conditional graph nodes, see _large_nv)
+    wp.capture_while(lg.active, while_body=_large_round, m=m, d=d, ctx=ctx, g=g, lg=lg, rhs=rhs)
