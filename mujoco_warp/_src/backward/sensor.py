@@ -117,6 +117,30 @@ def _axis_body(
   return index
 
 
+@wp.func
+def _axis_contract(q: wp.quat, local: wp.vec3, bar: wp.vec3) -> float:
+  return wp.dot(math.rot_vec_quat(local, q), bar)
+
+
+@wp.func
+def _inertial_axis_vjp(
+  # Data in:
+  xquat_in: wp.array2d[wp.quat],
+  xiquat_in: wp.array2d[wp.quat],
+  # In:
+  w: int,
+  body: int,
+  local: wp.vec3,
+  bar: wp.vec3,
+  # Out:
+  body_iquat_grad_out: wp.array2d[wp.quat],
+):
+  # xiquat = xquat * body_iquat. Left multiplication transposes to its conjugate.
+  q_bar = wp.grad(_axis_contract)(xiquat_in[w, body], local, bar)[0]
+  local_bar = math.mul_quat(math.quat_inv(xquat_in[w, body]), q_bar)
+  wp.atomic_add(body_iquat_grad_out, w % body_iquat_grad_out.shape[0], body, local_bar)
+
+
 @cache_kernel
 def _motion_vjp(nv: int, deterministic: bool = False):
   module_options = {"enable_backward": False}
@@ -167,6 +191,7 @@ def _motion_vjp(nv: int, deterministic: bool = False):
     acc_bar_out: wp.array2d[wp.spatial_vector],
     momentum_bar_out: wp.array2d[wp.vec3],
     res_com_out: wp.array2d[wp.vec3],
+    body_iquat_grad_out: wp.array2d[wp.quat],
   ):
     w, s = wp.tid()
     kind = sensor_type[s]
@@ -195,11 +220,18 @@ def _motion_vjp(nv: int, deterministic: bool = False):
     if kind == SensorType.FRAMEXAXIS or kind == SensorType.FRAMEYAXIS or kind == SensorType.FRAMEZAXIS:
       objtype, reftype, ref = sensor_objtype[s], sensor_reftype[s], sensor_refid[s]
       rotation = sensor._get_mat(xquat_in, xiquat_in, geom_xquat_in, site_xquat_in, cam_xmat_in, w, objtype, obj)
-      axis = rotation[:, kind - int(SensorType.FRAMEXAXIS)]
+      column = kind - int(SensorType.FRAMEXAXIS)
+      axis = rotation[:, column]
       if ref >= 0:
+        if reftype == ObjType.BODY and body_iquat_grad_out:
+          _inertial_axis_vjp(xquat_in, xiquat_in, w, ref, bar, axis, body_iquat_grad_out)
         bar = sensor._get_mat(xquat_in, xiquat_in, geom_xquat_in, site_xquat_in, cam_xmat_in, w, reftype, ref) @ bar
         other = _axis_body(geom_bodyid, site_bodyid, reftype, ref)
         wp.atomic_add(xquat_grad_out, w, other, smooth_bwd.mocap_quat_vjp(xquat_in[w, other], wp.cross(bar, axis)))
+      if objtype == ObjType.BODY and body_iquat_grad_out:
+        basis = wp.vec3()
+        basis[column] = 1.0
+        _inertial_axis_vjp(xquat_in, xiquat_in, w, obj, basis, bar, body_iquat_grad_out)
       owner = _axis_body(geom_bodyid, site_bodyid, objtype, obj)
       wp.atomic_add(xquat_grad_out, w, owner, smooth_bwd.mocap_quat_vjp(xquat_in[w, owner], wp.cross(axis, bar)))
       return
@@ -290,6 +322,7 @@ def motion_backward(step: SavedStep, d: Data, scratch: SensorWorkspace):
       scratch.acceleration,
       scratch.momentum,
       scratch.com,
+      m.body_iquat.grad,
     ],
   )
 

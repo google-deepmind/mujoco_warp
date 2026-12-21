@@ -74,6 +74,91 @@ def _check_sensor_derivatives(test, mjm, d, out, seed, velocity_seed, rtol=2e-4,
 
 
 class SensorTest(parameterized.TestCase):
+  @parameterized.parameters((1, 1), (2, 1), (2, 2))
+  def test_inertial_parameters(self, nworld, batch):
+    """The measured axes and the origin of angular momentum move with the inertial frames."""
+    names = ("body_mass", "body_ipos", "body_iquat")
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="root">
+            <joint axis="0 0 1"/>
+            <inertial pos=".1 .2 0" mass="1" diaginertia=".1 .2 .25" euler="10 20 30"/>
+            <body name="arm" pos=".3 -.2 .1">
+              <joint axis="1 0 0"/>
+              <inertial pos="0 .1 .2" mass=".7" diaginertia=".03 .04 .05" euler="5 -20 10"/>
+            </body>
+          </body>
+        </worldbody>
+        <sensor>
+          <framexaxis objtype="body" objname="arm" reftype="body" refname="root"/>
+          <subtreeangmom body="root"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      batch_sizes={name: batch for name in (*names, "body_subtreemass")},
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    out.sensordata.requires_grad = True
+    out.sensordata.fill_(wp.inf)
+    parameters = {name: getattr(m, name).numpy().astype(float) for name in names}
+    if batch == 2:
+      parameters["body_mass"][1, 2] *= 1.3
+      parameters["body_ipos"][1, 1, 0] += 0.2
+      mujoco.mju_quatIntegrate(parameters["body_iquat"][1, 2], np.array([0.3, -0.2, 0.5]), 0.4)
+    for name in names:
+      field = getattr(m, name)
+      field.assign(parameters[name].astype(np.float32))
+      field.requires_grad = True
+    mjw.set_const(m, d, groups=mjw.SetConstGroup.FIXED)
+    q = np.array([[0.1, -0.4], [-0.3, 0.2]], np.float32)[:nworld]
+    v = np.array([[2.0, 0.3], [-1.0, 0.7]], np.float32)[:nworld]
+    d.qpos.assign(q)
+    d.qvel.assign(v)
+    seed = np.array([[0.3, 0.6, -0.2, 0.4, 0.7, 1.0], [-0.1, -0.6, 0.4, 0.1, 0.6, -0.5]], np.float32)[:nworld]
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    tape.backward(grads={out.sensordata: wp.array(seed)})
+
+    def reference():
+      result = []
+      for w in range(nworld):
+        for name in names:
+          getattr(mjm, name)[:] = parameters[name][w % batch]
+        mujoco.mj_setConst(mjm, mjd)
+        mjd.qpos[:], mjd.qvel[:] = q[w], v[w]
+        mujoco.mj_step(mjm, mjd)
+        result.append(mjd.sensordata.copy())
+      return np.array(result)
+
+    actual = out.sensordata.numpy()
+    np.testing.assert_allclose(actual, reference(), rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*actual))
+    for name in names:
+      grad = getattr(m, name).grad.numpy()
+      for row in range(batch):
+        for b in (1, 2):
+          original = parameters[name][row, b].copy()
+          for axis in np.eye(1 if name == "body_mass" else 3):
+            values, losses = [], []
+            for h in (-1e-5, 1e-5):
+              value = original.copy()
+              if name == "body_iquat":
+                mujoco.mju_quatIntegrate(value, axis, h)
+              else:
+                value += h * axis.reshape(value.shape)
+              parameters[name][row, b] = value
+              values.append(value)
+              losses.append(np.sum(seed * reference()))
+            parameters[name][row, b] = original
+            derivative = np.sum(grad[row, b] * (values[1] - values[0])) / 2e-5
+            np.testing.assert_allclose(derivative, (losses[1] - losses[0]) / 2e-5, rtol=2e-4, atol=2e-5, err_msg=name)
+
   def test_state_only(self):
     """A state-only tape on a sensor model needs no sensor cotangents."""
     mjm, _, m, d = test_data.fixture(

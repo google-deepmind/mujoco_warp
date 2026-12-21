@@ -2359,6 +2359,7 @@ def _body_param_vjp(
     body_ipos: wp.array2d[wp.vec3],
     body_iquat: wp.array2d[wp.quat],
     body_mass: wp.array2d[float],
+    body_subtreemass: wp.array2d[float],
     body_inertia: wp.array2d[wp.vec3],
     # Data in:
     xfrc_applied_in: wp.array2d[wp.spatial_vector],
@@ -2370,6 +2371,7 @@ def _body_param_vjp(
     stride: int,
     adj_cinert: wp.array2d[vec10],
     adj_cfrc_body: wp.array2d[wp.spatial_vector],
+    ceff: wp.array2d[wp.vec3],
     # Out:
     body_mass_grad_out: wp.array2d[float],
     body_inertia_grad_out: wp.array2d[wp.vec3],
@@ -2377,21 +2379,31 @@ def _body_param_vjp(
     body_iquat_grad_out: wp.array2d[wp.quat],
   ):
     start, b = wp.tid()
-    if body_weldid[b] == 0:
+    if b == 0 or (body_weldid[b] == 0 and not ceff):
       return
 
     # All worlds assigned to this thread contribute to the same model rows.
+    root = body_rootid[b]
     mass, inertia, ipos, iquat = float(0.0), wp.vec3(), wp.vec3(), wp.quat()
     for w in range(start, adj_cinert.shape[0], stride):
-      # Changes of the common spatial origin cancel between inertia and motion.
-      offset = xipos_in[w, b] - subtree_com_in[w, body_rootid[b]]
+      offset = xipos_in[w, b] - subtree_com_in[w, root]
+      mb = body_mass[w % body_mass.shape[0], b]
       mass_bar, inertia_bar, quat_bar, pos_bar, _ = wp.grad(_cinert_contract)(
-        body_mass[w % body_mass.shape[0], b],
+        mb,
         body_inertia[w % body_inertia.shape[0], b],
         xiquat_in[w, b],
         offset,
         adj_cinert[w, b],
       )
+      # Angular momentum is measured about the root COM, which moves with mass and ipos.
+      if wp.static(body_mass_grad or body_ipos_grad) and ceff:
+        total = body_subtreemass[w % body_subtreemass.shape[0], root]
+        if total >= MJ_MINVAL:
+          com_bar = ceff[w, root] / total
+          mass_bar += wp.dot(offset, com_bar)
+          pos_bar += mb * com_bar
+        elif b == root:
+          pos_bar += ceff[w, root]
       if wp.static(body_mass_grad):
         mass += mass_bar
       if wp.static(body_inertia_grad):
@@ -2481,7 +2493,7 @@ def _dof_param_vjp(deterministic: bool = False):
 
 
 @event_scope
-def _smooth_params_backward(m: Model, d: Data, bc: BackwardContext):
+def _smooth_params_backward(m: Model, d: Data, bc: BackwardContext, ceff: wp.array | None):
   """Project local RNE derivatives onto body parameters and accumulate DOF gradients."""
   deterministic = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   if bc.adj_cinert is not None:
@@ -2500,6 +2512,7 @@ def _smooth_params_backward(m: Model, d: Data, bc: BackwardContext):
         m.body_ipos,
         m.body_iquat,
         m.body_mass,
+        m.body_subtreemass,
         m.body_inertia,
         d.xfrc_applied,
         d.xquat,
@@ -2509,6 +2522,7 @@ def _smooth_params_backward(m: Model, d: Data, bc: BackwardContext):
         stride,
         bc.adj_cinert,
         bc.adj_cfrc_body,
+        ceff,
       ],
       outputs=[p.grad for p in params],
     )
@@ -2947,4 +2961,4 @@ def smooth_backward(
     _rne_backward(m, d_bwd, bc, uses_velocity_solve=uses_velocity_solve, motion=motion)
     if m.nmocap:
       kinematics_mocap_backward(m, d_bwd, bc)
-  _smooth_params_backward(m, d_bwd, bc)
+  _smooth_params_backward(m, d_bwd, bc, bc.ceff if motion is not None else None)
