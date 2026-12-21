@@ -39,8 +39,9 @@ _REL_TOL = 1e-4
 
 # Finite-difference steps of the Data inputs. The default law drops negative edge tension from
 # its metric and stable Neo-Hookean clamps eigenvalues, both kinks of the step map, so the qpos
-# step is small; the qvel step moves positions by the same amount over one timestep.
-_INPUT_EPS = {"qpos": 1e-7, "qvel": 1e-7, "qfrc_applied": 1e-5, "xfrc_applied": 1e-5}
+# step is small; the qvel step moves positions by the same amount over one timestep. plastic holds
+# the reference frames of 1D rod chains and is empty otherwise.
+_INPUT_EPS = {"qpos": 1e-7, "qvel": 1e-7, "qfrc_applied": 1e-5, "xfrc_applied": 1e-5, "plastic": 1e-6}
 
 _SOLID_PARAMS = ("flex_stiffness", "flex_damping", "flexedge_length0")
 _ALL_PARAMS = _SOLID_PARAMS + ("eq_solref", "eq_solimp")
@@ -179,7 +180,7 @@ class _Rollout:
     self.inputs = {}
     for i, name in enumerate(_INPUT_EPS):
       value = vars(d)[name].numpy()
-      if perturb and d.nworld == 2:
+      if perturb and d.nworld == 2 and name != "plastic":
         value[1] *= 1.0 + _values(value[1].shape, 0.5, i + 1.0)
         vars(d)[name].assign(value)
       self.inputs[name] = value.astype(np.float64)
@@ -189,21 +190,26 @@ class _Rollout:
       data.qpos.fill_(wp.inf)
       data.qvel.fill_(wp.inf)
       data.qacc.fill_(wp.inf)
+      data.plastic.fill_(wp.inf)
       if self.eq_active is not None:
         data.eq_active.assign(self.eq_active)
     for name in params:
       vars(m)[name].requires_grad = True
     self.wqpos = _values((d.nworld, mjm.nq), 1.0, 3.0).astype(np.float64)
     self.wqvel = _values((d.nworld, mjm.nv), 1.0, 4.0).astype(np.float64)
+    self.wplastic = _values((d.nworld, mjm.nplastic), 1.0, 5.0).astype(np.float64)
     self.seed_qpos = wp.array(self.wqpos, dtype=float)
     self.seed_qvel = wp.array(self.wqvel, dtype=float)
+    self.seed_plastic = wp.array(self.wplastic, dtype=float)
     self.tape = None
 
   def pullback(self, **seeds):
-    """Backpropagates loss = sum_w wqpos[w] . qpos[w] + wqvel[w] . qvel[w] plus output seeds."""
+    """Backpropagates the loss of wqpos, wqvel and wplastic on the last state plus output seeds."""
     self.tape.zero()
     wp.copy(self.d[-1].qpos.grad, self.seed_qpos)
     wp.copy(self.d[-1].qvel.grad, self.seed_qvel)
+    if self.seed_plastic.size:
+      wp.copy(self.d[-1].plastic.grad, self.seed_plastic)
     for name, seed in seeds.items():
       vars(self.d[-1])[name].grad.assign(seed)
     self.tape.backward()
@@ -228,15 +234,15 @@ class _Rollout:
     for name, value in self.inputs.items():
       getattr(self.mjd, name)[:] = inputs.get(name, value[world])
     mujoco.mj_step(self.mjc, self.mjd, self.nstep)
-    return self.wqpos[world] @ self.mjd.qpos + self.wqvel[world] @ self.mjd.qvel
+    return self.wqpos[world] @ self.mjd.qpos + self.wqvel[world] @ self.mjd.qvel + self.wplastic[world] @ self.mjd.plastic
 
-  def fd_input(self, name, world):
+  def fd_input(self, name, world, mask=None):
     """Finite differences of one world's loss in a Data input."""
     x0 = self.inputs[name][world]
     eps = _INPUT_EPS[name] / (self.mjc.opt.timestep if name == "qvel" else 1.0)
-    return _central(lambda x: self.loss(world, **{name: x}), x0, np.full(x0.shape, eps))
+    return _central(lambda x: self.loss(world, **{name: x}), x0, np.full(x0.shape, eps), mask)
 
-  def fd_param(self, name, eps=1e-6, mask=None):
+  def fd_param(self, name, eps=1e-6, mask=None, steps=None):
     """Finite differences of the loss summed over worlds in a Model parameter."""
     array = getattr(self.mjc, name)
     base = array.copy()
@@ -251,7 +257,9 @@ class _Rollout:
     kind = np.arange(base.size) % period
     scale = np.zeros(period)
     np.maximum.at(scale, kind, np.abs(base.ravel()))
-    grad = _central(fn, base, eps * np.where(scale > 0.0, scale, scale.max())[kind].reshape(base.shape), mask)
+    if steps is None:
+      steps = eps * np.where(scale > 0.0, scale, scale.max())[kind].reshape(base.shape)
+    grad = _central(fn, base, steps, mask)
     array[:] = base
     return grad
 
@@ -573,8 +581,7 @@ class FlexTest(parameterized.TestCase):
         np.testing.assert_array_equal(actual, grad)
 
   @parameterized.named_parameters(
-    dict(testcase_name="rod", reason="dimension other than 3", flex='dim="1" count="4 1 1"'),
-    dict(testcase_name="shell", reason="dimension other than 3", flex='dim="2" count="3 3 1"'),
+    dict(testcase_name="shell", reason="dimension other than 1 or 3", flex='dim="2" count="3 3 1"'),
     dict(testcase_name="interpolated", reason="interpolated flexes", flex='dim="3" count="3 3 3" dof="trilinear"'),
     dict(
       testcase_name="jointed_parent",

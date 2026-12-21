@@ -30,6 +30,7 @@ import warp as wp
 from mujoco_warp._src import derivative
 from mujoco_warp._src import diff
 from mujoco_warp._src import forward
+from mujoco_warp._src import passive
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
 from mujoco_warp._src import support
@@ -82,12 +83,29 @@ _REPLAY_FLEX_FIELDS = (
   "flexedge_length",
   "flexedge_velocity",
 )
+# 1D rod reference frames of smooth.flex and the chain cache of passive.eval_rod_chains.
+_REPLAY_ROD_FIELDS = (
+  "flex_rod_chain_valid",
+  "flex_rod_ref_ok",
+  "flex_rod_frame0_loc",
+  "flex_rod_frame0_ref",
+  "flex_rod_tail_loc",
+  "flex_rodhinge_om0",
+  "flex_rod_chain_ok",
+  "flex_rodhinge_g",
+  "flex_rodhinge_Wk",
+  "flex_rodhinge_Wd",
+  "flex_rodedge_ktheta",
+  "flex_rodedge_grad",
+  "flex_rodedge_frc",
+  "flex_rod_end_torque",
+)
 
 KINEMATICS_IN_FIELDS = ("qpos",)
 KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat")
-STEP_IN_FIELDS = ("qpos", "qvel", "act", "ctrl", "qfrc_applied", "xfrc_applied")
+STEP_IN_FIELDS = ("qpos", "qvel", "act", "plastic", "ctrl", "qfrc_applied", "xfrc_applied")
 STEP_OUT_FIELDS = (*STEP_IN_FIELDS, "act_dot", "qacc", *KINEMATICS_OUT_FIELDS)
-_REPLAY_FIELDS = ("qpos", "qvel", "act", *_USER_FIELDS)
+_REPLAY_FIELDS = ("qpos", "qvel", "act", "plastic", *_USER_FIELDS)
 
 
 @wp.kernel(enable_backward=False)
@@ -331,10 +349,11 @@ def _replay_kinematics(m: Model, d_bwd: Data) -> Data:
   smooth.kinematics(m, poses)
   smooth.com_pos(m, poses)
   if m.nflex:
-    poses = dataclasses.replace(
-      poses, **{name: wp.empty_like(vars(poses)[name], requires_grad=False) for name in _REPLAY_FLEX_FIELDS}
-    )
+    names = _REPLAY_FLEX_FIELDS + (_REPLAY_ROD_FIELDS if m.nflexrodedge else ())
+    poses = dataclasses.replace(poses, **{name: wp.empty_like(vars(poses)[name], requires_grad=False) for name in names})
     smooth.flex(m, poses)
+    if m.nflexrodedge:
+      passive.eval_rod_chains(m, poses)
   return poses
 
 
@@ -656,7 +675,7 @@ def step_backward(m: Model, d: Data, d_out: Data | None = None):
   _accumulate_copies(d, d_out, ("ctrl", "qfrc_applied", "xfrc_applied"))
 
   if is_discrete:
-    flex_bwd.flex_backward(m, d_bwd, bc)
+    flex_bwd.flex_backward(m, d_out, d_bwd, bc)
     smooth_bwd.applied_forces_backward(m, d, d_bwd, bc.lam)
   else:
     constraint_bwd.constraint_backward(m, d_bwd, bc)
