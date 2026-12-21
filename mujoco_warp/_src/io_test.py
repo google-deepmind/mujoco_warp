@@ -448,6 +448,84 @@ _MESH_RANDOMIZE_XML = """
 
 class IOTest(parameterized.TestCase):
   @parameterized.named_parameters(
+    ("on_grid", "0.3", "0.6", [0.0, 1.0, 2.0, 3.0, 5.0, 7.0, 9.0]),
+    ("off_grid", "0.15", "0.35", [0.0, 2.0, 4.5, 7.5, 9.0]),
+    ("substep_key", "0.04", "0.35", [0.0, 129.0 / 31.0, 189.0 / 31.0, 249.0 / 31.0, 9.0]),
+  )
+  def test_make_trajectory_uses_timestep_grid(self, middle, end, expected):
+    model = mujoco.MjModel.from_xml_string(f"""
+      <mujoco>
+        <option timestep="0.1"/>
+        <worldbody>
+          <body>
+            <joint name="joint"/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="joint"/>
+        </actuator>
+        <keyframe>
+          <key ctrl="0"/>
+          <key time="{middle}" ctrl="3"/>
+          <key time="{end}" ctrl="9"/>
+        </keyframe>
+      </mujoco>
+    """)
+    np.testing.assert_allclose(io.make_trajectory(model, [0, 1, 2]), np.array(expected)[:, None])
+
+  def _keyframe_model(self, timestep):
+    return mujoco.MjModel.from_xml_string(f"""
+      <mujoco>
+        <option timestep="{timestep}"/>
+        <worldbody>
+          <body>
+            <joint name="joint"/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="joint"/>
+        </actuator>
+        <keyframe>
+          <key ctrl="0"/>
+          <key time="1" ctrl="1"/>
+        </keyframe>
+      </mujoco>
+    """)
+
+  @parameterized.named_parameters(
+    ("decimal", 0.009, 9.117, 1013),
+    ("accumulated", 0.002, 0.024000000000000007, 12),
+    ("tiny_positive", 0.1, 1e-20, 1),
+  )
+  def test_make_trajectory_roundoff(self, timestep, end, final_tick):
+    model = self._keyframe_model(timestep)
+    model.key_time[1] = end
+    controls = io.make_trajectory(model, [0, 1])
+    self.assertEqual(controls.shape, (final_tick + 1, 1))
+    np.testing.assert_array_equal(controls[[0, -1], 0], [0, 1])
+
+  def test_make_trajectory_empty_and_single_key(self):
+    model = self._keyframe_model(0.1)
+    self.assertEqual(io.make_trajectory(model, []).shape, (0,))
+    model.key_ctrl[0, 0] = 2
+    np.testing.assert_array_equal(io.make_trajectory(model, [0]), [[2.0]])
+
+  @parameterized.named_parameters(
+    ("nonzero_start", 0.1, 0.2),
+    ("duplicate", 0.0, 0.0),
+    ("decreasing", 0.0, -0.1),
+    ("nan", 0.0, np.nan),
+    ("infinity", 0.0, np.inf),
+  )
+  def test_make_trajectory_rejects_invalid_time(self, start, end):
+    model = self._keyframe_model(0.1)
+    model.key_time[:] = [start, end]
+    with self.assertRaises(ValueError):
+      io.make_trajectory(model, [0, 1])
+
+  @parameterized.named_parameters(
     dict(
       testcase_name="control_timestamps",
       times=np.array([0.0, 0.1, 0.4]),
