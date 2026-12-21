@@ -2740,7 +2740,7 @@ def euler(m: Model, d: Data):
     qLDiagInv = wp.empty((d.nworld, m.nv), dtype=float)
     x_scratch = wp.empty_like(qacc) if (m.opt.deterministic & DeterminismType.ATOMICS) else None
 
-    def _prepare_damping():
+    def _solve_damping():
       if enable_sleep:
         smooth.copy_M_awake(m, d, M)
       else:
@@ -2767,16 +2767,6 @@ def euler(m: Model, d: Data):
         ],
         outputs=[M],
       )
-
-    # A recorded step needs the velocity matrix on both branches, even at zero
-    # damping. The coefficients can change between replays of the same tape.
-    save_matrix = d.qacc.requires_grad
-    if save_matrix:
-      _prepare_damping()
-
-    def _solve_damping():
-      if not save_matrix:
-        _prepare_damping()
       smooth.factor_solve_i(m, d, M, qLD, qLDiagInv, qacc, d.efc.Ma, store_factor=False, x_scratch=x_scratch)
 
     if m.opt.graph_conditional:

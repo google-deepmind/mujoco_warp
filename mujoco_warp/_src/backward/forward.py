@@ -797,14 +797,26 @@ def _uses_velocity_solve(m: Model) -> bool:
   return False
 
 
-def _step_callbacks(step: SavedStep):
+def _step_callbacks(step: SavedStep, conditional_euler: bool):
   """Borrow integration arrays at the forward kernels that produce or consume them."""
   m, d, integration = step.m, step.d_out, step.integration
   if not m.nv or not _uses_velocity_solve(m):
     return {}
 
+  has_damp = None
+
+  def save_euler_check(args):
+    nonlocal has_damp
+    has_damp = args["has_damp_out"]
+    # With zero damping the velocity matrix is M. A damped solve replaces this binding.
+    integration.Q = d.M
+
   def save_qacc_step(args):
     integration.qacc_step = args["qacc_step_in"]
+    if has_damp is not None and d.qacc.device.is_capturing:
+      # Capture visits both branches, but only the damped branch writes Q at runtime.
+      # Keep the same buffer valid when a later graph launch skips the solve.
+      wp.capture_if(has_damp, on_false=lambda: wp.copy(integration.Q, d.M))
 
   def save_euler(args):
     integration.Q = args["M_integration_out"]
@@ -820,6 +832,8 @@ def _step_callbacks(step: SavedStep):
   # and advances with the separate acceleration from the velocity solve.
   callbacks = {forward._next_velocity(False, True, warn, True): save_qacc_step}
   if m.opt.integrator == IntegratorType.EULER:
+    if conditional_euler:
+      callbacks[forward._has_euler_damping] = save_euler_check
     callbacks[forward._euler_damp_qfrc(False)] = save_euler
   else:
     flags = m.opt.disableflags
@@ -833,12 +847,21 @@ def _step_callbacks(step: SavedStep):
   return callbacks
 
 
+def _step_recording(m: Model, steps: tuple[SavedStep, ...], save_outputs=None) -> diff.Recording:
+  """Match the current forward's branching policy, including when replaying an earlier step."""
+  conditional_euler = m.opt.integrator == IntegratorType.EULER and m.opt.graph_conditional
+  optional = ()
+  if conditional_euler and not wp.get_device().is_capturing:
+    optional = (forward._euler_damp_qfrc(False),)
+  return diff.Recording(steps, lambda step: _step_callbacks(step, conditional_euler), save_outputs, optional_kernels=optional)
+
+
 def record_integrator(integrator: IntegratorType, _tape: wp.Tape | None, m: Model, d: Data) -> diff.Recording | None:
   """Refresh a step's integration arrays when replay uses the saved qacc and efc.Ma."""
   if m.opt.integrator != integrator or (m.opt.enableflags & EnableBit.SLEEP):
     return None
   steps = io_bwd.step_replays(m, d)
-  return diff.Recording(steps, _step_callbacks) if steps else None
+  return _step_recording(m, steps) if steps else None
 
 
 @wp.kernel(enable_backward=False)
@@ -881,7 +904,7 @@ def record_step(tape: wp.Tape | None, m: Model, d: Data, d_out: Data | None = No
       if reasons:
         raise NotImplementedError(", ".join(reasons))
     steps = (io_bwd.save_step_inputs(tape, m, d, d_out, _model_info(m), STEP_MODEL_FIELDS),)
-  return diff.Recording(steps, _step_callbacks, _save_step_outputs)
+  return _step_recording(m, steps, _save_step_outputs)
 
 
 def record_kinematics(tape: wp.Tape | None, m: Model, d: Data) -> diff.Recording | None:

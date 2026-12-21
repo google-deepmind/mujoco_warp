@@ -149,9 +149,9 @@ class ForwardTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*expected.numpy()))
 
-  @parameterized.parameters(1, 2)
-  def test_euler_zero_damping_replay(self, nworld):
-    """A taped Euler step keeps the correct matrix when a replay skips the damping solve."""
+  @parameterized.product(nworld=(1, 2), save_solution=(False, True), capture=(False, True))
+  def test_euler_zero_damping_replay(self, nworld, save_solution, capture):
+    """Full steps and checkpoint restores track damping changes through zero."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -172,20 +172,40 @@ class ForwardTest(parameterized.TestCase):
     out.qvel.fill_(wp.inf)
     with wp.Tape() as tape:
       mjw.step(m, d, out)
+    _, step = next(diff.recorded_states(tape))
+    self.assertIs(step.integration.Q, out.M)
     seed = wp.ones_like(out.qvel)
 
     def replay():
-      mjw.step(m, d, out)
+      if save_solution:
+        wp.copy(out.time, d.time)
+        wp.copy(out.qpos, d.qpos)
+        wp.copy(out.qvel, d.qvel)
+        mjw.euler(m, out)
+      else:
+        mjw.step(m, d, out)
       tape.zero()
       tape.backward(grads={out.qvel: seed})
 
     replay()
-    with wp.ScopedCapture() as capture:
-      replay()
+    if capture:
+      with wp.ScopedCapture() as graph:
+        replay()
     for scale in (0.0, 1.0, 0.0):
       damping = scale * np.array([[3.0], [1.5]], np.float32)[:nworld]
       m.dof_damping.assign(damping)
-      wp.capture_launch(capture.graph)
+      if save_solution:
+        # For this unit mass, Ma = qacc. At zero damping Euler must ignore Ma.
+        out.qacc.assign(2.0 - damping * velocity)
+        if scale:
+          wp.copy(out.efc.Ma, out.qacc)
+        else:
+          out.efc.Ma.fill_(wp.inf)
+      if capture:
+        wp.capture_launch(graph.graph)
+      else:
+        replay()
+        self.assertEqual(step.integration.Q is out.M, scale == 0.0)
       dt = mjm.opt.timestep
       gain = 1.0 / (1.0 + dt * damping)
       expected = (velocity + dt * 2.0) * gain
