@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
-"""Adjoints for ray queries on the recorded surface."""
+"""Backward pass for ray queries."""
 
 import warp as wp
 
@@ -189,6 +188,7 @@ def record_rays(
 
 
 def rays_backward(q: SavedRay):
+  """Differentiate hit distances and normals with the hit geom fixed."""
   wp.launch(
     _rays_vjp(q.deterministic),
     dim=q.hits.shape,

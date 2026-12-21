@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Tests for convex and heightfield contact adjoints."""
+"""Tests for convex and heightfield contact backward passes."""
 
 import mujoco
 import numpy as np

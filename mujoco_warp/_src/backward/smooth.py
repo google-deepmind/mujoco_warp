@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Adjoints for rigid-body kinematics and smooth dynamics."""
+"""Backward pass for rigid-body kinematics and smooth dynamics."""
 
 import dataclasses
 from math import lcm

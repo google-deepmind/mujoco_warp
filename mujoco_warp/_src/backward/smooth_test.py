@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
-"""Tests for smooth dynamics adjoints."""
+"""Tests for kinematics and smooth dynamics backward pass."""
 
 import mujoco
 import numpy as np

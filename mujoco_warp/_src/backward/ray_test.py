@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
-"""Tests for fixed-hit ray derivatives."""
+"""Tests for ray query backward pass."""
 
 import mujoco
 import numpy as np

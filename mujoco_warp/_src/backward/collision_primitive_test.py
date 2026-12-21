@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
-"""Tests for primitive contact-geometry adjoints."""
+"""Tests for primitive collision backward pass."""
 
 import mujoco
 import numpy as np

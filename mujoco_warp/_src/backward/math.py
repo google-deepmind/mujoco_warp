@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Adjoints for mathematical operations."""
+"""Backward passes for mathematical operations."""
 
 import warp as wp
 

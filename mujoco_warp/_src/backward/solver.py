@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Adjoints for the Newton constraint solver."""
+"""Backward pass for the Newton constraint solver."""
 
 from typing import Any
 

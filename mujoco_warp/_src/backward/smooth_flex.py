@@ -12,13 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Adjoints for flex forces and equality constraints.
-
-The local contractions differentiate the forces evaluated by the forward, including its
-finite-step elastic damper, and propagate vertex motions through their body attachments.
-The surrounding rigid-body, mass and constraint solves use the ordinary step adjoint.
-Internal cell rotations use Warp's xyzw convention, matching the forward corotational helpers.
-"""
+"""Backward pass for flex forces and equality constraints."""
 
 import numpy as np
 import warp as wp
@@ -49,7 +43,7 @@ _vec8i = wp.types.vector(length=8, dtype=int)
 
 
 def model_reasons(m: Model) -> tuple[str, ...]:
-  """Checks the fixed flex structure before recording a step."""
+  """Return flex features that prevent step differentiation."""
   reasons = []
   if not np.isin(m.flex_dim.numpy(), (2, 3)).all():
     reasons.append("flex dimensions other than 2 and 3")
@@ -185,7 +179,7 @@ def _scatter_points(
   adjoint_bar=None,
   nodes=False,
 ):
-  """Accumulates one set of point cotangents before projecting the combined body gradients."""
+  """Accumulate vertex or node gradients on their attached bodies."""
   wp.launch(
     _scatter_vertex_gradients,
     dim=(d.nworld, m.nflexnode if nodes else m.nflexvert),
@@ -226,7 +220,7 @@ def scatter_vertex_gradients(
   mocap_scale: float = 1.0,
   nodes: bool = False,
 ):
-  """Propagates Cartesian flex losses through interpolation and body attachments."""
+  """Map vertex or node position gradients to qpos and mocap poses."""
   smooth_bwd.clear_kinematic_grads(bc)
   if m.nflexnode and not nodes:
     node_bar = wp.zeros_like(d.flexnode_xpos)
@@ -238,7 +232,7 @@ def scatter_vertex_gradients(
 
 
 def _gather_motion(m: Model, d: Data, lam, *, nodes=False):
-  """Gather velocity, acceleration and solver-adjoint motion through the same point Jacobian."""
+  """Apply each point Jacobian to qvel, qacc and the solver adjoint."""
   positions = d.flexnode_xpos if nodes else d.flexvert_xpos
   velocity, acceleration, adjoint = [wp.empty_like(positions) for _ in range(3)]
   wp.launch(
@@ -291,6 +285,7 @@ def _stretch_contract(
   # Out:
   phi_out: wp.array2d[float],
 ):
+  """Contract stretching forces with the solver adjoint, including finite-step damping."""
   w, elemid = wp.tid()
   f = flex_elemflexid[elemid]
   if flex_interp[f] != 0:
@@ -363,7 +358,7 @@ def _bend_edge(
   xvel: wp.array2d[wp.vec3],
   xlam: wp.array2d[wp.vec3],
 ) -> tuple[float, float]:
-  """Returns the dihedral Jacobian times lambda and the spring plus damping strain."""
+  """Return the dihedral angle derivative along xlam and the damped bending strain."""
   if flap[1] < 0 or (flap[0] != opposite and flap[1] != opposite):
     return 0.0, 0.0
   vertices = wp.vec4i(edge[0], edge[1], flap[0], flap[1])
@@ -386,7 +381,7 @@ def _bend_edge(
 
 @wp.func
 def _triangle_product(matrix: wp.array[float], offset: int, projection: wp.vec3, strain: wp.vec3) -> float:
-  """Contract a symmetric triangle stiffness matrix stored by its upper triangle."""
+  """Apply the packed stiffness matrix to the strain and project the result."""
   a, b, c = matrix[offset], matrix[offset + 1], matrix[offset + 2]
   d, e, g = matrix[offset + 3], matrix[offset + 4], matrix[offset + 5]
   return wp.dot(projection, wp.mat33(a, b, c, b, d, e, c, e, g) * strain)
@@ -412,7 +407,7 @@ def _bend_triangle(
   xvel: wp.array2d[wp.vec3],
   xlam: wp.array2d[wp.vec3],
 ) -> float:
-  """Both mesh and cage triangles use CR1 bending with one rest angle per edge."""
+  """Compute the CR1 bending contribution of a mesh or cage triangle."""
   projection, strain = wp.vec3(), wp.vec3()
   for k in range(3):
     edge = edges[k]
@@ -528,7 +523,7 @@ def _cage_contract(
   # Out:
   phi_out: wp.array2d[float],
 ):
-  """Contract shell stretching and bending on the coarse mesh used by the forward pass."""
+  """Contract shell stretching and bending forces on the coarse mesh."""
   world, triangle = wp.tid()
   f = flex_cageelemflexid[triangle]
   if f < 0 or flex_rigid[f]:
@@ -754,6 +749,7 @@ def _interpolate_vertex_gradients(m, d, vertex_bar, node_bar):
 
 @wp.func
 def _polar_quat(deformation: wp.mat33) -> wp.quat:
+  """Return the cell rotation in Warp's (x, y, z, w) order."""
   return support.mat33_to_quat_polar(deformation)
 
 
@@ -937,7 +933,7 @@ def _interp_strain_contract(
 
 
 def _interp_backward(m, d, velocity, acceleration, adjoint, position_bar, velocity_bar, acceleration_bar, adjoint_bar):
-  """Accumulates node and material cotangents, including the rotation of every cell."""
+  """Differentiate cage forces, cell elasticity and strain constraints."""
   nc, ne = m.flex_cell_map.size, m.eq_flexstrain_adr.size
   rotations = wp.empty((d.nworld, nc + ne), dtype=wp.quat)
   rotation_bar = wp.zeros_like(rotations)
@@ -1036,7 +1032,7 @@ def _interp_backward(m, d, velocity, acceleration, adjoint, position_bar, veloci
 
 @event_scope
 def flex_backward(m: Model, d: Data, bc: BackwardContext):
-  """Adds flex force and edge-equality contributions to step input and parameter gradients."""
+  """Accumulate state and parameter gradients from flex forces and equality constraints."""
   lam = bc.lam
   xvel, xacc, xlam = _gather_motion(m, d, lam)
   xpos_grad, xvel_grad, xacc_grad, xlam_grad = [wp.zeros_like(xvel) for _ in range(4)]

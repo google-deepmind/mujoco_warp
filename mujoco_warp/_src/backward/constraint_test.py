@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
-"""Tests for contact and joint-constraint adjoints."""
+"""Tests for constraint residual backward pass."""
 
 import dataclasses
 

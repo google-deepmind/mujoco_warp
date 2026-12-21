@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Adjoints for primitive contact geometry."""
+"""Backward pass for collisions between primitive shapes."""
 
 import warp as wp
 

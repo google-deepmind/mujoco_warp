@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Adjoints for contact and noncontact constraint residuals."""
+"""Backward pass for contact and noncontact constraint residuals."""
 
 from typing import Any
 

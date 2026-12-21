@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Tests for adjoints of mathematical operations."""
+"""Tests for backward passes of mathematical operations."""
 
 import mujoco
 import numpy as np

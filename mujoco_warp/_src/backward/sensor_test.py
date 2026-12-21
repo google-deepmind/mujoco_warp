@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
-"""End-to-end sensor adjoints of a recorded physics step."""
+"""Tests for sensor backward pass."""
 
 import dataclasses
 
@@ -30,7 +29,7 @@ from mujoco_warp._src.backward.types import BackwardFields
 
 
 def _check_sensor_derivatives(test, mjm, d, out, seed, velocity_seed, rtol=2e-4, atol=2e-5):
-  """Check joint tangents, velocities, controls and applied forces in native double precision."""
+  """Check sensor values against MuJoCo and loss gradients against finite differences."""
   fields = ("qpos", "qvel", "ctrl", "qfrc_applied")
   qpos, qvel, ctrl, force = [getattr(d, k).numpy().astype(float) for k in fields]
   gradients = {k: getattr(d, k).grad.numpy() for k in fields if getattr(d, k).size}
@@ -79,7 +78,7 @@ def _check_sensor_derivatives(test, mjm, d, out, seed, velocity_seed, rtol=2e-4,
 class SensorTest(parameterized.TestCase):
   @parameterized.parameters((1, 1), (2, 1), (2, 2))
   def test_inertial_parameters(self, nworld, batch):
-    """The measured axes and the origin of angular momentum move with the inertial frames."""
+    """Check how inertial frame changes affect measured axes and angular momentum."""
     names = ("body_mass", "body_ipos", "body_iquat")
     mjm, mjd, m, d = test_data.fixture(
       xml="""
@@ -293,7 +292,7 @@ class SensorTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_shared_sensor_inputs(self, nworld):
-    """Sharing the first and third workspaces preserves the first step's force and IMU loss."""
+    """Reusing a workspace preserves the first step's contact force and IMU gradients."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -354,7 +353,7 @@ class SensorTest(parameterized.TestCase):
 
   @parameterized.product(nworld=(1, 2), cone=("pyramidal", "elliptic"))
   def test_net_wrench(self, nworld, cone):
-    """A changing force split moves the centroid and changes the net moment arm."""
+    """Check the effect of force redistribution on the contact centroid and net torque."""
     mjm, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
@@ -403,7 +402,7 @@ class SensorTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_intermediate_sensor(self, nworld):
-    """A sensor seed on the earlier step can extend a shared state-only workspace."""
+    """Check sensor gradients when only the first of two steps requests them."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -454,7 +453,7 @@ class SensorTest(parameterized.TestCase):
 
   @parameterized.product(nworld=(1, 2), case=(("pyramidal", 1, True), ("pyramidal", 3, False), ("elliptic", 3, False)))
   def test_flex_contact_sensor(self, nworld, case):
-    """A force sensor seeds the flex solve. A distance sensor also sees contacts in the gap."""
+    """Check flex contact force and distance gradients, including contacts in the gap."""
     cone, condim, gap = case
     njmax = 0 if gap else 24
     mjm, _, m, d = test_data.fixture(
@@ -560,7 +559,7 @@ class SensorTest(parameterized.TestCase):
 
   @parameterized.product(nworld=(1, 2), free=(False, True))
   def test_inertial_sensors(self, nworld, free):
-    """Reverse the G1 IMU and angular momentum through a nontrivial tree."""
+    """Check IMU and subtree angular momentum gradients with a free or hinged root."""
     joint = "<freejoint/>" if free else '<joint type="hinge" axis="0 1 0"/>'
     mjm, _, m, d = test_data.fixture(
       xml=f"""

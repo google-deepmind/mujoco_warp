@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Adjoints for convex and heightfield contact geometry."""
+"""Backward pass for convex and heightfield contact geometry."""
 
 import warp as wp
 

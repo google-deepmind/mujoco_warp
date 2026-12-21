@@ -26,7 +26,7 @@ wp.set_module_options({"enable_backward": False})
 
 
 def launch_vjp(kernel, dim, pairs, outputs, adj_outputs):
-  """Launches a generated reverse with inputs paired to their cotangents."""
+  """Launch a Warp adjoint with each input paired with its gradient."""
   wp.launch(
     kernel,
     dim=dim,
@@ -39,7 +39,7 @@ def launch_vjp(kernel, dim, pairs, outputs, adj_outputs):
 
 
 def clone_nograd(d: Data) -> Data:
-  """Deep-clone a Data's wp.arrays, grads off, so replay never mutates the tape-tracked d_out."""
+  """Copy all Data arrays, including nested fields, with gradients disabled."""
 
   def clone(value):
     if isinstance(value, wp.array):

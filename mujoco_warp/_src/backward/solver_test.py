@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Tests for constraint solver adjoints."""
+"""Tests for constraint solver backward pass."""
 
 import mujoco
 import numpy as np

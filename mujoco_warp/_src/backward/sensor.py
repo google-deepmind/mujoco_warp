@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
-"""Sensor pullbacks for a recorded step, with the forward reduction and solver branches fixed.
-
-Set `d_out.sensordata.requires_grad = True` before recording a step that feeds a sensor loss.
-State-only tapes skip sensor gradients and keep the fused dynamics kernels.
-"""
+"""Backward pass for sensor measurements."""
 
 import dataclasses
 
@@ -50,7 +45,7 @@ _SUPPORTED = (*_INERTIAL, *_AXES, SensorType.CONTACT, SensorType.JOINTPOS, Senso
 
 
 def model_info(m: Model) -> SensorInfo:
-  """Inspect topology once, outside graph capture. State-only tapes accept every sensor."""
+  """Determine sensor gradient requirements and unsupported features before graph capture."""
   if not m.nsensor:
     return SensorInfo()
   kinds = m.sensor_type.numpy()
@@ -87,7 +82,7 @@ def check_supported(m: Model, info: SensorInfo):
 
 
 def record_contacts(step: SavedStep, callbacks: dict):
-  """Keep the exact signed, sorted IDs. Matching again can change which contact won."""
+  """Save the signed contact IDs selected by each sensor stage."""
   m = step.m
   if step.sensors is None or not step.sensors.ncontact:
     return
@@ -277,7 +272,7 @@ def _motion_vjp(nv: int, deterministic: bool = False):
 
 
 def _motion_backward(step: SavedStep, d: Data):
-  """Accumulate direct sensor seeds before integration consumes the qacc gradient."""
+  """Propagate gradients from joint, frame and inertial sensors."""
   m, d_in, out, bc = step.m, step.d_in, step.d_out, step.context
   wp.launch(
     _motion_vjp(m.nv, bool(m.opt.deterministic & DeterminismType.ATOMICS)),
@@ -377,7 +372,7 @@ def _contact_sensor_vjp(maxmatch: int, deterministic: bool = False):
     res_contact_dist_out: wp.array[float],
     force_bar_out: wp.array[wp.spatial_vector],
   ):
-    """Scatter to the exact contacts chosen by the corresponding forward sensor stage."""
+    """Scatter sensor gradients to the contacts selected in the forward pass."""
     w, index = wp.tid()
     count = wp.min(nmatch[w, index], matchid.shape[2])
     if not count:
@@ -524,7 +519,7 @@ def _contact_sensor_vjp(maxmatch: int, deterministic: bool = False):
 
 
 def _contact_backward(step: SavedStep, d: Data):
-  """Accumulate all sensor stages into the recorded contacts."""
+  """Accumulate contact gradients across sensor stages."""
   m, bc = step.m, step.context
   bc.adj_contact_dist.zero_()
   if bc.adj_contact_force is not None:
@@ -563,7 +558,10 @@ def _contact_backward(step: SavedStep, d: Data):
 
 
 def sensor_backward(step: SavedStep, d: Data, *, contacts: bool):
-  """Accumulate sensor gradients before integration consumes the acceleration seed."""
+  """Propagate and clear sensordata gradients before reversing integration.
+
+  Set `d_out.sensordata.requires_grad = True` before recording the step.
+  """
   bc = step.context
   info = step.sensors
   if info.motion:

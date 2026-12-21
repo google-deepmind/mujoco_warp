@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Adjoints for flex contact geometry."""
+"""Backward pass for flex contact geometry."""
 
 import warp as wp
 

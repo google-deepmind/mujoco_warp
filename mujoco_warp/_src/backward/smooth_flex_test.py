@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Tests for flex force adjoints."""
+"""Tests for flex force backward pass."""
 
 import mujoco
 import numpy as np
@@ -25,11 +25,11 @@ from mujoco_warp import test_data
 
 
 class FlexAdjointTest(parameterized.TestCase):
-  """Shell bending differentiates the same dihedral energy as forward simulation."""
+  """Compare flex gradients with MuJoCo finite differences."""
 
   @parameterized.product(nworld=(1, 2), refresh=(False, True))
   def test_shell_bending(self, nworld, refresh):
-    """Check curved, moving triangles, including shared and boundary edges."""
+    """Check shell bending gradients on a moving mesh with shared and boundary edges."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -101,7 +101,7 @@ class FlexAdjointTest(parameterized.TestCase):
 
   @parameterized.product(nworld=(1, 2), elastic2d=("none", "both"))
   def test_interpolated_flex(self, nworld, elastic2d):
-    """Check volume cells and shell cages against a native force and vertex loss."""
+    """Check acceleration and vertex position gradients for volume cells and shell cages."""
     if elastic2d == "both" and not hasattr(mujoco.MjModel, "nflexcagevert"):
       self.skipTest("Shell cages require MuJoCo 4.1.1 or newer.")
     mjm, _, m, d = test_data.fixture(
