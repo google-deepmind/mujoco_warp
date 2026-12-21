@@ -20,18 +20,9 @@ from typing import Any
 import warp as wp
 
 from mujoco_warp._src import math
-from mujoco_warp._src import util_pkg
 from mujoco_warp._src.types import Data
 
 wp.set_module_options({"enable_backward": False})
-
-
-# TODO(team): Pass cuda_max_registers directly once the minimum Warp supports it.
-def register_limit(limit: int | None) -> dict:
-  """Return the optional per-kernel CUDA register limit on supported Warp versions."""
-  if limit is not None and util_pkg.check_version("warp-lang>=1.18", installed=wp.__version__):
-    return {"cuda_max_registers": limit}
-  return {}
 
 
 def launch_vjp(kernel, dim, pairs, outputs, adj_outputs):

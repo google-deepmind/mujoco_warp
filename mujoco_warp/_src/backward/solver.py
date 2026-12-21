@@ -24,7 +24,6 @@ from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
 from mujoco_warp._src import util_misc
 from mujoco_warp._src.backward import constraint as constraint_bwd
-from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.types import ConeType
 from mujoco_warp._src.types import ConstraintState
@@ -464,19 +463,6 @@ def _contact_support(
   return first, mask, point - subtree_com_in[w, body_rootid[b0]], point - subtree_com_in[w, body_rootid[b1]]
 
 
-# TODO(team): Use wp.bit_count directly once Warp 1.19 is the minimum.
-@wp.func
-def _bit_count(mask: wp.uint64) -> int:
-  if wp.static(hasattr(wp, "bit_count")):
-    return int(wp.bit_count(mask))
-  else:
-    count = int(0)
-    while mask != wp.uint64(0):
-      mask = mask & (mask - wp.uint64(1))
-      count += 1
-    return count
-
-
 @wp.func
 def _contact_column(
   # Model:
@@ -492,7 +478,7 @@ def _contact_column(
 ):
   """Take the next DOF in the forward sparse row's descending order."""
   bit = mask & (wp.uint64(0) - mask)
-  col = nv - 1 - _bit_count(bit - wp.uint64(1))
+  col = nv - 1 - int(wp.bit_count(bit - wp.uint64(1)))
   negative = (bit & first) != wp.uint64(0)
   twist = constraint_bwd.axis_at_point(cdof_in[w, col], wp.where(negative, offset0, offset1))
   if negative:
@@ -553,7 +539,7 @@ def _solve_sparse(
     module="unique",
     enable_backward=False,
     grid_stride=False,
-    **util_bwd.register_limit(None if bordered and not (elliptic or assemble_jacobian) else 144),
+    cuda_max_registers=None if bordered and not (elliptic or assemble_jacobian) else 144,
     module_options={"max_unroll": 32 if bordered else 16},
   )
   def kernel(
@@ -654,7 +640,7 @@ def _solve_sparse(
           negative, mask, offset0, offset1 = _contact_support(
             body_rootid, geom_bodyid, subtree_com_in, body_dofmask, w, contact_geom_in[cid], contact_pos_in[cid]
           )
-          nnz = _bit_count(mask)
+          nnz = int(wp.bit_count(mask))
           if wp.static(split_free_joint):
             # A contact within the tree cancels the whole free base.
             firstbit = wp.uint64(1) << wp.uint64(wp.static(nv - 1))

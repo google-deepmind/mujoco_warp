@@ -249,7 +249,7 @@ def _advance_block(nv: int, nC: int, saved_diagonal: bool = False, free_then_sca
     module="unique",
     enable_backward=False,
     grid_stride=False,
-    **util_bwd.register_limit(128),
+    cuda_max_registers=128,
     module_options={"max_unroll": 32 if bordered else 16},
   )
   def kernel(

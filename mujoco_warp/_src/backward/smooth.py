@@ -1036,7 +1036,7 @@ def _rne_vjp_fused(
   """
   block = max(32, lanes)
 
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, **util_bwd.register_limit(128))
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, cuda_max_registers=128)
   def kernel(
     # Model:
     opt_gravity: wp.array[wp.vec3],
