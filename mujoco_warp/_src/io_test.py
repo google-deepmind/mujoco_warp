@@ -3382,7 +3382,7 @@ class IOTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_contact_surfacevel_roundtrip(self, nworld):
-    """Tests put_data, get_data_into, and reset_data for non-zero contact.surfacevel."""
+    """Check surface velocity and unused flex IDs when round-tripping rigid contacts."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -3413,6 +3413,8 @@ class IOTest(parameterized.TestCase):
       out = mujoco.MjData(mjm)
       mjwarp.get_data_into(out, mjm, d, world_id=w)
       np.testing.assert_allclose(out.contact.surfacevel[0], surfacevel[w], rtol=1e-5, atol=1e-5)
+      for field in ("flex", "elem", "vert"):
+        np.testing.assert_array_equal(getattr(out.contact, field), getattr(mjd.contact, field))
 
     mjwarp.reset_data(m, d)
     np.testing.assert_array_equal(d.contact.surfacevel.numpy()[:nworld], np.zeros((nworld, 3)))

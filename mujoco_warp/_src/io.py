@@ -4557,6 +4557,11 @@ def get_data_into(
     result.contact.flex[:ncon] = d.contact.flex.numpy()[ncon_filter]
     result.contact.elem[:ncon] = d.contact.elem.numpy()[ncon_filter]
     result.contact.vert[:ncon] = d.contact.vert.numpy()[ncon_filter]
+  else:
+    # Rigid models omit the device arrays, but MuJoCo still expects the unused IDs to be -1.
+    result.contact.flex[:ncon] = -1
+    result.contact.elem[:ncon] = -1
+    result.contact.vert[:ncon] = -1
   result.contact.efc_address[:ncon] = contact_efc_address_ordered[:ncon]
 
   result.M[:] = d.M.numpy()[world_id]
