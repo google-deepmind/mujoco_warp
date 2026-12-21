@@ -176,6 +176,37 @@ def _qcqp_reference(A, b, d, r):
 
 
 @wp.kernel(enable_backward=False)
+def _linesearch_bracket_step_kernel(
+  # In:
+  pt_in: wp.array2d[wp.vec3],
+  alpha_in: wp.array2d[float],
+  gtol_accept: float,
+  # Out:
+  done_out: wp.array[bool],
+  alpha_out: wp.array[float],
+):
+  tid = wp.tid()
+  # bracket ends, then the lo, hi and mid candidates
+  lo, lo_alpha, hi, hi_alpha, alpha, improvement, done, _accepted = solver._linesearch_bracket_step(
+    pt_in[tid, 0],
+    alpha_in[tid, 0],
+    pt_in[tid, 1],
+    alpha_in[tid, 1],
+    0.0,
+    0.0,
+    pt_in[tid, 2],
+    alpha_in[tid, 2],
+    pt_in[tid, 3],
+    alpha_in[tid, 3],
+    pt_in[tid, 4],
+    alpha_in[tid, 4],
+    gtol_accept,
+  )
+  done_out[tid] = done
+  alpha_out[tid] = alpha
+
+
+@wp.kernel(enable_backward=False)
 def _qcqp_kernel(
   # In:
   n: int,
@@ -1817,6 +1848,37 @@ class SolverTest(parameterized.TestCase):
     solver._linesearch(m, d, ctx)
 
     np.testing.assert_allclose(d.qacc.numpy()[:, 0], targets, rtol=1e-6)
+
+  def test_linesearch_accepts_slope_float32_steps_cannot_reduce(self):
+    """Linesearch accepts a minimum that no float32 step resolves to the slope tolerance."""
+    # From a unitree_g1_flat rollout: the curvature is ~8e6 near alpha ~ 0.064, so neighboring
+    # float32 steps change the slope by ~0.06, while the slope tolerance is ~0.016. The minimum
+    # lies between two neighboring steps and neither reaches the tolerance. Where the bracket's
+    # upper end lies past a constraint that switches off (curvature ~2e4), the minimum may be
+    # farther away, and the search goes on.
+    stiff, soft = 8.0e6, 2.0e4
+    step = np.float32(0.0643)
+    ulp = float(np.nextafter(step, np.float32(1.0)) - step)
+    minimum = float(step) + 0.4 * ulp
+    # bracket ends three steps below and above the minimum, then the steps next to it and a midpoint
+    offsets = np.array([-3, 3, 0, 1, -1])
+    alpha = (step + offsets * np.float32(ulp)).astype(np.float32)
+    pt = np.array([[-1.0, stiff * (a - minimum), stiff] for a in alpha.astype(np.float64)])
+    self.assertTrue(np.all(np.abs(pt[2:4, 1]) > 0.0164))
+    soft_hi = pt.copy()
+    soft_hi[1, 2] = soft
+    done = wp.zeros(2, dtype=bool)
+    alpha_out = wp.zeros(2, dtype=float)
+
+    wp.launch(
+      _linesearch_bracket_step_kernel,
+      dim=2,
+      inputs=[wp.array(np.stack([pt, soft_hi]), dtype=wp.vec3), wp.array(np.stack([alpha, alpha]), dtype=float), 0.0164],
+      outputs=[done, alpha_out],
+    )
+
+    np.testing.assert_array_equal(done.numpy(), [True, False])
+    self.assertIn(alpha_out.numpy()[0], alpha[2:4])
 
   @parameterized.parameters(
     # without bracket rounds only the trial at the minimizer converges
