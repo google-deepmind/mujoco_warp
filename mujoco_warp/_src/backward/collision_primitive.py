@@ -21,6 +21,7 @@ from mujoco_warp._src import math
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
+from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import DisableBit
@@ -43,6 +44,8 @@ _SUPPORTED_PAIRS = {
   (GeomType.SPHERE, GeomType.CYLINDER),
   (GeomType.SPHERE, GeomType.BOX),
   (GeomType.CAPSULE, GeomType.CAPSULE),
+  (GeomType.CAPSULE, GeomType.BOX),
+  (GeomType.BOX, GeomType.BOX),
 }
 
 _UNSUPPORTED_PAIRS = {
@@ -60,7 +63,227 @@ def unsupported_collisions(m: Model) -> tuple[str, ...]:
   unsupported = [name for index, name in _UNSUPPORTED_PAIRS.items() if m.geom_pair_type_count[index]]
   if unsupported:
     return ("contact pose gradients are not implemented for: " + ", ".join(unsupported),)
+  box_pair = math.upper_trid_index(len(GeomType), GeomType.BOX.value, GeomType.BOX.value)
+  if m.geom_pair_type_count[box_pair] and not (m.opt.disableflags & DisableBit.NATIVECCD):
+    return ("box-box contact gradients require nativeccd disabled",)
   return ()
+
+
+@wp.func
+def _capsule_box_from_witness(
+  # In:
+  capsule_pos: wp.vec3,
+  capsule_axis: wp.vec3,
+  capsule_radius: float,
+  capsule_half_length: float,
+  box_pos: wp.vec3,
+  box_rot: wp.mat33,
+  box_size: wp.vec3,
+  slot: int,
+  feature: wp.vec3i,
+) -> tuple[float, wp.vec3, wp.vec3]:
+  """Replays one capsule-box contact with the closest feature fixed."""
+  cltype, clcorner, cledge = feature[0], feature[1], feature[2]
+  if cltype == -4:
+    return float(0.0), wp.vec3(), wp.vec3()
+  capsule_pos, shift, back = collision_primitive_core.capsule_box_shift(
+    capsule_pos, capsule_axis, capsule_radius, capsule_half_length, box_pos, box_rot, box_size
+  )
+  boxmatT = wp.transpose(box_rot)
+  pos = boxmatT @ (capsule_pos - box_pos)
+  axis = boxmatT @ capsule_axis
+  halfaxis = axis * capsule_half_length
+
+  # Face contacts select a capsule endpoint. For an edge, solve only the free coordinates.
+  segment = wp.where(cltype == -3, -1.0, 1.0)
+  boxcoord = float(0.0)
+  if cltype >= 0:
+    s1, s2 = cltype // 3, cltype % 3
+    bx = wp.where(cledge == 0, 0.0, wp.where((clcorner & 1) != 0, box_size[0], -box_size[0]))
+    by = wp.where(cledge == 1, 0.0, wp.where((clcorner & 2) != 0, box_size[1], -box_size[1]))
+    bz = wp.where(cledge == 2, 0.0, wp.where((clcorner & 4) != 0, box_size[2], -box_size[2]))
+    dif = wp.vec3(bx, by, bz) - pos
+    sj = box_size[cledge]
+    u = -sj * dif[cledge]
+    v = wp.dot(halfaxis, dif)
+    ma = sj * sj
+    mb = -sj * halfaxis[cledge]
+    mc = capsule_half_length * capsule_half_length
+    segment = wp.where(s2 == 0, -1.0, 1.0)
+    boxcoord = wp.where(s1 == 0, -1.0, 1.0)
+    if s1 == 1 and s2 == 1:
+      inv_det = math.safe_div(1.0, ma * mc - mb * mb)
+      segment = (ma * v - mb * u) * inv_det
+      boxcoord = (mc * u - mb * v) * inv_det
+    elif s2 == 1:
+      segment = math.safe_div(v - mb * boxcoord, mc)
+    elif s1 == 1:
+      boxcoord = math.safe_div(u - mb * segment, ma)
+
+  if slot == 1:
+    # Avoid overflowing reciprocals in the adjoint. Preserve exact zeros for the axis direction.
+    safe_halfaxis = wp.vec3(halfaxis)
+    for i in range(3):
+      h = halfaxis[i]
+      if h != 0.0 and wp.abs(h) < MJ_MINVAL:
+        safe_halfaxis[i] = wp.sign(h) * MJ_MINVAL
+    secondpos = collision_primitive_core._capsule_box_secondary(pos, axis, safe_halfaxis, box_size, segment, boxcoord, feature)
+    if secondpos <= -3.0:
+      return float(0.0), wp.vec3(), wp.vec3()
+    segment += secondpos
+
+  distance, point, normal = collision_primitive_core._sphere_box_local(pos + halfaxis * segment, capsule_radius, box_size)
+  return distance - shift, box_pos + box_rot @ point - back, box_rot @ normal
+
+
+@wp.func
+def _box_box_from_witness(
+  # In:
+  box1_pos: wp.vec3,
+  box1_rot: wp.mat33,
+  box1_size: wp.vec3,
+  box2_pos: wp.vec3,
+  box2_rot: wp.mat33,
+  box2_size: wp.vec3,
+  feature: wp.vec3i,
+  candidate: int,
+) -> tuple[float, wp.vec3, wp.vec3]:
+  """Replays one box contact with its separating axis and clipping boundaries fixed."""
+  code = feature[0]
+  if code < 0:
+    return float(0.0), wp.vec3(), wp.vec3()
+  if code >= 6:
+    rot1_t = wp.transpose(box1_rot)
+    rot = rot1_t @ box2_rot
+    pos21 = rot1_t @ (box2_pos - box1_pos)
+    i, j = (code - 6) // 3, (code - 6) % 3
+    d1 = wp.vec3(float(i == 0), float(i == 1), float(i == 2))
+    d2 = rot[:, j]
+    axis = float(candidate) * wp.normalize(wp.cross(d1, d2))
+    c1 = wp.vec3(
+      wp.where(i == 0, 0.0, wp.where((feature[1] & 1) != 0, box1_size[0], -box1_size[0])),
+      wp.where(i == 1, 0.0, wp.where((feature[1] & 2) != 0, box1_size[1], -box1_size[1])),
+      wp.where(i == 2, 0.0, wp.where((feature[1] & 4) != 0, box1_size[2], -box1_size[2])),
+    )
+    corner2 = wp.vec3(
+      wp.where(j == 0, 0.0, wp.where((feature[2] & 1) != 0, box2_size[0], -box2_size[0])),
+      wp.where(j == 1, 0.0, wp.where((feature[2] & 2) != 0, box2_size[1], -box2_size[1])),
+      wp.where(j == 2, 0.0, wp.where((feature[2] & 4) != 0, box2_size[2], -box2_size[2])),
+    )
+    c2 = rot @ corner2 + pos21
+    e = c2 - c1
+    b = d2[i]
+    denom = 1.0 - b * b
+    d1e, d2e = e[i], wp.dot(d2, e)
+    s = float(0.0)
+    if denom >= MJ_MINVAL:
+      s = (d1e - b * d2e) / denom
+    s = wp.clamp(s, -box1_size[i], box1_size[i])
+    t = wp.clamp(b * s - d2e, -box2_size[j], box2_size[j])
+    s = wp.clamp(d1e + b * t, -box1_size[i], box1_size[i])
+    w1, w2 = c1 + s * d1, c2 + t * d2
+    return wp.dot(w2 - w1, axis), box1_rot @ (0.5 * (w1 + w2)) + box1_pos, box1_rot @ axis
+
+  ref1 = code < 3
+  a = wp.where(ref1, code, code - 3)
+  ax, ay = (a + 1) % 3, (a + 2) % 3
+  sizeref = wp.where(ref1, box1_size, box2_size)
+  sizeinc = wp.where(ref1, box2_size, box1_size)
+  posref = wp.where(ref1, box1_pos, box2_pos)
+  posinc = wp.where(ref1, box2_pos, box1_pos)
+  matref = wp.where(ref1, box1_rot, box2_rot)
+  matinc = wp.where(ref1, box2_rot, box1_rot)
+  matref_t = wp.transpose(matref)
+  posoi = matref_t @ (posinc - posref)
+  rinc = matref_t @ matinc
+  sgn = float(feature[1])
+  binc = feature[2] // 2
+  tinc = float(2 * (feature[2] % 2) - 1)
+  bu, bv = (binc + 1) % 3, (binc + 2) % 3
+  cx = wp.vec3(
+    posoi[ax] + tinc * sizeinc[binc] * rinc[ax, binc],
+    posoi[ay] + tinc * sizeinc[binc] * rinc[ay, binc],
+    sgn * (posoi[a] + tinc * sizeinc[binc] * rinc[a, binc]) - sizeref[a],
+  )
+  du = wp.vec3(sizeinc[bu] * rinc[ax, bu], sizeinc[bu] * rinc[ay, bu], sizeinc[bu] * rinc[a, bu] * sgn)
+  dv = wp.vec3(sizeinc[bv] * rinc[ax, bv], sizeinc[bv] * rinc[ay, bv], sizeinc[bv] * rinc[a, bv] * sgn)
+
+  incident = candidate & 15
+  if (incident & (incident - 1)) != 0:  # Original incident corner, possibly also on a clip plane.
+    corner = int(0)
+    for k in range(4):
+      if incident == ((1 << k) | (1 << ((k + 3) % 4))):
+        corner = k
+    su = wp.where(corner == 0 or corner == 3, 1.0, -1.0)
+    sv = wp.where(corner < 2, 1.0, -1.0)
+    point = cx + su * du + sv * dv
+  elif (candidate & 48) != 0 and (candidate & 192) != 0:  # Intersection of two reference boundaries.
+    x = wp.where((candidate & 16) != 0, sizeref[ax], -sizeref[ax])
+    y = wp.where((candidate & 64) != 0, sizeref[ay], -sizeref[ay])
+    dx, dy = x - cx[0], y - cx[1]
+    inv_det = math.safe_div(1.0, du[0] * dv[1] - du[1] * dv[0])
+    u = (dx * dv[1] - dy * dv[0]) * inv_det
+    v = (du[0] * dy - du[1] * dx) * inv_det
+    point = wp.vec3(x, y, cx[2] + u * du[2] + v * dv[2])
+  else:  # Incident edge intersecting a reference boundary.
+    corner = int(0)
+    for k in range(4):
+      if (incident & (1 << k)) != 0:
+        corner = k
+    su = wp.where(corner == 0 or corner == 3, 1.0, -1.0)
+    sv = wp.where(corner < 2, 1.0, -1.0)
+    p = cx + su * du + sv * dv
+    next_corner = (corner + 1) % 4
+    qu = wp.where(next_corner == 0 or next_corner == 3, 1.0, -1.0)
+    qv = wp.where(next_corner < 2, 1.0, -1.0)
+    q = cx + qu * du + qv * dv
+    coord = wp.where((candidate & 48) != 0, 0, 1)
+    sign = wp.where((candidate & (16 | 64)) != 0, 1.0, -1.0)
+    limit = wp.where(coord == 0, sizeref[ax], sizeref[ay])
+    dp, dq = sign * p[coord] - limit, sign * q[coord] - limit
+    t = math.safe_div(dp, dp - dq)
+    point = p + t * (q - p)
+
+  height = sgn * (sizeref[a] + 0.5 * point[2])
+  posc = wp.vec3(
+    wp.where(a == 0, height, wp.where(ax == 0, point[0], point[1])),
+    wp.where(a == 1, height, wp.where(ax == 1, point[0], point[1])),
+    wp.where(a == 2, height, wp.where(ax == 2, point[0], point[1])),
+  )
+  normal = wp.where(ref1, sgn, -sgn) * matref[:, a]
+  return point[2], matref @ posc + posref, normal
+
+
+@wp.func
+def _box_box_witness(
+  # In:
+  pos0: wp.vec3,
+  quat0: wp.quat,
+  pos1: wp.vec3,
+  quat1: wp.quat,
+  size0: wp.vec3,
+  size1: wp.vec3,
+  reference_pos: wp.vec3,
+  reference_dist: float,
+  margin: float,
+) -> wp.vec4i:
+  """Recovers the separating axis and clipping boundaries of a retained box-box contact."""
+  rot0, rot1 = math.quat_to_mat(quat0), math.quat_to_mat(quat1)
+  # Reconstructed rotations can round a contact just outside the retained margin.
+  scale = wp.max(wp.length(pos1 - pos0), wp.max(wp.length(size0), wp.length(size1)))
+  margin = wp.max(margin, reference_dist) + 1.0e-6 * scale
+  count, _distances, positions, _normal, candidates, feature = collision_primitive_core.box_box_witness(
+    pos0, rot0, size0, pos1, rot1, size1, margin
+  )
+  if count == 0:
+    return wp.vec4i(-1, 0, 0, -1)
+  # Gap filtering can shift slots, so match the retained contact position.
+  best, slot = float(wp.inf), int(0)
+  for i in range(count):
+    error = wp.length_sq(positions[i] - reference_pos)
+    if error < best:
+      best, slot = error, i
+  return wp.vec4i(feature[0], feature[1], feature[2], candidates[slot])
 
 
 @wp.func
@@ -114,8 +337,9 @@ def _primitive_replay(
   type0: int,
   type1: int,
   slot: int,
+  feature: wp.vec4i,
 ) -> tuple[float, wp.vec3, wp.mat33]:
-  """Evaluates primitive contact geometry with the primal slot fixed."""
+  """Evaluates primitive contact geometry with the primal slot and features fixed."""
   m0, m1 = math.quat_to_mat(quat0), math.quat_to_mat(quat1)
   if type0 == GeomType.PLANE:
     geom = Geom()
@@ -142,6 +366,14 @@ def _primitive_replay(
     dist, pos, n = collision_primitive_core.sphere_sphere(
       a + weights[0] * (b - a), size0[0], c + weights[1] * (e - c), size1[0], m0[:, 2], m1[:, 2]
     )
+  elif type0 == GeomType.CAPSULE and type1 == GeomType.BOX:
+    dist, pos, n = _capsule_box_from_witness(
+      pos0, m0[:, 2], size0[0], size0[1], pos1, m1, size1, slot, wp.vec3i(feature[0], feature[1], feature[2])
+    )
+  elif type0 == GeomType.BOX and type1 == GeomType.BOX:
+    dist, pos, n = _box_box_from_witness(
+      pos0, m0, size0, pos1, m1, size1, wp.vec3i(feature[0], feature[1], feature[2]), feature[3]
+    )
   return dist, pos, math.make_frame(n)
 
 
@@ -157,11 +389,12 @@ def _primitive_contract(
   type0: int,
   type1: int,
   slot: int,
+  feature: wp.vec4i,
   point_bar: wp.vec3,
   dist_bar: float,
   frame_bar: wp.mat33,
 ):
-  dist, pos, frame = _primitive_replay(pos0, quat0, pos1, quat1, size0, size1, type0, type1, slot)
+  dist, pos, frame = _primitive_replay(pos0, quat0, pos1, quat1, size0, size1, type0, type1, slot, feature)
   return wp.dot(pos, point_bar) + dist * dist_bar + wp.ddot(frame, frame_bar)
 
 
@@ -177,13 +410,14 @@ def _primitive_vjp(
   type0: int,
   type1: int,
   slot: int,
+  feature: wp.vec4i,
   point_bar: wp.vec3,
   dist_bar: float,
   frame_bar: wp.mat33,
 ) -> tuple[wp.vec3, wp.quat, wp.vec3, wp.quat]:
   # Return typed pose cotangents so unrolled pair loops do not rebind a grad tuple.
   grads = wp.grad(_primitive_contract)(
-    pos0, quat0, pos1, quat1, size0, size1, type0, type1, slot, point_bar, dist_bar, frame_bar
+    pos0, quat0, pos1, quat1, size0, size1, type0, type1, slot, feature, point_bar, dist_bar, frame_bar
   )
   return grads[0], grads[1], grads[2], grads[3]
 
@@ -205,6 +439,9 @@ def _narrowphase_vjp(pairs: tuple, deterministic: bool = False):
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
+    contact_dist_in: wp.array[float],
+    contact_pos_in: wp.array[wp.vec3],
+    contact_includemargin_in: wp.array[float],
     contact_geom_in: wp.array[wp.vec2i],
     contact_efc_address_in: wp.array2d[int],
     contact_worldid_in: wp.array[int],
@@ -238,6 +475,32 @@ def _narrowphase_vjp(pairs: tuple, deterministic: bool = False):
     s0, s1 = geom_size[gw, g0], geom_size[gw, g1]
     for i in range(wp.static(len(pairs))):
       if type0 == wp.static(pairs[i][0]) and type1 == wp.static(pairs[i][1]):
+        feature = wp.vec4i()
+        slot = int(0)
+        if wp.static(pairs[i] == (GeomType.CAPSULE, GeomType.BOX)):
+          slot = contact_geomcollisionid_in[contactid]
+          axis, rot1 = math.quat_to_mat(q0)[:, 2], math.quat_to_mat(q1)
+          shifted_pos, _shift, _back = collision_primitive_core.capsule_box_shift(p0, axis, s0[0], s0[1], p1, rot1, s1)
+          segment, cb_feature = collision_primitive_core.capsule_box_witness(shifted_pos, axis, s0[1], p1, rot1, s1)
+          if cb_feature[0] == -4 or (slot == 1 and segment[1] <= -3.0):
+            return
+          feature = wp.vec4i(cb_feature[0], cb_feature[1], cb_feature[2], 0)
+        elif wp.static(pairs[i] == (GeomType.BOX, GeomType.BOX)):
+          feature = _box_box_witness(
+            p0,
+            q0,
+            p1,
+            q1,
+            s0,
+            s1,
+            contact_pos_in[contactid],
+            contact_dist_in[contactid],
+            contact_includemargin_in[contactid],
+          )
+          if feature[0] < 0:
+            return
+        else:
+          slot = contact_geomcollisionid_in[contactid]
         dp0, dq0, dp1, dq1 = _primitive_vjp(
           p0,
           q0,
@@ -247,7 +510,8 @@ def _narrowphase_vjp(pairs: tuple, deterministic: bool = False):
           s1,
           wp.static(pairs[i][0]),
           wp.static(pairs[i][1]),
-          contact_geomcollisionid_in[contactid],
+          slot,
+          feature,
           point_bar,
           dist_bar,
           frame_bar,
@@ -289,6 +553,9 @@ def contact_qpos_vjp(
       m.geom_size,
       d.geom_xpos,
       d.geom_xquat,
+      d.contact.dist,
+      d.contact.pos,
+      d.contact.includemargin,
       d.contact.geom,
       d.contact.efc_address,
       d.contact.worldid,
