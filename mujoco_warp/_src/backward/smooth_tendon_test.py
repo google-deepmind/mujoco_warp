@@ -269,10 +269,18 @@ class TendonTest(parameterized.TestCase):
       if nworld == 2:
         self.assertFalse(np.allclose(*actual))
 
-  @parameterized.product(nworld=(1, 2), case=(("implicitfast", 1, 0.0), ("implicitfast", 4, 0.3), ("Euler", 1, 0.3)))
+  @parameterized.product(
+    nworld=(1, 2),
+    case=(
+      ("implicitfast", 1, 0.0, ".6"),
+      ("implicitfast", 4, 0.3, ".6"),
+      ("Euler", 1, 0.3, ".6"),
+      ("implicitfast", 1, 0.0, "0 1.5"),
+    ),
+  )
   def test_free_body_tendon(self, nworld, case):
-    """Changing armature preserves the compiled diagonal mass layout."""
-    integrator, steps, armature = case
+    """Free-body damping uses the full block even with diagonal mass and a slack cable."""
+    integrator, steps, armature, springlength = case
     mjm, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
@@ -287,7 +295,7 @@ class TendonTest(parameterized.TestCase):
           </body>
         </worldbody>
         <tendon>
-          <spatial name="t0" stiffness="2" damping=".4" springlength=".6">
+          <spatial name="t0" stiffness="2" damping=".4" springlength="{springlength}">
             <site site="anchor"/>
             <site site="end"/>
           </spatial>
@@ -358,6 +366,75 @@ class TendonTest(parameterized.TestCase):
           np.testing.assert_allclose(actual, (values[1] - values[0]) / 2e-6, rtol=2e-4, atol=1e-5, err_msg=field)
     if nworld == 2:
       self.assertFalse(np.allclose(*velocity))
+
+  @parameterized.parameters(1, 2)
+  def test_cross_tree(self, nworld):
+    """A tendon spanning two trees applies force without an implicit damping block."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep=".03" gravity="0 0 0" integrator="implicitfast"/>
+        <worldbody>
+          <body>
+            <joint type="slide" axis="0 1 0"/>
+            <geom size=".1" mass="1"/>
+            <site name="a"/>
+          </body>
+          <body pos=".55 .2 0">
+            <freejoint/>
+            <inertial pos="0 0 0" mass="1" diaginertia=".2 .3 .4"/>
+            <geom size=".1" mass="1"/>
+            <site name="b" pos=".15 .07 .05"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="t" damping="9 2 .3">
+            <site site="a"/>
+            <site site="b"/>
+          </spatial>
+        </tendon>
+        <actuator>
+          <velocity tendon="t" kv="20"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      batch_sizes={"tendon_damping": nworld},
+    )
+    self.assertEqual(m.body_freeadr.size, 1)
+    np.testing.assert_array_equal(m.M_rownnz.numpy(), 1)
+    qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
+    qvel = np.tile(np.linspace(0.45, -0.9, m.nv, dtype=np.float32), (nworld, 1))
+    damping = np.array([[9.0], [4.0]], np.float32)[:nworld]
+    if nworld == 2:
+      qpos[1, 0] += 0.12
+      qvel[1] *= -0.5
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    m.tendon_damping.assign(damping)
+    m.tendon_damping.requires_grad = True
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    out.qvel.fill_(wp.inf)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
+    velocity = out.qvel.numpy()
+    actual = np.column_stack([d.qpos.grad.numpy()[:, 0], d.qvel.grad.numpy(), m.tendon_damping.grad.numpy()])
+
+    def evaluate(x):
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qpos[0], mjd.qvel[:], mjm.tendon_damping[0] = x[0], x[1:-1], x[-1]
+      mujoco.mj_step(mjm, mjd)
+      return mjd.qvel.copy()
+
+    for w, x in enumerate(np.column_stack([qpos[:, 0], qvel, damping]).astype(float)):
+      np.testing.assert_allclose(velocity[w], evaluate(x), rtol=1e-5, atol=1e-5)
+      expected = [(evaluate(x + h).sum() - evaluate(x - h).sum()) / 2e-6 for h in np.eye(len(x)) * 1e-6]
+      np.testing.assert_allclose(actual[w], expected, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*actual))
 
   @parameterized.product(nworld=(1, 2), geom=("sphere", "cylinder"))
   def test_wrap_tangency(self, nworld, geom):

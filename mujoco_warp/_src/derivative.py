@@ -344,7 +344,7 @@ def _scatter_flex_block_gen(
 
 
 @wp.func
-def _is_single_chain(
+def is_single_chain(
   # Model:
   dof_parentid: wp.array[int],
   # In:
@@ -663,26 +663,28 @@ def _qderiv_actuator_passive_actuation_sparse(nM: int, deterministic: bool = Fal
     moment_rowadr_in: wp.array2d[int],
     moment_colind_in: wp.array2d[int],
     actuator_moment_in: wp.array2d[float],
-    # In:
-    vel_in: wp.array2d[float],
     # Out:
+    vel_out: wp.array2d[float],
     qDeriv_out: wp.array2d[float],
   ):
     worldid, actid = wp.tid()
 
-    vel = vel_in[worldid, actid]
+    vel = vel_out[worldid, actid]
     if vel == 0.0:
       return
 
     rownnz = moment_rownnz_in[worldid, actid]
     rowadr = moment_rowadr_in[worldid, actid]
 
+    # Standalone free bodies reuse these slopes for off-diagonal entries.
     trntype = actuator_trntype[actid]
     if trntype == TrnType.BODY:
       if not _is_single_chain_nz(dof_parentid, moment_colind_in[worldid], actuator_moment_in[worldid], rowadr, rownnz):
+        vel_out[worldid, actid] = 0.0
         return
     elif trntype != TrnType.JOINT and trntype != TrnType.JOINTINPARENT:
-      if not _is_single_chain(dof_parentid, moment_colind_in[worldid], rowadr, rownnz):
+      if not is_single_chain(dof_parentid, moment_colind_in[worldid], rowadr, rownnz):
+        vel_out[worldid, actid] = 0.0
         return
 
     for i in range(rownnz):
@@ -808,13 +810,16 @@ def _qderiv_tendon_damping(nM: int, enable_sleep: bool = False, deterministic: b
     ten_velocity_in: wp.array2d[float],
     # Out:
     qDeriv_out: wp.array2d[float],
+    tendon_scale_out: wp.array2d[float],
   ):
     worldid, tenid = wp.tid()
+    if tendon_scale_out:
+      tendon_scale_out[worldid, tenid] = 0.0
 
     dsbl_spring = bool(opt_disableflags & DisableBit.SPRING)
     rownnz = ten_J_rownnz[tenid]
     rowadr = ten_J_rowadr[tenid]
-    if not _is_single_chain(dof_parentid, ten_J_colind, rowadr, rownnz):
+    if not is_single_chain(dof_parentid, ten_J_colind, rowadr, rownnz):
       return
 
     damping, dpoly = util_misc.tendon_damping_total(
@@ -873,6 +878,8 @@ def _qderiv_tendon_damping(nM: int, enable_sleep: bool = False, deterministic: b
     scale = opt_timestep[worldid % opt_timestep.shape[0]] * dfdv
     if scale == 0.0:
       return
+    if tendon_scale_out:
+      tendon_scale_out[worldid, tenid] = scale
 
     # scatter h * b * J' * J into lower-triangular M-structure qDeriv
     for i in range(rownnz):
@@ -1863,17 +1870,9 @@ def _free_body_block(enable_sleep: bool = False):
     opt_timestep: wp.array[float],
     body_dofadr: wp.array[int],
     body_treeid: wp.array[int],
-    tendon_actuatorid: wp.array[int],
     ten_J_rownnz: wp.array[int],
     ten_J_rowadr: wp.array[int],
     ten_J_colind: wp.array[int],
-    tendon_damping: wp.array2d[float],
-    tendon_dampingpoly: wp.array2d[wp.vec2],
-    actuator_trntype: wp.array[int],
-    actuator_trnid: wp.array[wp.vec2i],
-    actuator_damping: wp.array2d[float],
-    actuator_dampingpoly: wp.array2d[wp.vec2],
-    actuator_gear: wp.array2d[wp.spatial_vector],
     M_rownnz: wp.array[int],
     M_rowadr: wp.array[int],
     M_colind: wp.array[int],
@@ -1885,10 +1884,9 @@ def _free_body_block(enable_sleep: bool = False):
     moment_colind_in: wp.array2d[int],
     actuator_moment_in: wp.array2d[float],
     tree_awake_in: wp.array2d[int],
-    ten_velocity_in: wp.array2d[float],
     # In:
     qDeriv_in: wp.array2d[float],
-    ntendon_damped: int,
+    tendon_scale: wp.array2d[float],
     actuator_vel_in: wp.array2d[float],
     # Out:
     block_out: wp.array2d[mat66],
@@ -1953,7 +1951,10 @@ def _free_body_block(enable_sleep: bool = False):
           A[c, r] -= val
 
     # Restore tendon off-diagonal pairs dropped by diagonal-only M.
-    for tenid in range(ntendon_damped):
+    for tenid in range(tendon_scale.shape[1] if tendon_scale else 0):
+      deriv = tendon_scale[worldid, tenid]
+      if deriv == 0.0:
+        continue
       rowadr = ten_J_rowadr[tenid]
       local = vec6(0.0)
       nnz = int(0)
@@ -1968,23 +1969,6 @@ def _free_body_block(enable_sleep: bool = False):
           local[dofi - dof_adr] = value
           nnz += 1
       if nnz < 2:
-        continue
-      damping, dpoly = util_misc.tendon_damping_total(
-        tendon_actuatorid,
-        tendon_damping,
-        tendon_dampingpoly,
-        actuator_trntype,
-        actuator_trnid,
-        actuator_damping,
-        actuator_dampingpoly,
-        actuator_gear,
-        worldid,
-        tenid,
-      )
-      if damping == 0.0 and dpoly[0] == 0.0 and dpoly[1] == 0.0:
-        continue
-      deriv = timestep * util_misc._poly_force_deriv(damping, dpoly, ten_velocity_in[worldid, tenid], 1)
-      if deriv == 0.0:
         continue
       for r in range(6):
         jr = local[r]
@@ -2086,9 +2070,8 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
           d.moment_rowadr,
           d.moment_colind,
           d.actuator_moment,
-          vel,
         ],
-        outputs=[out],
+        outputs=[vel, out],
       )
     wp.launch(
       _qderiv_actuator_passive(enable_sleep),
@@ -2123,7 +2106,11 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
       wp.copy(out, d.M)
 
   tendon_damper = m.ntendon > 0 and not (m.opt.disableflags & DisableBit.DAMPER)
+  tendon_scale = None
   if tendon_damper:
+    if free_block is not None and free_block.size:
+      # The free-body block must restore the same cable slope and chain mask.
+      tendon_scale = wp.empty_like(d.ten_velocity, requires_grad=False)
     # flex_edgedamping is omitted: tree-only M sparsity drops inter-tree flexcomp blocks
     wp.launch(
       _qderiv_tendon_damping(m.nM if det_atomics else 0, enable_sleep, det_atomics),
@@ -2156,7 +2143,7 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
         d.tree_awake,
         d.ten_velocity,
       ],
-      outputs=[out],
+      outputs=[out, tendon_scale],
     )
   if free_block is not None:
     wp.launch(
@@ -2166,17 +2153,9 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
         m.opt.timestep,
         m.body_dofadr,
         m.body_treeid,
-        m.tendon_actuatorid,
         m.ten_J_rownnz,
         m.ten_J_rowadr,
         m.ten_J_colind,
-        m.tendon_damping,
-        m.tendon_dampingpoly,
-        m.actuator_trntype,
-        m.actuator_trnid,
-        m.actuator_damping,
-        m.actuator_dampingpoly,
-        m.actuator_gear,
         m.M_rownnz,
         m.M_rowadr,
         m.M_colind,
@@ -2187,9 +2166,8 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
         d.moment_colind,
         d.actuator_moment,
         d.tree_awake,
-        d.ten_velocity,
         out,
-        m.ntendon if tendon_damper else 0,
+        tendon_scale,
         vel if vel is not None else wp.empty((d.nworld, 0), dtype=float),
       ],
       outputs=[free_block],

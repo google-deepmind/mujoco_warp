@@ -16,6 +16,7 @@
 
 import warp as wp
 
+from mujoco_warp._src import derivative
 from mujoco_warp._src import math
 from mujoco_warp._src import util_misc
 from mujoco_warp._src.backward import math as math_bwd
@@ -723,6 +724,7 @@ def _passive_vjp(
   opt_timestep: wp.array[float],
   opt_disableflags: int,
   dof_bodyid: wp.array[int],
+  dof_parentid: wp.array[int],
   tendon_type: wp.array[int],
   tendon_actuatorid: wp.array[int],
   ten_J_rownnz: wp.array[int],
@@ -814,6 +816,8 @@ def _passive_vjp(
       complete_chain = complete_chain and util_bwd.implicit_pair(dof_bodyid, body_is_free, M_elemid, last_dof, i)
       moment_y += Ji * y[w, i]
       moment_acceleration += Ji * acceleration[w, i]
+  if matrix_active and not complete_chain:
+    matrix_active = derivative.is_single_chain(dof_parentid, ten_J_colind, start, count)
   if matrix_active and complete_chain:
     slope_bar = dt * moment_y * moment_acceleration
   elif matrix_active:
@@ -893,6 +897,7 @@ def tendon_backward(m: Model, d: Data, qacc_step: wp.array, bc: BackwardContext)
       m.opt.timestep,
       m.opt.disableflags,
       m.dof_bodyid,
+      m.dof_parentid,
       m.tendon_type,
       m.tendon_actuatorid,
       m.ten_J_rownnz,

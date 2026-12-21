@@ -2718,6 +2718,7 @@ def _actuator_vjp(max_moment: int, deterministic: bool = False):
     jnt_actfrcrange: wp.array2d[wp.vec2],
     dof_bodyid: wp.array[int],
     dof_jntid: wp.array[int],
+    dof_parentid: wp.array[int],
     ten_J_rowadr: wp.array[int],
     actuator_trntype: wp.array[int],
     actuator_dyntype: wp.array[int],
@@ -2793,6 +2794,8 @@ def _actuator_vjp(max_moment: int, deterministic: bool = False):
         complete_chain = complete_chain and util_bwd.implicit_pair(dof_bodyid, body_is_free, M_elemid, last_dof, i)
         moment_adj += Ji * adj_efc_Ma[w, i]
         moment_acceleration += Ji * qacc_step_in[w, i]
+    if matrix_active and not complete_chain:
+      matrix_active = derivative.is_single_chain(dof_parentid, moment_colind_in[w], start, count)
     if matrix_active and complete_chain:
       slope_bar = dt * moment_adj * moment_acceleration
     elif matrix_active:
@@ -2891,6 +2894,7 @@ def _actuation_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, qacc_ste
       m.jnt_actfrcrange,
       m.dof_bodyid,
       m.dof_jntid,
+      m.dof_parentid,
       m.ten_J_rowadr,
       m.actuator_trntype,
       m.actuator_dyntype,
