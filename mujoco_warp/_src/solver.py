@@ -48,6 +48,7 @@ from mujoco_warp._src.warp_util import efc_threads_per_world
 from mujoco_warp._src.warp_util import event_scope
 from mujoco_warp._src.warp_util import side_stream
 from mujoco_warp._src.warp_util import tile_sync
+from mujoco_warp._src.warp_util import warp_shuffle
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -10436,18 +10437,6 @@ def _solve_megakernel(
   return kernel
 
 
-@wp.func_native(
-  snippet="""
-#if defined(__CUDA_ARCH__)
-return __shfl_sync(0xffffffff, v, src);
-#else
-return v;
-#endif
-"""
-)
-def _warp_shuffle(v: float, src: int) -> float: ...
-
-
 # A copy from a global array to a shared tile that runs while the thread goes on (cp.async, a
 # plain copy before sm_80). BYTES, CACHE and TYPE are filled in per element size.
 _COPY_ASYNC_SNIPPET = """
@@ -10688,7 +10677,7 @@ def solve_megakernel_onchip(
   def broadcast(sf: TF, tid: int, step: int, owner: int, value: float) -> float:
     """The value of thread `owner`, for every thread."""
     if wp.static(ONE_WARP):
-      return _warp_shuffle(value, owner)
+      return warp_shuffle(value, owner)
     # (slots apart from the factorization's, whose last step of a group can have either parity)
     if tid == owner:
       fset(sf, SHOW + 2 + step % 2, value)

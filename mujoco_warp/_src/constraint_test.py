@@ -483,6 +483,78 @@ class ConstraintTest(parameterized.TestCase):
           _assert_eq(actual.numpy()[world, :nefc], expected[order], "efc")
         _assert_eq(d.efc.Jqvel.numpy()[world, start:nefc], reference.efc_vel[order[start:]], "Jqvel")
 
+  @parameterized.product(cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC), ncontact=(1, None))
+  def test_contact_jac_dense_warp(self, cone, ncontact):
+    """Dense contact rows of the warp-per-contact kernel match MuJoCo, also when a warp strides."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <worldbody>
+          <geom type="plane" size="3 3 0.1"/>
+          <body pos="0 0 0.095">
+            <freejoint/>
+            <geom size="0.1" condim="1"/>
+          </body>
+          <body pos="0.3 0 0.095">
+            <freejoint/>
+            <geom size="0.1" condim="3"/>
+          </body>
+          <body pos="0.6 0 0.095">
+            <freejoint/>
+            <geom size="0.1" condim="4"/>
+          </body>
+          <body pos="0.9 0 0.095">
+            <freejoint/>
+            <geom size="0.1" condim="6"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+      qvel_noise=0.1,
+      overrides={"opt.cone": cone},
+    )
+    self.assertFalse(m.is_sparse)
+    qpos = np.tile(mjm.qpos0, (2, 1))
+    qpos[1, 2] += 0.2  # no contact for the first sphere in world 1
+    qpos[1, 7:10] += 0.01
+    qvel = d.qvel.numpy()
+    qvel[1] *= -0.5
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+
+    mjw.fwd_kinematics(m, d)
+    mjw.collision(m, d)
+    d.efc.J.fill_(wp.inf)
+    d.efc.Jqvel.fill_(wp.inf)
+    if ncontact is None:
+      mjw.make_constraint(m, d)
+    else:
+      with mock.patch.object(constraint, "_contact_jac_dense_ncontact", return_value=ncontact):
+        mjw.make_constraint(m, d)
+
+    efc_J = d.efc.J.numpy()
+    Jqvel = d.efc.Jqvel.numpy()
+    contact_geom = d.contact.geom.numpy()
+    contact_world = d.contact.worldid.numpy()
+    efc_address = d.contact.efc_address.numpy()
+    for world in range(2):
+      reference = mujoco.MjData(mjm)
+      reference.qpos[:] = qpos[world]
+      reference.qvel[:] = qvel[world]
+      mujoco.mj_forward(mjm, reference)
+      reference_J = reference.efc_J.reshape(reference.nefc, mjm.nv)
+      contacts = [c for c in range(d.nacon.numpy()[0]) if contact_world[c] == world]
+      self.assertEqual(len(contacts), reference.ncon)
+      for c in contacts:
+        con = next(con for con in reference.contact if tuple(con.geom) == tuple(contact_geom[c]))
+        nrow = con.dim if cone == ConeType.ELLIPTIC else max(1, 2 * (con.dim - 1))
+        rows = efc_address[c, :nrow]
+        reference_rows = con.efc_address + np.arange(nrow)
+        _assert_eq(efc_J[world, rows, : mjm.nv], reference_J[reference_rows], "J")
+        _assert_eq(Jqvel[world, rows], reference.efc_vel[reference_rows], "Jqvel")
+
   @parameterized.product(impratio=(0.5, 20.0), with_flex=(False, True))
   def test_elliptic_regularization_floor(self, impratio, with_flex):
     # Pack all (condim, hinged) combinations into one scene to avoid repeated kernel compiles.
