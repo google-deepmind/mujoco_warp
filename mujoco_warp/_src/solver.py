@@ -10448,6 +10448,19 @@ return v;
 def _warp_shuffle(v: float, src: int) -> float: ...
 
 
+# A block barrier that also returns, to every thread, whether p is nonzero on any thread.
+@wp.func_native(
+  snippet="""
+#if defined(__CUDA_ARCH__)
+return __syncthreads_or(p);
+#else
+return p;
+#endif
+"""
+)
+def _sync_any(p: int) -> int: ...
+
+
 # A copy from a global array to a shared tile that runs while the thread goes on (cp.async, a
 # plain copy before sm_80). BYTES, CACHE and TYPE are filled in per element size.
 _COPY_ASYNC_SNIPPET = """
@@ -11425,10 +11438,8 @@ def solve_megakernel_onchip(
             # convex, so a contact that stays in one of them keeps its quadratic along the step
             if new_state == CONE:
               changed += 1
-        nchanged = wp.tile_reduce(wp.add, wp.tile(changed))[0]
-        tile_sync()
-
-        search_unchanged = nchanged == 0
+        # (only whether any row changed matters: no reduction, the barrier the rows' values need)
+        search_unchanged = _sync_any(changed) == 0
         if search_unchanged:
           # (alpha is grad_scale after an accepted step, see the step below)
           grad_scale, grad_dot, newton_decrement = _rescale_unchanged_search(
