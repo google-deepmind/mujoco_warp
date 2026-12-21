@@ -1900,6 +1900,7 @@ class Model:
     has_flex_stiff: whether any flex contributes elastic stiffness
     has_tendon_stiffness: whether any tendon has positive stiffness
     has_tendon_damping: whether any tendon has positive damping
+    has_tendon_spool: whether any spatial tendon winds around a spool
     has_efm_actuator: whether any actuator contributes effective metric coupling
     has_actuator_wrap: whether any wrap-eligible rotational actuator is present
     has_actuator_dcmotor: whether any DC motor actuator is present
@@ -2596,6 +2597,7 @@ class Model:
   has_flex_stiff: bool
   has_tendon_stiffness: bool
   has_tendon_damping: bool
+  has_tendon_spool: bool
   has_efm_actuator: bool
   has_actuator_wrap: bool
   has_actuator_dcmotor: bool

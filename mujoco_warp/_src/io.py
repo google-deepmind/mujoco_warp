@@ -1792,6 +1792,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.wrap_site_adr = np.nonzero(mjm.wrap_type == mujoco.mjtWrap.mjWRAP_SITE)[0]
   m.wrap_site_pair_adr = np.setdiff1d(m.wrap_site_adr[np.nonzero(np.diff(m.wrap_site_adr) == 1)[0]], mjm.tendon_adr[1:] - 1)
   is_wrap_geom = np.isin(mjm.wrap_type, [types.WrapType.SPHERE, types.WrapType.CYLINDER, types.WrapType.SPOOL])
+  m.has_tendon_spool = bool(np.any(mjm.wrap_type == types.WrapType.SPOOL))
   m.wrap_geom_adr = np.nonzero(is_wrap_geom)[0]
 
   # chains of consecutive geoms between two sites, possibly starting with a spool: first geom (index

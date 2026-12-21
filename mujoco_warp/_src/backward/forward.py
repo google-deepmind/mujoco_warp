@@ -63,7 +63,6 @@ from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import SolverType
 from mujoco_warp._src.types import TrnType
-from mujoco_warp._src.types import WrapType
 from mujoco_warp._src.types import mat66
 from mujoco_warp._src.types import vec6
 from mujoco_warp._src.types import vec10
@@ -543,6 +542,15 @@ def _integration_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContex
 _MODEL_CACHE: dict[int, ModelInfo] = {}
 
 
+def _unsupported_wraps(m: Model) -> tuple[str, ...]:
+  # A wrapped segment in the tendon VJP must have one geom between two sites.
+  if m.has_tendon_spool:
+    return ("spool tendon wrapping",)
+  if m.wrap_chain_adr.size:
+    return ("multi-geom tendon wrapping",)
+  return ()
+
+
 def _model_info(m: Model) -> ModelInfo:
   """Validate the compiled model once and cache its read-only indices."""
   key = id(m)
@@ -566,12 +574,7 @@ def _model_info(m: Model) -> ModelInfo:
   if m.ntendon:
     if m.ncap:
       reasons.append("capstan friction")
-    wrapping = m.wrap_type.numpy()
-    if np.any(wrapping == WrapType.SPOOL):
-      reasons.append("spool tendon wrapping")
-    wrapped = np.isin(wrapping, (WrapType.SPHERE, WrapType.CYLINDER))
-    if np.any(wrapped[:-1] & wrapped[1:]):
-      reasons.append("multi-geom tendon wrapping")
+    reasons.extend(_unsupported_wraps(m))
     if np.any(m.tendon_armature.numpy() != 0.0):
       reasons.append("tendon armature")
     if np.any(m.tendon_actfrclimited.numpy()):
@@ -706,7 +709,7 @@ def _assert_step_supported(m: Model):
 def kinematics_supported(m: Model, d: Data) -> tuple[str, ...]:
   if m.opt.enableflags & EnableBit.SLEEP:
     return ("sleep",)
-  return ()
+  return _unsupported_wraps(m)
 
 
 def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:

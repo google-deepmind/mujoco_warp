@@ -28,6 +28,58 @@ from mujoco_warp._src.backward.types import BackwardFields
 
 
 class TendonTest(parameterized.TestCase):
+  @parameterized.parameters("spool", "multi-geom")
+  def test_unsupported_wrap(self, kind):
+    """Step and direct kinematics reject unsupported tendon paths before writing."""
+    wraps = (
+      '<geom geom="drum" turns="-1.5"/>'
+      if kind == "spool"
+      else '<geom geom="drum" sidesite="side"/>\n            <geom geom="idler" sidesite="side"/>'
+    )
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint axis="0 1 0"/>
+            <geom name="drum" type="cylinder" size=".04 .03" zaxis="0 1 0"/>
+            <site name="anchor" pos="0 .01 -.08"/>
+          </body>
+          <geom name="idler" type="cylinder" size=".03 .02" pos="-.15 0 -.06" zaxis="0 1 0"/>
+          <site name="side" pos="0 0 .2"/>
+          <site name="fixed" pos="-.3 0 -.1"/>
+        </worldbody>
+        <tendon>
+          <spatial>
+            <site site="anchor"/>
+            {wraps}
+            <site site="fixed"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nconmax=0,
+      njmax=0,
+    )
+    out = mjw.make_data(mjm, nconmax=0, njmax=0)
+    d.qpos.fill_(0.5)
+    d.ten_length.fill_(wp.inf)
+    out.ten_length.fill_(wp.inf)
+    with wp.Tape() as tape:
+      with self.assertRaisesRegex(NotImplementedError, kind):
+        mjw.fwd_kinematics(m, d)
+      with self.assertRaisesRegex(NotImplementedError, kind):
+        mjw.step(m, d, out)
+      self.assertEmpty(tape.launches)
+    np.testing.assert_array_equal(d.ten_length.numpy(), wp.inf)
+    np.testing.assert_array_equal(out.ten_length.numpy(), wp.inf)
+    mjd.qpos[:] = 0.5
+    mujoco.mj_step(mjm, mjd)
+    mjw.fwd_kinematics(m, d)
+    mjw.step(m, d, out)
+    for data in (d, out):
+      np.testing.assert_allclose(data.ten_length.numpy()[0], mjd.ten_length, rtol=1e-5, atol=1e-5)
+
   @parameterized.parameters(1, 2)
   def test_inside_cylinder(self, nworld):
     """An inside wrap of zero arc length has finite derivatives through the tangent points."""
