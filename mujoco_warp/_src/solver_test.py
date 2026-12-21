@@ -915,8 +915,11 @@ class SolverTest(parameterized.TestCase):
   @parameterized.parameters(
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3),
     (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3),
-    # more dofs than a warp has threads
+    # more dofs than a warp has threads: one warp with a tail (its triangle in every thread, and
+    # spread over the threads), and two warps
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 6),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 6, None, 3, 0),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 8),
     # more rows than the block holds in shared memory, and values of more rows than Jacobian rows
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3, 2560),
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 6, 4096),
@@ -924,9 +927,11 @@ class SolverTest(parameterized.TestCase):
     (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3, None, 6),
     (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3, 2560, 6),
   )
-  def test_megakernel_onchip(self, cone, jacobian, nbox, shared_bytes=None, condim=3):
+  def test_megakernel_onchip(self, cone, jacobian, nbox, shared_bytes=None, condim=3, tail_copies=None):
     """The solve of a world in one block gives the same solve as the launch per phase."""
     m, d = _megakernel_fixture(cone, jacobian, nbox, condim)
+    if tail_copies is not None:
+      self.enter_context(mock.patch.object(solver, "_ONCHIP_TAIL_COPIES", tail_copies))
     if shared_bytes is not None:
       self.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", shared_bytes))
       # (so few rows held would leave the model to the megakernel)
@@ -935,7 +940,8 @@ class SolverTest(parameterized.TestCase):
       self.assertLess(nr, nrv)
       self.assertLess(nrv, d.nefc.numpy().max())
     self.assertTrue(solver._megakernel_onchip(m, d))
-    self.assertEqual(solver.onchip_block_dim(m.nv), 32 if nbox == 3 else 64)
+    self.assertEqual(solver.onchip_tail(m.nv), 4 if nbox == 6 else 0)
+    self.assertEqual(solver.onchip_block_dim(m.nv, solver.onchip_tail(m.nv)), 64 if nbox == 8 else 32)
     self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d))
     if cone == ConeType.ELLIPTIC:
       # contacts in the middle zone of their cone, which add rows to the Hessian: with the small

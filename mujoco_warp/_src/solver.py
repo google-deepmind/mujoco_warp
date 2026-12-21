@@ -10502,6 +10502,12 @@ _ONCHIP_ROW_FACTOR = 4
 # about 108 beside the thread's rows of M and of the factor. It is then bound to that, for 16
 # blocks per SM; for more dofs, and with elliptic cones, a bound would spill.
 _ONCHIP_BOUND_MAX_DOFS = 10
+# Dofs past 32 that one warp solves as a world's tail (see solve_megakernel_onchip). A block of
+# two warps runs every pass over the dofs in both warps; the tail's work grows with its square.
+_ONCHIP_TAIL_MAX = 8
+# Tails of up to this many dofs keep their triangle of the Hessian in every thread; a longer one's
+# entries are spread over the threads.
+_ONCHIP_TAIL_COPIES = 4
 # Rows past the shared budget pass through shared memory in groups of this many, in two buffers
 # in turn: a group is requested while the group before it is used.
 _ONCHIP_STAGE_ROWS = 4
@@ -10523,9 +10529,14 @@ def _megakernel_onchip(m: types.Model, d: types.Data) -> bool:
   return d.njmax <= _ONCHIP_ROW_FACTOR * _onchip_rows(m, d)[1]
 
 
-def onchip_block_dim(nv: int) -> int:
-  """Threads of a block of the on-chip tier: a thread per dof, in whole warps."""
-  return 32 if nv <= 32 else 64
+def onchip_tail(nv: int) -> int:
+  """Dofs of a world past the 32 that one warp of the on-chip tier solves with them, or 0."""
+  return nv - 32 if 32 < nv <= 32 + _ONCHIP_TAIL_MAX else 0
+
+
+def onchip_block_dim(nv: int, tail: int = 0) -> int:
+  """Threads of a block of the on-chip tier: a thread per dof in whole warps, or one with a tail."""
+  return 32 if nv <= 32 or tail else 64
 
 
 def _onchip_rows(m: types.Model, d: types.Data) -> tuple[int, int]:
@@ -10535,10 +10546,11 @@ def _onchip_rows(m: types.Model, d: types.Data) -> tuple[int, int]:
   and linesearch terms) are read in every phase, its Jacobian row in two passes of an
   iteration: the values of more rows are held.
   """
-  return onchip_row_budget(m.nv_pad, onchip_block_dim(m.nv), d.njmax, m.opt.cone == types.ConeType.ELLIPTIC)
+  tail = onchip_tail(m.nv)
+  return onchip_row_budget(m.nv_pad, onchip_block_dim(m.nv, tail), d.njmax, m.opt.cone == types.ConeType.ELLIPTIC, tail)
 
 
-def onchip_row_budget(tsp: int, block_dim: int, njmax: int, elliptic: bool = False) -> tuple[int, int]:
+def onchip_row_budget(tsp: int, block_dim: int, njmax: int, elliptic: bool = False, tail: int = 0) -> tuple[int, int]:
   """_onchip_rows for dof rows of tsp entries, blocks of block_dim threads and up to njmax rows."""
   budget = _ONCHIP_SHARED_BYTES * (1 + block_dim // 32) // 2
   njmax = (njmax + 3) // 4 * 4
@@ -10546,12 +10558,15 @@ def onchip_row_budget(tsp: int, block_dim: int, njmax: int, elliptic: bool = Fal
   share = _ONCHIP_VALUE_SHARE_ELLIPTIC if elliptic else _ONCHIP_VALUE_SHARE
   nvalue = min(njmax, int(share * budget) // value_bytes // 4 * 4)
   fixed = 4 * ((_ONCHIP_STAGE_BUFFERS * _ONCHIP_STAGE_ROWS + 1) * tsp + 4)
+  if tail:
+    # M's rows of the tail, and the tail's entries of the column being eliminated (two in turn)
+    fixed += 4 * (tail * tsp + 3 * ((tail + 3) // 4 * 4) + (tail * (tail + 1) // 2 + 3) // 4 * 4)
   rows = min(njmax, (budget - fixed - value_bytes * nvalue) // (4 * tsp) // 4 * 4)
   if rows > nvalue:
     # the values of the rows past nvalue take their share of the budget too
     rows = min(njmax, (budget - fixed) // (4 * tsp + value_bytes) // 4 * 4)
-  # M's rows pass through the Jacobian's area on their way into registers
-  rows = max(rows, tsp)
+  # M's rows pass through the Jacobian's area on their way into registers (with a tail, the head's)
+  rows = max(rows, 32 if tail else tsp)
   return rows, max(nvalue, rows)
 
 
@@ -10570,6 +10585,8 @@ def solve_megakernel_onchip(
   groups: bool = False,
   sleep: bool = False,
   arch: int = 0,
+  tail: int = 0,
+  tail_spread: bool = False,
 ):
   """The Newton solve of a world in one block, with its state on-chip.
 
@@ -10581,7 +10598,11 @@ def solve_megakernel_onchip(
   the group and rest.
   arch: the device's compute capability (wp.Device.arch), which the bound of a world's kernel
   of two warps depends on.
+  tail: a world's dofs past 32 that one warp solves with them (onchip_tail); tail_spread: their
+  triangle of the Hessian is spread over the threads rather than in every thread.
   """
+  if tail and groups:
+    raise ValueError("On-chip island groups have no tail.")
   # (a group has rows)
   if groups and run_qacc_smooth:
     raise ValueError("On-chip island groups require run_qacc_smooth=False.")
@@ -10594,13 +10615,26 @@ def solve_megakernel_onchip(
   TS = nv
   TSP = nv_pad
   TSP4 = TSP // 4
-  BLOCK = onchip_block_dim(nv)
+  BLOCK = onchip_block_dim(nv, tail)
   ONE_WARP = BLOCK == 32
+  # dofs past 32 in one warp: thread t keeps dof t's row of the Hessian for the first 32 dofs
+  # (the head), with its entries in the tail's columns, and the values of tail dof 32 + t
+  NT = tail
+  TAIL = NT > 0
+  HW = TS - NT  # entries of a thread's rotating row
+  NTB = max(NT * (NT + 1) // 2, 1)
+  NTC = (NT + 3) // 4 * 4
+  # the tail's triangle: in every thread, or spread (entry e is thread e % 32's, TBS per thread)
+  SPREAD = tail_spread
+  TBS = (NTB + 31) // 32
   # threads that must fit an SM, which bounds the kernel's registers; 0: no bound
   threads_per_sm = 0
   # (not elliptic: its kernel spills at that bound on compilers for older architectures)
   if nv <= _ONCHIP_BOUND_MAX_DOFS and not elliptic:
     threads_per_sm = 512
+  elif TAIL:
+    # 12 blocks: unbound, the kernel takes up to 255 registers and 8 fit an SM (measured slower)
+    threads_per_sm = 384
   elif nv > 32:
     # two warps: 4 blocks per SM, which leaves a thread all 255 registers
     threads_per_sm = 256
@@ -10633,7 +10667,13 @@ def solve_megakernel_onchip(
   # three terms per row that the linesearch keeps at a contact's first three rows
   FR = FORCE + NRV
   QUAD = FR + (NRV if ELLIPTIC else 0)
-  NF = QUAD + (3 * NRV if ELLIPTIC else 0)
+  # the tail's rows of M, and its entries of the column being eliminated (two buffers in turn)
+  MT = QUAD + (3 * NRV if ELLIPTIC else 0)
+  TCOL = MT + NT * TSP
+  # the tail's triangle and right-hand side after the first 32 steps, which every thread reads
+  TTRI = TCOL + 2 * NTC
+  TRHS = TTRI + (NTB + 3) // 4 * 4
+  NF = TRHS + NTC
   # shared ints: the state of a row; elliptic cones: its contact as first row | rows << 16, -1
   # for a row of none
   INFO = NRV
@@ -10643,6 +10683,11 @@ def solve_megakernel_onchip(
   CONTACT_ELLIPTIC = int(types.ConstraintType.CONTACT_ELLIPTIC.value)
 
   vects = wp.types.vector(length=TS, dtype=float)
+  vech = wp.types.vector(length=HW, dtype=float) if TAIL else vects
+  vect = wp.types.vector(length=max(NT, 1), dtype=float)
+  vectb = wp.types.vector(length=NTB, dtype=float)
+  vecs = wp.types.vector(length=TBS, dtype=float)
+  vecsi2 = wp.types.vector(length=TBS, dtype=int)
   # entries of M's row that a thread loads together, so their latencies overlap
   MB = min(TS, 16)
   vecm = wp.types.vector(length=MB, dtype=float)
@@ -11070,6 +11115,24 @@ def solve_megakernel_onchip(
           acc += m0[4 * j4 + c] * v4[c]
     return acc
 
+  @wp.func
+  def mul_m_tail(sf: TF, tid: int) -> float:
+    """Tail dof 32 + tid's row of M times VEC, for tid below NT."""
+    acc = float(0.0)
+    if tid < wp.static(NT):
+      for j4 in range(TSP4):
+        acc += wp.dot(fget4(sf, MT + tid * wp.static(TSP) + 4 * j4), fget4(sf, VEC + 4 * j4))
+    return acc
+
+  @wp.func
+  def tail_at(v: vect, tid: int) -> float:
+    """v[tid], zero past the tail (an index of a register vector that is not a constant)."""
+    r = float(0.0)
+    for t in range(wp.static(NT)):
+      if tid == t:
+        r = v[t]
+    return r
+
   module_options = {"enable_mathdx_gemm": False, "block_dim": BLOCK, "max_unroll": max(64, TS)}
   bounds = {}
   if threads_per_sm:
@@ -11240,9 +11303,46 @@ def solve_megakernel_onchip(
         diag = wp.tile_extract(sf, SJ + tid * wp.static(TSP) + tid)
       if tid < wp.static(TSP):
         fset(sf, VEC + tid, qacc)
+      # the tail dof of the thread (32 + tid), and its row of M, which stays in shared memory
+      own2 = tid < wp.static(NT)
+      qacc2 = float(0.0)
+      qsm2 = float(0.0)
+      if wp.static(TAIL):
+        if own2:
+          dof2 = 32 + tid
+          if wp.static(not RUN_QACC_SMOOTH):
+            qacc2 = qacc_warmstart_in[worldid, dof2]
+          elif wp.static(WARMSTART):
+            if nefc > 0:
+              qacc2 = qacc_warmstart_in[worldid, dof2]
+            else:
+              qacc2 = qacc_smooth_in[worldid, dof2]
+          else:
+            qacc2 = qacc_smooth_in[worldid, dof2]
+          qsm2 = qfrc_smooth_in[worldid, dof2]
+          m_end2 = M_mulm_rowadr[dof2 + 1]
+          for k in range(M_mulm_rowadr[dof2], m_end2):
+            col, madr = support.mul_m_indices(M_mulm_entry[k])
+            fset(sf, MT + tid * wp.static(TSP) + col, M_in[worldid, madr])
+          diag += wp.tile_extract(sf, MT + tid * wp.static(TSP) + dof2)
+        if 32 + tid < wp.static(TSP):
+          fset(sf, VEC + 32 + tid, qacc2)
       scale = 1.0 / wp.max(types.MJ_MINVAL, wp.tile_reduce(wp.add, wp.tile(diag))[0])
       tile_sync()
       ma = mul_m(sf, m0)
+      ma2 = mul_m_tail(sf, tid)
+      # the tail triangle's entries (t, u) of the thread, -1 past the triangle
+      tbt = vecsi2(-1)
+      tbu = vecsi2(0)
+      if wp.static(SPREAD):
+        for sl in range(wp.static(TBS)):
+          e = tid + 32 * sl
+          if e < wp.static(NT * (NT + 1) // 2):
+            t = int(0)
+            while (t + 1) * (t + 2) // 2 <= e:
+              t += 1
+            tbt[sl] = t
+            tbu[sl] = e - t * (t + 1) // 2
 
       if wp.static(RUN_QACC_SMOOTH):
         if nefc == 0:
@@ -11251,6 +11351,11 @@ def solve_megakernel_onchip(
             qacc_out[worldid, tid] = qacc
             qfrc_constraint_out[worldid, tid] = 0.0
             efc_Ma_out[worldid, tid] = ma
+          if wp.static(TAIL):
+            if own2:
+              qacc_out[worldid, 32 + tid] = qacc2
+              qfrc_constraint_out[worldid, 32 + tid] = 0.0
+              efc_Ma_out[worldid, 32 + tid] = ma2
           if tid == 0:
             solver_niter_out[worldid] = 0
           return
@@ -11336,6 +11441,9 @@ def solve_megakernel_onchip(
       mv = float(0.0)
       search = float(0.0)
       grad = float(0.0)
+      mv2 = float(0.0)
+      search2 = float(0.0)
+      grad2 = float(0.0)
       grad_dot = float(0.0)
       grad_scale = float(1.0)
       search_dot = float(0.0)
@@ -11439,7 +11547,30 @@ def solve_megakernel_onchip(
           # it was (a friction row between its linear states, an exhausted linesearch) is rare, so
           # the factor is not kept for it: it would hold registers through the linesearch.
           qfrc4 = wp.vec4(0.0)
-          hm = m0  # the thread's row of H, then of its factor
+          qfrc2 = float(0.0)
+          # the thread's row of H, then of its factor
+          if wp.static(TAIL):
+            hm = vech(0.0)
+            for j in range(wp.static(HW)):
+              hm[j] = m0[j]
+          else:
+            hm = m0
+          # the thread's entries in the tail's columns, and the tail's triangle
+          tr = vect(0.0)
+          tbl = vecs(0.0)
+          tb = vectb(0.0)
+          if wp.static(TAIL):
+            for t in range(wp.static(NT)):
+              tr[t] = m0[wp.static(HW) + t]
+          if wp.static(SPREAD):
+            for sl in range(wp.static(TBS)):
+              if tbt[sl] >= 0:
+                tbl[sl] = wp.tile_extract(sf, MT + tbt[sl] * wp.static(TSP) + wp.static(HW) + tbu[sl])
+          elif wp.static(TAIL):
+            for t in range(wp.static(NT)):
+              for u in range(wp.static(NT)):
+                if wp.static(u <= t):
+                  tb[wp.static(t * (t + 1) // 2 + u)] = wp.tile_extract(sf, MT + t * wp.static(TSP) + wp.static(HW) + u)
           # Rows in groups of four: those held in shared memory, then the others passing through
           # it. The first of those is requested now and arrives while the rows held there are used;
           # each later one is requested when the group before it is about to be used.
@@ -11610,20 +11741,51 @@ def solve_megakernel_onchip(
                 wp.tile_extract(sf, rows + wp.static(3 * TSP) + tid),
               )
               qfrc4 += wp.cw_mul(jcol, force4)
+              if wp.static(TAIL):
+                if own2:
+                  jcol2 = wp.vec4(
+                    wp.tile_extract(sf, rows + 32 + tid),
+                    wp.tile_extract(sf, rows + wp.static(TSP) + 32 + tid),
+                    wp.tile_extract(sf, rows + wp.static(2 * TSP) + 32 + tid),
+                    wp.tile_extract(sf, rows + wp.static(3 * TSP) + 32 + tid),
+                  )
+                  qfrc2 += wp.dot(jcol2, force4)
               if wp.length_sq(dact4) != 0.0:
                 for c4 in range(4):
                   rb = rows + c4 * wp.static(TSP)
                   a = dact4[c4] * wp.tile_extract(sf, rb + tid)
-                  for j4 in range(wp.static(TSP4)):
+                  for j4 in range(wp.static((HW + 3) // 4)):
                     v4 = fget4(sf, rb + 4 * j4)
                     for c in range(4):
-                      if 4 * j4 + c < wp.static(TS):
+                      if 4 * j4 + c < wp.static(HW):
                         hm[4 * j4 + c] += a * v4[c]
+                  if wp.static(TAIL and not SPREAD):
+                    jt = vect(0.0)
+                    for t in range(wp.static(NT)):
+                      jt[t] = wp.tile_extract(sf, rb + wp.static(HW) + t)
+                    for t in range(wp.static(NT)):
+                      tr[t] += a * jt[t]
+                      at = dact4[c4] * jt[t]
+                      for u in range(wp.static(NT)):
+                        if wp.static(u <= t):
+                          tb[wp.static(t * (t + 1) // 2 + u)] += at * jt[u]
+                  if wp.static(SPREAD):
+                    for t in range(wp.static(NT)):
+                      tr[t] += a * wp.tile_extract(sf, rb + wp.static(HW) + t)
+                    for sl in range(wp.static(TBS)):
+                      if tbt[sl] >= 0:
+                        tbl[sl] += (
+                          dact4[c4]
+                          * wp.tile_extract(sf, rb + wp.static(HW) + tbt[sl])
+                          * wp.tile_extract(sf, rb + wp.static(HW) + tbu[sl])
+                        )
             if g >= nr4:
               # the buffer of this group is the one that the next request but one fills
               tile_sync()
           grad = ma - qsm - (qfrc4[0] + qfrc4[1] + qfrc4[2] + qfrc4[3])
-          grad_dot = wp.tile_reduce(wp.add, wp.tile(grad * grad))[0]
+          if wp.static(TAIL):
+            grad2 = wp.where(own2, ma2 - qsm2 - qfrc2, 0.0)
+          grad_dot = wp.tile_reduce(wp.add, wp.tile(grad * grad + grad2 * grad2))[0]
           grad_scale = 1.0
 
           # ---- H = L D L' by right-looking elimination of thread-owned rows, with the forward
@@ -11637,19 +11799,25 @@ def solve_megakernel_onchip(
           rhs = grad
           y = float(0.0)
           dinv = float(0.0)
-          nstep = nv
+          # the tail dof's right-hand side, in its thread
+          rhs2 = grad2
+          nstep = nv - wp.static(NT)
           if wp.static(ISLAND):
             nstep = ndof
           for k in range(nstep):
             ck = hm[0]
             column = wp.where(k % 2 == 0, VEC, STG)
-            if tid < wp.static(TS):
+            if tid < wp.static(HW):
               slot = tid - k
               if slot < 0:
-                slot += wp.static(TS)
+                slot += wp.static(HW)
               fset(sf, column + slot, wp.where(tid >= k, ck, 0.0))
             if tid == k:
               fset(sf, SHOW + k % 2, rhs)
+              if wp.static(TAIL):
+                # the tail's entries of column k: the pivot thread's entries in their columns
+                for t in range(wp.static(NT)):
+                  fset(sf, TCOL + (k % 2) * wp.static(NTC) + t, tr[t])
             tile_sync()
             dk = 1.0 / wp.tile_extract(sf, column)
             yk = wp.tile_extract(sf, SHOW + k % 2)
@@ -11657,12 +11825,34 @@ def solve_megakernel_onchip(
             dinv = wp.where(tid == k, dk, dinv)
             y = wp.where(tid == k, yk, y)
             rhs -= lk * yk
-            for j4 in range(wp.static((TS + 3) // 4)):
+            for j4 in range(wp.static((HW + 3) // 4)):
               col4 = fget4(sf, column + 4 * j4)
               for c in range(4):
-                if 4 * j4 + c >= 1 and 4 * j4 + c < wp.static(TS):
+                if 4 * j4 + c >= 1 and 4 * j4 + c < wp.static(HW):
                   hm[4 * j4 + c - 1] = hm[4 * j4 + c] - lk * col4[c]
-            hm[wp.static(TS - 1)] = ck
+            hm[wp.static(HW - 1)] = ck
+            if wp.static(TAIL):
+              tcol = TCOL + (k % 2) * wp.static(NTC)
+              tc = vect(0.0)
+              for t4 in range(wp.static(NTC // 4)):
+                tc4 = fget4(sf, tcol + 4 * t4)
+                for c in range(4):
+                  if wp.static(4 * t4 + c < NT):
+                    tc[4 * t4 + c] = tc4[c]
+              for t in range(wp.static(NT)):
+                tr[t] -= lk * tc[t]
+              if own2:
+                rhs2 -= wp.tile_extract(sf, tcol + tid) * dk * yk
+              if wp.static(SPREAD):
+                for sl in range(wp.static(TBS)):
+                  if tbt[sl] >= 0:
+                    tbl[sl] -= wp.tile_extract(sf, tcol + tbt[sl]) * dk * wp.tile_extract(sf, tcol + tbu[sl])
+              else:
+                for t in range(wp.static(NT)):
+                  lt = tc[t] * dk
+                  for u in range(wp.static(NT)):
+                    if wp.static(u <= t):
+                      tb[wp.static(t * (t + 1) // 2 + u)] -= lt * tc[u]
           if wp.static(ISLAND):
             # the steps of a group's padding would only turn the rows on, back into place
             for _ in range(ndof, wp.static(TS)):
@@ -11676,13 +11866,53 @@ def solve_megakernel_onchip(
           # solved, where they no longer matter.
           x = float(0.0)
           bacc = float(0.0)
-          for kk in range(wp.static(TS)):
-            k = wp.static(TS) - 1 - kk
-            xk = broadcast(sf, tid, wp.static(TS) + kk, k, (y - bacc) * dinv)
+          x2 = float(0.0)
+          if wp.static(TAIL):
+            # the tail's triangle, factored in every thread after the head's steps, then its
+            # substitutions
+            if wp.static(SPREAD):
+              for sl in range(wp.static(TBS)):
+                if tbt[sl] >= 0:
+                  fset(sf, TTRI + tid + 32 * sl, tbl[sl])
+            if own2:
+              fset(sf, TRHS + tid, rhs2)
+            tile_sync()
+            rt = vect(0.0)
+            for t in range(wp.static(NT)):
+              rt[t] = wp.tile_extract(sf, TRHS + t)
+            if wp.static(SPREAD):
+              for e in range(wp.static(NT * (NT + 1) // 2)):
+                tb[e] = wp.tile_extract(sf, TTRI + e)
+            dt = vect(0.0)
+            for p in range(wp.static(NT)):
+              dt[p] = 1.0 / tb[wp.static(p * (p + 1) // 2 + p)]
+              for q in range(wp.static(NT)):
+                if wp.static(q > p):
+                  lq = tb[wp.static(q * (q + 1) // 2 + p)] * dt[p]
+                  rt[q] -= lq * rt[p]
+                  for r in range(wp.static(NT)):
+                    if wp.static(r > p and r <= q):
+                      tb[wp.static(q * (q + 1) // 2 + r)] -= lq * tb[wp.static(r * (r + 1) // 2 + p)]
+            xt = vect(0.0)
+            for pp in range(wp.static(NT)):
+              p = wp.static(NT - 1 - pp)
+              acc = rt[p]
+              for q in range(wp.static(NT)):
+                if wp.static(q > p):
+                  acc -= tb[wp.static(q * (q + 1) // 2 + p)] * xt[q]
+              xt[p] = acc * dt[p]
+            # the head's sums start with the tail's unknowns
+            for t in range(wp.static(NT)):
+              bacc += tr[t] * xt[t]
+            x2 = tail_at(xt, tid)
+          for kk in range(wp.static(HW)):
+            k = wp.static(HW) - 1 - kk
+            xk = broadcast(sf, tid, wp.static(HW) + kk, k, (y - bacc) * dinv)
             x = wp.where(tid == k, xk, x)
             bacc += hm[k] * xk
-          sums = wp.tile_reduce(wp.add, wp.tile(wp.vec2(x * x, grad * x), preserve_type=True))[0]
+          sums = wp.tile_reduce(wp.add, wp.tile(wp.vec2(x * x + x2 * x2, grad * x + grad2 * x2), preserve_type=True))[0]
           search = -x
+          search2 = -x2
           search_dot = sums[0]
           newton_decrement = sums[1]
 
@@ -11707,8 +11937,12 @@ def solve_megakernel_onchip(
         if not search_unchanged:
           if tid < wp.static(TSP):
             fset(sf, VEC + tid, search)
+          if wp.static(TAIL):
+            if 32 + tid < wp.static(TSP):
+              fset(sf, VEC + 32 + tid, search2)
           tile_sync()
           mv = mul_m(sf, m0)
+          mv2 = mul_m_tail(sf, tid)
           for r in range(tid, nefc, wp.static(BLOCK)):
             if r < wp.static(NR):
               fset(sf, JV + r, row_dot(sf, SJ + r * wp.static(TSP)))
@@ -11788,6 +12022,8 @@ def solve_megakernel_onchip(
 
         gtol = tolerance * ls_tolerance * wp.sqrt(search_dot) / scale
         local_gauss = wp.vec2(search * (ma - qsm), 0.5 * search * mv)
+        if wp.static(TAIL):
+          local_gauss += wp.vec2(search2 * (ma2 - qsm2), 0.5 * search2 * mv2)
         ne_end = ne
         if wp.static(ISLAND):
           ne_end = nefc
@@ -11958,6 +12194,8 @@ def solve_megakernel_onchip(
         # ---- step
         qacc += alpha * search
         ma += alpha * mv
+        qacc2 += alpha * search2
+        ma2 += alpha * mv2
         for r in range(tid, nefc, wp.static(BLOCK)):
           row_set(
             sf,
@@ -11982,6 +12220,11 @@ def solve_megakernel_onchip(
         efc_Ma_out[worldid, dof0 + tid] = ma
         # (a world without rows has no constraint force, not the residual of its solve)
         qfrc_constraint_out[worldid, dof0 + tid] = wp.where(nefc == 0, 0.0, ma - qsm - grad_scale * grad)
+      if wp.static(TAIL):
+        if own2:
+          qacc_out[worldid, 32 + tid] = qacc2
+          efc_Ma_out[worldid, 32 + tid] = ma2
+          qfrc_constraint_out[worldid, 32 + tid] = wp.where(nefc == 0, 0.0, ma2 - qsm2 - grad_scale * grad2)
       for r in range(tid, nrv, wp.static(BLOCK)):
         efc_force_out[worldid, row0 + r] = wp.tile_extract(sf, FORCE + r)
         if wp.static(ISLAND):
@@ -12012,6 +12255,7 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
   """Solves every world in one launch of the on-chip tier."""
   nr_shared, nr_values = _onchip_rows(m, d)
   elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+  tail = onchip_tail(m.nv)
   if ctx is not None:
     jaref, jv, quad = ctx.Jaref, ctx.jv, ctx.quad
   else:
@@ -12037,6 +12281,8 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
       False,  # groups
       False,  # sleep
       d.qacc.device.arch,
+      tail,
+      tail > _ONCHIP_TAIL_COPIES,
     ),
     dim=d.nworld,
     inputs=[
@@ -12092,7 +12338,7 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
       jv,
       quad,
     ],
-    block_dim=onchip_block_dim(m.nv),
+    block_dim=onchip_block_dim(m.nv, tail),
   )
 
 
