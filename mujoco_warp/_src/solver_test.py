@@ -4774,12 +4774,14 @@ class SolverSleepTest(parameterized.TestCase):
         np.testing.assert_array_equal(marks[k][0][..., 1:], 0)
         np.testing.assert_array_equal(marks[0][1], marks[k][1])
 
-    for w in range(nworld):
-      mjd.qpos[:] = qpos_np[w]
-      mjd.qvel[:] = qvel_np[w]
-      mujoco.mj_forward(mjm, mjd)
-      np.testing.assert_allclose(d.qacc.numpy()[w], mjd.qacc, atol=1e-3, rtol=1e-3)
-      np.testing.assert_allclose(d.qfrc_constraint.numpy()[w], mjd.qfrc_constraint, atol=1e-3, rtol=1e-3)
+    # TODO(team): remove once mujoco >= 4.2.1 is required.
+    if integrator != "discrete" or util_pkg.check_version("mujoco>=4.2.1"):
+      for w in range(nworld):
+        mjd.qpos[:] = qpos_np[w]
+        mjd.qvel[:] = qvel_np[w]
+        mujoco.mj_forward(mjm, mjd)
+        np.testing.assert_allclose(d.qacc.numpy()[w], mjd.qacc, atol=1e-3, rtol=1e-3)
+        np.testing.assert_allclose(d.qfrc_constraint.numpy()[w], mjd.qfrc_constraint, atol=1e-3, rtol=1e-3)
 
   @staticmethod
   def _free_spheres_xml(

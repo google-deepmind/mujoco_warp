@@ -9943,6 +9943,9 @@ class FlexRodBendingTest(parameterized.TestCase):
     # TODO(team): remove once mujoco >= 4.1.1 is required.
     if xml == _ROD_XML and not util_pkg.check_version("mujoco>=4.1.1"):
       self.skipTest("Requires MuJoCo >= 4.1.1")
+    # TODO(team): remove once mujoco >= 4.2.1 is required.
+    if "<connect" in xml and not util_pkg.check_version("mujoco>=4.2.1"):
+      self.skipTest("Requires MuJoCo >= 4.2.1")
     mjm, mjd, m, d = test_data.fixture(xml=xml, qvel_noise=0.1, nworld=nworld)
 
     mjds = [mjd]

@@ -1914,6 +1914,122 @@ class ConstraintTest(parameterized.TestCase):
     nworld=(1, 2),
     jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
   )
+  def test_discrete_jdotv(self, nworld, jacobian):
+    """Discrete connect and weld rows scale Jdot*v by -0.5 * (1 + 1 / f) without fp32 overflow."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.02" integrator="discrete" gravity="0 0 0">
+          <flag contact="disable" island="disable" warmstart="disable"/>
+        </option>
+        <worldbody>
+          <body name="b1" pos="0 0 1">
+            <freejoint/>
+            <geom type="box" size="0.1 0.15 0.2" mass="1.2"/>
+          </body>
+          <body name="b2" pos="0.4 0.1 1">
+            <joint type="ball"/>
+            <geom type="box" size="0.12 0.08 0.15" mass="0.8"/>
+          </body>
+          <body name="planar" pos="1 0 0">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+        <equality>
+          <connect body1="b1" body2="b2" anchor="0.2 0.05 -0.1"/>
+          <connect body1="b1" body2="b2" anchor="0.2 0.05 -0.1" solref="1e-9 1"/>
+          <weld body1="b1" body2="b2" anchor="0.2 0.05 -0.1" torquescale="0.7"/>
+          <weld body1="b1" body2="b2" anchor="0.2 0.05 -0.1" solref="1e-9 1" torquescale="0.7"/>
+          <connect body1="planar" anchor="-1 0 0" solimp="0.9 0.9 0.001"/>
+          <connect body1="planar" anchor="-1 0 0" solref="1e-9 1" solimp="0.9 0.9 0.001"/>
+          <connect body1="planar" anchor="-1 0 0" solref="0 -1e37" solimp="0.9 0.9 0.001"/>
+        </equality>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.jacobian": jacobian},
+    )
+
+    qpos = d.qpos.numpy()
+    qvel = d.qvel.numpy()
+    qpos[:, 0] += 1e-4
+    qpos[:, 1] -= 2e-4
+    tilt = np.zeros(4)
+    axis = np.array([1.0, -1.0, 1.0]) / np.sqrt(3.0)
+    mujoco.mju_axisAngle2Quat(tilt, axis, 2e-3)
+    qpos[:, 7:11] = tilt.astype(np.float32)
+
+    omegas = [60.0] if nworld == 1 else [60.0, 40.0]
+    qvel[0, :9] = [0.05, -0.04, 0.03, 2.0, -1.5, 3.0, -1.0, 2.5, -2.0]
+    qvel[0, 9:] = [0.0, omegas[0], omegas[0]]
+    if nworld == 2:
+      qpos[1, 0] -= 3e-4
+      qvel[1, :9] = [-0.03, 0.06, -0.02, -1.5, 2.0, -2.5, 1.8, -1.2, 2.2]
+      qvel[1, 9:] = [0.0, omegas[1], omegas[1]]
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+
+    mjw.fwd_kinematics(m, d)
+    mjw.com_vel(m, d)
+
+    for arr in (d.ne, d.nefc, d.efc.type, d.efc.id):
+      arr.fill_(-1)
+    for arr in (d.efc.D, d.efc.pos, d.efc.vel, d.efc.aref):
+      arr.fill_(wp.inf)
+
+    mjw.make_constraint(m, d)
+
+    ne = d.ne.numpy()
+    nefc_arr = d.nefc.numpy()
+    efc_id = d.efc.id.numpy()
+    efc_d = d.efc.D.numpy()
+    efc_aref = d.efc.aref.numpy()
+
+    # analytic check on the planar circle (pos = 0, vel = 0, Jdot*v = (w^2, 0, 0))
+    h = 0.02
+    imp = 0.9
+    tc = 0.02
+    f_mod = 1.0 + h * (2.0 / (imp * tc)) + h * h * (1.0 / (imp * tc) ** 2) * imp
+    ordered_aref = []
+    for w in range(nworld):
+      nefc = 27  # 3 + 3 + 6 + 6 + 3 + 3 + 3
+      self.assertEqual(ne[w], nefc)
+      self.assertEqual(nefc_arr[w], nefc)
+      order = np.concatenate([np.flatnonzero(efc_id[w, :nefc] == eqid) for eqid in range(mjm.neq)])
+      self.assertLen(order, nefc)
+      aref_w = efc_aref[w, order]
+      self.assertTrue(np.all(np.isfinite(aref_w)))
+
+      jdv_x = omegas[w] ** 2
+      np.testing.assert_allclose(aref_w[18], -0.5 * (1.0 + 1.0 / f_mod) * jdv_x, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(aref_w[21], -0.5 * jdv_x, rtol=1e-5, atol=1e-5)
+      # 0.5 * f * jdv_x exceeds FLT_MAX at w = 60, verifying no intermediate overflow
+      np.testing.assert_allclose(aref_w[24], -0.5 * jdv_x, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(aref_w[[19, 20, 22, 23, 25, 26]], 0.0, atol=1e-5)
+
+      # TODO(team): remove once mujoco >= 4.2.1 is required.
+      if util_pkg.check_version("mujoco>=4.2.1"):
+        ref = mjd if w == 0 else mujoco.MjData(mjm)
+        ref.qpos[:] = qpos[w]
+        ref.qvel[:] = qvel[w]
+        mujoco.mj_forward(mjm, ref)
+        self.assertEqual(ref.nefc, nefc)
+        # stiff rows hit the MJ_MAXIMP ceiling, where fp32 (1 - 0.9999) differs by ~1.7e-4
+        np.testing.assert_allclose(efc_d[w, order], ref.efc_D[:nefc], rtol=1e-3, atol=1e-4)
+        # stiff rows (tc = 1e-9) amplify fp32 anchor-position rounding by 1 / h^2 = 2500
+        np.testing.assert_allclose(aref_w, ref.efc_aref[:nefc], rtol=1e-4, atol=1e-4)
+      ordered_aref.append(aref_w)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(ordered_aref[0], ordered_aref[1]))
+
+  @parameterized.product(
+    nworld=(1, 2),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+  )
   def test_discrete_refsafe_elliptic_friction(self, nworld, jacobian):
     """Elliptic friction rows use the unclamped normal regularization under discrete refsafe."""
     mjm, mjd, m, d = test_data.fixture(
