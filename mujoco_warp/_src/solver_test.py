@@ -978,12 +978,12 @@ class SolverTest(parameterized.TestCase):
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
   def test_megakernel_onchip_tail(self):
-    """A chain of 40 dofs in one warp: a spread tail, rows with more nonzeros than threads."""
+    """A chain of 39 dofs in one warp: a spread tail, rows with more nonzeros than threads."""
     spec = mujoco.MjSpec()
     spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[10, 10, 0.1])
     body = spec.worldbody.add_body(pos=[0, 0, 0.025])
     body.add_freejoint()
-    for i in range(34):
+    for i in range(33):
       body.add_geom(type=mujoco.mjtGeom.mjGEOM_CAPSULE, size=[0.03, 0], fromto=[0, 0, 0, 0.1, 0, 0])
       body = body.add_body(pos=[0.1, 0, 0])
       body.add_joint(axis=[0, i % 2, 1 - i % 2], range=[-30, 30])
@@ -1004,7 +1004,7 @@ class SolverTest(parameterized.TestCase):
     mjw.forward(m, d)
     self.assertTrue(m.is_sparse)
     self.assertTrue(solver._megakernel_onchip(m, d))
-    self.assertEqual(solver._onchip_tail(m, d), 8)
+    self.assertEqual(solver._onchip_tail(m, d), 7)
     nr = solver._onchip_rows(m, d)[0]
     nnz, nefc = d.efc.J_rownnz.numpy(), d.nefc.numpy()
     self.assertTrue(any((nnz[w, nr : nefc[w]] > 32).any() for w in range(d.nworld)))

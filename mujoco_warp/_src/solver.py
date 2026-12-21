@@ -10505,7 +10505,9 @@ _ONCHIP_ROW_FACTOR = 4
 _ONCHIP_BOUND_MAX_DOFS = 10
 # Dofs past 32 that one warp solves as a world's tail (see solve_megakernel_onchip). A block of
 # two warps runs every pass over the dofs in both warps; the tail's work grows with its square.
-_ONCHIP_TAIL_MAX = 8
+# Measured crossover on walkers of 33 to 48 dofs: 39 dofs on workstation GPUs, 42 to 45 on data
+# center GPUs. Up to 7 dofs a tail's triangle has an entry per thread at most.
+_ONCHIP_TAIL_MAX = 7
 # Tails of up to this many dofs keep their triangle of the Hessian in every thread; a longer one's
 # entries are spread over the threads.
 _ONCHIP_TAIL_COPIES = 4
@@ -10629,9 +10631,10 @@ def solve_megakernel_onchip(
   HW = TS - NT  # entries of a thread's rotating row
   NTB = max(NT * (NT + 1) // 2, 1)  # (vectors have an entry at least)
   NTC = (NT + 3) // 4 * 4
-  # the tail's triangle: in every thread, or spread (entry e is thread e % 32's, TBS per thread)
+  # the tail's triangle: in every thread, or spread (entry e is thread e's)
   SPREAD = NT > _ONCHIP_TAIL_COPIES
-  TBS = (NTB + 31) // 32
+  if NT * (NT + 1) // 2 > 32 or TS > 64:
+    raise ValueError("A tail's triangle has an entry per thread at most, a row a nonzero per thread and one more.")
   # threads that must fit an SM, which bounds the kernel's registers; 0: no bound
   threads_per_sm = 0
   # (not elliptic: its kernel spills at that bound on compilers for older architectures)
@@ -10691,8 +10694,6 @@ def solve_megakernel_onchip(
   vech = wp.types.vector(length=HW, dtype=float) if TAIL else vects
   vect = wp.types.vector(length=max(NT, 1), dtype=float)
   vectb = wp.types.vector(length=NTB, dtype=float)
-  vecs = wp.types.vector(length=TBS, dtype=float)
-  vecsi2 = wp.types.vector(length=TBS, dtype=int)
   # entries of M's row that a thread loads together, so their latencies overlap
   MB = min(TS, 16)
   vecm = wp.types.vector(length=MB, dtype=float)
@@ -11021,11 +11022,11 @@ def solve_megakernel_onchip(
         if col[c] >= 0:
           copy_async(sf, dst + c * wp.static(TSP) + col[c], efc_J_in, worldid, 0, adr[c])
       if wp.static(TAIL):
-        # (one warp: a row can have more nonzeros than threads)
+        # (one warp: a row can have more nonzeros than threads, two per thread at most)
         for c in range(wp.static(STAGE)):
-          for e in range(tid + wp.static(BLOCK), nnz[c], wp.static(BLOCK)):
-            more = efc_J_colind_in[worldid, 0, adr[c] - tid + e]
-            copy_async(sf, dst + c * wp.static(TSP) + more, efc_J_in, worldid, 0, adr[c] - tid + e)
+          if tid + 32 < nnz[c]:
+            more = efc_J_colind_in[worldid, 0, adr[c] + 32]
+            copy_async(sf, dst + c * wp.static(TSP) + more, efc_J_in, worldid, 0, adr[c] + 32)
       if wp.static(SLEEP):
         # (with the nonzeros on sleeping trees' dofs a row can have more entries than threads)
         for c in range(wp.static(STAGE)):
@@ -11345,17 +11346,15 @@ def solve_megakernel_onchip(
       if wp.static(TAIL):
         ma2 = mul_m_tail(sf, tid)
       # the tail triangle's entries (t, u) of the thread, -1 past the triangle
-      tbt = vecsi2(-1)
-      tbu = vecsi2(0)
+      tbt = int(-1)
+      tbu = int(0)
       if wp.static(SPREAD):
-        for sl in range(wp.static(TBS)):
-          e = tid + 32 * sl
-          if e < wp.static(NT * (NT + 1) // 2):
-            t = int(0)
-            while (t + 1) * (t + 2) // 2 <= e:
-              t += 1
-            tbt[sl] = t
-            tbu[sl] = e - t * (t + 1) // 2
+        if tid < wp.static(NT * (NT + 1) // 2):
+          t = int(0)
+          while (t + 1) * (t + 2) // 2 <= tid:
+            t += 1
+          tbt = t
+          tbu = tid - t * (t + 1) // 2
 
       if wp.static(RUN_QACC_SMOOTH):
         if nefc == 0:
@@ -11570,15 +11569,14 @@ def solve_megakernel_onchip(
             hm = m0
           # the thread's entries in the tail's columns, and the tail's triangle
           tr = vect(0.0)
-          tbl = vecs(0.0)
+          tbl = float(0.0)
           tb = vectb(0.0)
           if wp.static(TAIL):
             for t in range(wp.static(NT)):
               tr[t] = m0[wp.static(HW) + t]
           if wp.static(SPREAD):
-            for sl in range(wp.static(TBS)):
-              if tbt[sl] >= 0:
-                tbl[sl] = wp.tile_extract(sf, MT + tbt[sl] * wp.static(TSP) + wp.static(HW) + tbu[sl])
+            if tbt >= 0:
+              tbl = wp.tile_extract(sf, MT + tbt * wp.static(TSP) + wp.static(HW) + tbu)
           elif wp.static(TAIL):
             for t in range(wp.static(NT)):
               for u in range(wp.static(NT)):
@@ -11785,13 +11783,12 @@ def solve_megakernel_onchip(
                   if wp.static(SPREAD):
                     for t in range(wp.static(NT)):
                       tr[t] += a * wp.tile_extract(sf, rb + wp.static(HW) + t)
-                    for sl in range(wp.static(TBS)):
-                      if tbt[sl] >= 0:
-                        tbl[sl] += (
-                          dact4[c4]
-                          * wp.tile_extract(sf, rb + wp.static(HW) + tbt[sl])
-                          * wp.tile_extract(sf, rb + wp.static(HW) + tbu[sl])
-                        )
+                    if tbt >= 0:
+                      tbl += (
+                        dact4[c4]
+                        * wp.tile_extract(sf, rb + wp.static(HW) + tbt)
+                        * wp.tile_extract(sf, rb + wp.static(HW) + tbu)
+                      )
             if g >= nr4:
               # the buffer of this group is the one that the next request but one fills
               tile_sync()
@@ -11860,9 +11857,8 @@ def solve_megakernel_onchip(
               if own2:
                 rhs2 -= wp.tile_extract(sf, tcol + tid) * dk * yk
               if wp.static(SPREAD):
-                for sl in range(wp.static(TBS)):
-                  if tbt[sl] >= 0:
-                    tbl[sl] -= wp.tile_extract(sf, tcol + tbt[sl]) * dk * wp.tile_extract(sf, tcol + tbu[sl])
+                if tbt >= 0:
+                  tbl -= wp.tile_extract(sf, tcol + tbt) * dk * wp.tile_extract(sf, tcol + tbu)
               else:
                 for t in range(wp.static(NT)):
                   lt = tc[t] * dk
@@ -11887,9 +11883,8 @@ def solve_megakernel_onchip(
             # the tail's triangle, factored in every thread after the head's steps, then its
             # substitutions
             if wp.static(SPREAD):
-              for sl in range(wp.static(TBS)):
-                if tbt[sl] >= 0:
-                  fset(sf, TTRI + tid + 32 * sl, tbl[sl])
+              if tbt >= 0:
+                fset(sf, TTRI + tid, tbl)
             if own2:
               fset(sf, TRHS + tid, rhs2)
             tile_sync()
