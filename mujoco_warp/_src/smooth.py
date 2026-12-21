@@ -1666,7 +1666,6 @@ def _tendon_armature(nM: int, enable_sleep: bool = False, deterministic: bool = 
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
     # Model:
-    dof_parentid: wp.array[int],
     dof_treeid: wp.array[int],
     tendon_actuatorid: wp.array[int],
     ten_J_rownnz: wp.array[int],
@@ -1679,6 +1678,7 @@ def _tendon_armature(nM: int, enable_sleep: bool = False, deterministic: bool = 
     actuator_gear: wp.array2d[wp.spatial_vector],
     M_rownnz: wp.array[int],
     M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
     # Data in:
     ten_J_in: wp.array2d[float],
     tree_awake_in: wp.array2d[int],
@@ -1707,32 +1707,24 @@ def _tendon_armature(nM: int, enable_sleep: bool = False, deterministic: bool = 
       if ten_Ji == 0.0:
         continue
 
-      # walk the row's entries from the diagonal backward over ancestors
+      # Increasing armature at runtime does not expand a diagonal-only mass row.
       armature_Ji = armature * ten_Ji
-      madr_ij = M_rowadr[dofid] + M_rownnz[dofid] - 1
+      start = M_rowadr[dofid]
+      diagonal = start + M_rownnz[dofid] - 1
+      wp.atomic_add(M_out[worldid], diagonal, armature_Ji * ten_Ji)
 
-      # sparse backward pass over ancestors
-      dofidi = dofid
-      ptr = dofid_sparse
-      while dofid >= 0 and ptr >= 0:
-        if dofid == dofidi:
-          ten_Jj = ten_Ji
-        else:
-          # scan pointer backward to find matching colind entry
-          while ptr >= 0:
-            sparseid = rowadr + ptr
-            if ten_J_colind[sparseid] <= dofid:
-              break
-            ptr -= 1
-          if ptr >= 0 and ten_J_colind[sparseid] == dofid:
-            ten_Jj = ten_J_in[worldid, sparseid]
-          else:
-            ten_Jj = float(0.0)
-
-        if ten_Jj != 0.0:
-          wp.atomic_add(M_out[worldid], madr_ij, armature_Ji * ten_Jj)
-        madr_ij -= 1
-        dofid = dof_parentid[dofid]
+      # Intersect the sorted columns below the diagonal with the tendon row.
+      i, j = diagonal - 1, sparseid - 1
+      while i >= start and j >= rowadr:
+        mcol, jcol = M_colind[i], ten_J_colind[j]
+        if mcol == jcol:
+          ten_Jj = ten_J_in[worldid, j]
+          if ten_Jj != 0.0:
+            wp.atomic_add(M_out[worldid], i, armature_Ji * ten_Jj)
+        if mcol >= jcol:
+          i -= 1
+        if jcol >= mcol:
+          j -= 1
 
   return kernel
 
@@ -1746,7 +1738,6 @@ def tendon_armature(m: Model, d: Data):
     _tendon_armature(m.nM if det_atomics else 0, enable_sleep, det_atomics),
     dim=(d.nworld, m.ntendon),
     inputs=[
-      m.dof_parentid,
       m.dof_treeid,
       m.tendon_actuatorid,
       m.ten_J_rownnz,
@@ -1759,6 +1750,7 @@ def tendon_armature(m: Model, d: Data):
       m.actuator_gear,
       m.M_rownnz,
       m.M_rowadr,
+      m.M_colind,
       d.ten_J,
       d.tree_awake,
     ],

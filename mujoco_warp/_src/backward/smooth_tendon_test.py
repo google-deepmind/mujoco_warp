@@ -205,13 +205,14 @@ class TendonTest(parameterized.TestCase):
       if nworld == 2:
         self.assertFalse(np.allclose(*actual))
 
-  @parameterized.product(nworld=(1, 2), steps=(1, 4))
-  def test_free_body_tendon_implicit(self, nworld, steps):
-    """Full free-body integration blocks retain passive and actuator tendon couplings."""
+  @parameterized.product(nworld=(1, 2), case=(("implicitfast", 1, 0.0), ("implicitfast", 4, 0.3), ("Euler", 1, 0.3)))
+  def test_free_body_tendon(self, nworld, case):
+    """Changing armature preserves the compiled diagonal mass layout."""
+    integrator, steps, armature = case
     mjm, _, m, d = test_data.fixture(
-      xml="""
+      xml=f"""
       <mujoco>
-        <option timestep=".03" solver="Newton" integrator="implicitfast" gravity="0 0 -2"/>
+        <option timestep=".03" integrator="{integrator}" gravity="0 0 -2"/>
         <worldbody>
           <site name="anchor" pos="-.3 .4 1.1"/>
           <body pos=".2 -.1 .5">
@@ -221,11 +222,15 @@ class TendonTest(parameterized.TestCase):
             <site name="end" pos=".15 .07 .05"/>
           </body>
         </worldbody>
-        <tendon><spatial name="t0" stiffness="2" damping=".4" springlength=".6">
-          <site site="anchor"/><site site="end"/>
-        </spatial></tendon>
-        <actuator><general tendon="t0" gaintype="affine" gainprm="1 0 -.03"
-          biastype="affine" biasprm="0 -.2 -.2"/></actuator>
+        <tendon>
+          <spatial name="t0" stiffness="2" damping=".4" springlength=".6">
+            <site site="anchor"/>
+            <site site="end"/>
+          </spatial>
+        </tendon>
+        <actuator>
+          <general tendon="t0" gaintype="affine" gainprm="1 0 -.03" biastype="affine" biasprm="0 -.2 -.2"/>
+        </actuator>
       </mujoco>
       """,
       nworld=nworld,
@@ -233,7 +238,11 @@ class TendonTest(parameterized.TestCase):
       njmax=0,
     )
     self.assertEqual(m.body_freeadr.size, 1)
-    self.assertEqual(m.M_rownnz.numpy()[-1], 1)
+    np.testing.assert_array_equal(m.M_rownnz.numpy(), 1)
+    m.tendon_armature.fill_(armature)
+    mjm.tendon_armature[:] = armature
+    mjw.set_const(m, d)
+    mujoco.mj_setConst(mjm, mujoco.MjData(mjm))
     qpos = d.qpos.numpy()
     if nworld == 2:
       position = qpos[1].astype(float)
@@ -245,6 +254,7 @@ class TendonTest(parameterized.TestCase):
     d.qvel.assign(qvel)
     d.ctrl.assign(ctrl)
     out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    out.M.fill_(wp.inf)
     out.qvel.fill_(wp.inf)
     seed = np.linspace(-0.3, 0.7, nworld * m.nv, dtype=np.float32).reshape(nworld, m.nv)
     states = [d]
@@ -258,13 +268,16 @@ class TendonTest(parameterized.TestCase):
       for src, dst in zip(states, states[1:]):
         mjw.step(m, src, dst)
     tape.backward(grads={out.qvel: wp.array(seed)})
+    mass, velocity = out.M.numpy(), out.qvel.numpy()
+    gradients = {name: getattr(d, name).grad.numpy() for name in ("qpos", "qvel", "ctrl")}
     for world in range(nworld):
       native = mujoco.MjData(mjm)
       native.qpos[:], native.qvel[:], native.ctrl[:] = qpos[world], qvel[world], ctrl[world]
       mujoco.mj_step(mjm, native, nstep=steps)
-      np.testing.assert_allclose(out.qvel.numpy()[world], native.qvel, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(mass[world], native.M, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(velocity[world], native.qvel, rtol=1e-5, atol=1e-5)
       for field, columns in (("qpos", m.nv), ("qvel", m.nv), ("ctrl", m.nu)):
-        gradient = getattr(d, field).grad.numpy()[world]
+        gradient = gradients[field][world]
         for column in range(columns):
           values, positions = [], []
           for sign in (-1, 1):
@@ -280,7 +293,7 @@ class TendonTest(parameterized.TestCase):
           actual = gradient @ ((positions[1] - positions[0]) / 2e-6) if field == "qpos" else gradient[column]
           np.testing.assert_allclose(actual, (values[1] - values[0]) / 2e-6, rtol=2e-4, atol=1e-5, err_msg=field)
     if nworld == 2:
-      self.assertFalse(np.allclose(*out.qvel.numpy()))
+      self.assertFalse(np.allclose(*velocity))
 
   @parameterized.product(nworld=(1, 2), geom=("sphere", "cylinder"))
   def test_wrap_tangency(self, nworld, geom):
