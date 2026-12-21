@@ -4906,7 +4906,7 @@ def _update_gradient_h_incremental_sparse_func(permuted: bool = False, pool: boo
 
 @cache_kernel
 def _update_gradient_h_incremental_sparse(
-  max_records: int = 0, permuted: bool = False, deterministic: bool = False, pool: bool = False
+  max_records: int = 0, permuted: bool = False, pool: bool = False, deterministic: bool = False
 ):
   module_options = {"enable_backward": False}
   if deterministic:
@@ -9734,13 +9734,13 @@ def _update_h_incremental(m: types.Model, d: types.Data, ctx: SolverContext):
   det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
   if m.is_sparse:
     permuted = _use_h_perm(m)
-    inc_kernel = _update_gradient_h_incremental_sparse(0, permuted, False)
+    inc_kernel = _update_gradient_h_incremental_sparse(0, permuted, False, False)
     slots = jtdaj_groups_per_world(d.nworld, ctx.quad_changed_ids.shape[1], inc_kernel)
     if det_atomics:
       support = m.max_efc_J_rownnz
       entries_per_lane = ceil((support * (support + 1) // 2) / JTDAJ_THREADS_PER_GROUP)
       max_records = ceil(ctx.quad_changed_ids.shape[1] / slots) * entries_per_lane
-      inc_kernel = _update_gradient_h_incremental_sparse(max_records, permuted, True)
+      inc_kernel = _update_gradient_h_incremental_sparse(max_records, permuted, False, True)
     wp.launch(
       inc_kernel,
       dim=(d.nworld, slots, JTDAJ_THREADS_PER_GROUP),

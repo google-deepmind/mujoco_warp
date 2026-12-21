@@ -4340,7 +4340,7 @@ def _large_round(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
     outputs=[d.efc.force, d.efc.state, None, None, None, ctx.row_quad, ctx.row_w, lg.flips, lg.world_nflip, lg.world_flips],
   )
   # H's rank-1 updates by the flipped rows (solver._update_h_incremental)
-  flip_kernel = solver._update_gradient_h_incremental_sparse(0, False, False, True)
+  flip_kernel = solver._update_gradient_h_incremental_sparse(0, False, True, False)
   slots = jtdaj_groups_per_world(d.nworld, d.njmax, flip_kernel)
   wp.launch(
     flip_kernel,
