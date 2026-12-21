@@ -237,30 +237,36 @@ def capsule_capsule(
   contact_pos = mat23()
   contact_normal = mat23()
 
-  # segment endpoints
+  # Compute the segment endpoints relative to the midpoint of the capsule centers.
   axis1 = cap1_axis * cap1_half_length
   axis2 = cap2_axis * cap2_half_length
-  p1 = cap1_pos - axis1
-  p2 = cap1_pos + axis1
-  q1 = cap2_pos - axis2
-  q2 = cap2_pos + axis2
+  offset = 0.5 * (cap2_pos - cap1_pos)
+  p1 = -offset - axis1
+  p2 = -offset + axis1
+  q1 = offset - axis2
+  q2 = offset + axis2
 
   # closest point pairs (2 for parallel axes), sphere-sphere test for each
   n, w0, w1 = _segment_weights(p1, p2, q1, q2)
 
   dist, pos, normal = sphere_sphere(
-    p1 + w0[0] * (p2 - p1), cap1_radius, q1 + w0[1] * (q2 - q1), cap2_radius, cap1_axis, cap2_axis
+    -offset + (2.0 * w0[0] - 1.0) * axis1, cap1_radius, offset + (2.0 * w0[1] - 1.0) * axis2, cap2_radius, cap1_axis, cap2_axis
   )
   contact_dist[0] = dist
-  contact_pos[0] = pos
+  contact_pos[0] = cap1_pos + (offset + pos)
   contact_normal[0] = normal
 
   if n == 2:
     dist, pos, normal = sphere_sphere(
-      p1 + w1[0] * (p2 - p1), cap1_radius, q1 + w1[1] * (q2 - q1), cap2_radius, cap1_axis, cap2_axis
+      -offset + (2.0 * w1[0] - 1.0) * axis1,
+      cap1_radius,
+      offset + (2.0 * w1[1] - 1.0) * axis2,
+      cap2_radius,
+      cap1_axis,
+      cap2_axis,
     )
     contact_dist[1] = dist
-    contact_pos[1] = pos
+    contact_pos[1] = cap1_pos + (offset + pos)
     contact_normal[1] = normal
 
   return contact_dist, contact_pos, contact_normal
