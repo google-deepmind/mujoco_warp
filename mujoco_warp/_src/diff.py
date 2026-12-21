@@ -47,7 +47,8 @@ class Recording:
 
   Attributes:
     states: values to populate during the call
-    kernel_callbacks: map each kernel to a callback for its first launch
+    kernel_callbacks: map each kernel to a callback for its first launch. A callback
+      returning True requests the next launch of that kernel as well.
     save_outputs: finish populating each value after the forward succeeds
     auxiliary_inputs: arrays read only to compute outputs outside the backward rule
     optional_kernels: kernels that a conditional forward may skip
@@ -86,7 +87,8 @@ class _ScratchTape(wp.Tape):
       params = inspect.signature(kernel.func).parameters
       bound = dict(zip(params, (*inputs, *outputs)))
       for save in callbacks:
-        _call(None, save, bound)
+        if _call(None, save, bound) is True:
+          self.callbacks.setdefault(kernel, []).append(save)
 
   def save_outputs(self, name: str):
     if self.recording is None:

@@ -30,6 +30,7 @@ from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.backward.types import ModelInfo
+from mujoco_warp._src.backward.types import SensorWorkspace
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import BiasType
 from mujoco_warp._src.types import Data
@@ -1382,8 +1383,13 @@ def _rne_body_inputs(
   return ca, force_bar, mass_ca, mass_force_bar
 
 
+@wp.func
+def _momentum_contract(ci: vec10, cv: wp.spatial_vector, seed: wp.vec3):
+  return wp.dot(wp.spatial_top(math.inert_vec(ci, cv)), seed)
+
+
 @cache_kernel
-def _rne_vjp(nbody: int, with_mass: bool, store_body_grads: bool, deterministic: bool = False):
+def _rne_vjp(nbody: int, with_mass: bool, store_body_grads: bool, deterministic: bool = False, sensors: bool = False):
   tile_size = util_bwd.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
 
   module_options = {"enable_backward": False}
@@ -1422,6 +1428,9 @@ def _rne_vjp(nbody: int, with_mass: bool, store_body_grads: bool, deterministic:
     lam: wp.array2d[float],
     adj_efc_Ma: wp.array2d[float],
     qacc_delta: wp.array2d[float],
+    velocity_bar: wp.array2d[wp.spatial_vector],
+    acceleration_bar: wp.array2d[wp.spatial_vector],
+    momentum_bar: wp.array2d[wp.vec3],
     # Out:
     res_qvel_out: wp.array2d[float],
     adj_cdof_out: wp.array2d[wp.spatial_vector],
@@ -1520,8 +1529,15 @@ def _rne_vjp(nbody: int, with_mass: bool, store_body_grads: bool, deterministic:
             )
           else:
             ci_bar, cv_bar, ca_bar, force = wp.grad(_rne_force_contract)(ci, cv, ca, force_bar)
-          adj_cvel_out[worldid, bodyid] = cv_bar
           root = body_rootid[bodyid]
+          if wp.static(sensors):
+            # The root's angular momentum is the sum of I v about the root COM.
+            # RNE accumulates residuals, which the final state projection subtracts.
+            di, dv, _momentum = wp.grad(_momentum_contract)(ci, cv, momentum_bar[worldid, root])
+            ci_bar -= di
+            cv_bar -= dv + velocity_bar[worldid, bodyid]
+            ca_bar -= acceleration_bar[worldid, bodyid]
+          adj_cvel_out[worldid, bodyid] = cv_bar
           _mass_bar, _inertia_bar, orientation_bar, offset_bar, _ = wp.grad(_cinert_contract)(
             body_mass[worldid % body_mass.shape[0], bodyid],
             body_inertia[worldid % body_inertia.shape[0], bodyid],
@@ -1575,18 +1591,26 @@ def _rne_vjp(nbody: int, with_mass: bool, store_body_grads: bool, deterministic:
 
 
 @event_scope
-def _rne_backward(m: Model, d: Data, bc: BackwardContext, *, uses_velocity_solve: bool):
+def _rne_backward(m: Model, d: Data, bc: BackwardContext, *, uses_velocity_solve: bool, motion: SensorWorkspace | None = None):
   """Contract inverse dynamics with lambda, including -adj_efc_Ma.T @ M @ qacc_delta."""
   passive = (m.opt.disableflags & (DisableBit.SPRING | DisableBit.DAMPER)) != (DisableBit.SPRING | DisableBit.DAMPER)
   # Keep the original CPU reduction order for cancellation-sensitive rotations.
   # On CUDA the centered projection avoids a separate reduction across each tree.
-  centered = d.qpos.device.is_cuda
+  centered = d.qpos.device.is_cuda and motion is None
   store_com = bool(m.nmocap) or not centered
-  if store_com:
+  if motion is not None:
+    wp.copy(bc.adj_subtree_com, motion.com)
+  elif store_com:
     bc.adj_subtree_com.zero_()
   block_dim = util_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK)
   wp.launch_tiled(
-    _rne_vjp(m.nbody, uses_velocity_solve, bc.adj_cinert is not None, bool(m.opt.deterministic & DeterminismType.ATOMICS)),
+    _rne_vjp(
+      m.nbody,
+      uses_velocity_solve,
+      bc.adj_cinert is not None,
+      bool(m.opt.deterministic & DeterminismType.ATOMICS),
+      motion is not None,
+    ),
     dim=d.nworld,
     block_dim=block_dim,
     inputs=[
@@ -1615,6 +1639,9 @@ def _rne_backward(m: Model, d: Data, bc: BackwardContext, *, uses_velocity_solve
       bc.lam,
       bc.adj_efc_Ma if uses_velocity_solve else None,
       bc.qacc_delta if uses_velocity_solve else None,
+      motion.velocity if motion else None,
+      motion.acceleration if motion else None,
+      motion.momentum if motion else None,
     ],
     outputs=[
       bc.res_qvel,
@@ -1632,7 +1659,7 @@ def _rne_backward(m: Model, d: Data, bc: BackwardContext, *, uses_velocity_solve
   _xfrc_kinematics_backward(m, d, bc, store_com=store_com)
   # A change of spatial origin shifts both cdof and the inertias. Their contributions
   # cancel in the force-motion pairing, including the mass term and applied wrenches.
-  kinematics_qpos_vjp(m, d, bc, bc.res_qpos, with_com=not centered, translation_invariant=True)
+  kinematics_qpos_vjp(m, d, bc, bc.res_qpos, with_com=not centered, translation_invariant=motion is None)
 
 
 @wp.func
@@ -2899,6 +2926,7 @@ def smooth_backward(
   *,
   uses_velocity_solve: bool,
   compact: bool = False,
+  motion: SensorWorkspace | None = None,
 ):
   """Contract smooth forces and inverse dynamics with the implicit multiplier.
 
@@ -2912,11 +2940,11 @@ def smooth_backward(
   if bc.model_info is None or bc.model_info.actuator is None:
     _actuation_backward(m, d_in, d_out, d_bwd, qacc_step, bc)
 
-  if use_fused_rne(m, bc.model_info):
+  if motion is None and use_fused_rne(m, bc.model_info):
     _rne_backward_fused(m, d_in, d_bwd, bc, compact=compact)
   else:
     _applied_force_backward(m, d_in, d_bwd, bc.lam)
-    _rne_backward(m, d_bwd, bc, uses_velocity_solve=uses_velocity_solve)
+    _rne_backward(m, d_bwd, bc, uses_velocity_solve=uses_velocity_solve, motion=motion)
     if m.nmocap:
       kinematics_mocap_backward(m, d_bwd, bc)
   _smooth_params_backward(m, d_bwd, bc)

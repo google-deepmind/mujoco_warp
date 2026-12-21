@@ -60,7 +60,7 @@ def register(namespace: dict[str, object]) -> None:
     step_backward,
     in_fields=forward_bwd.STEP_IN_FIELDS,
     out_fields=forward_bwd.STEP_OUT_FIELDS,
-    optional_out_fields=geom_fields,
+    optional_out_fields=(*geom_fields, "sensordata"),
     model_fields=forward_bwd.STEP_MODEL_FIELDS,
     supported=forward_bwd.step_supported,
     record=forward_bwd.record_step,

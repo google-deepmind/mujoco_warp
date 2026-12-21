@@ -19,6 +19,7 @@ derivatives to compute analytic gradients. For the stationarity residual r(qacc,
 reverse mode solves H * lam = adj_qacc and accumulates adj_theta = -(dr/dtheta)^T * lam.
 """
 
+import dataclasses
 import weakref
 
 import numpy as np
@@ -35,6 +36,7 @@ from mujoco_warp._src import support
 from mujoco_warp._src.backward import collision_primitive as collision_primitive_bwd
 from mujoco_warp._src.backward import constraint as constraint_bwd
 from mujoco_warp._src.backward import io as io_bwd
+from mujoco_warp._src.backward import sensor as sensor_bwd
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
 from mujoco_warp._src.backward import smooth_tendon as smooth_tendon_bwd
@@ -643,7 +645,9 @@ def _model_info(m: Model) -> ModelInfo:
   free_then_scalar = bool(
     m.njnt and jnt_type[0] == JointType.FREE and np.all(np.isin(jnt_type[1:], (JointType.HINGE, JointType.SLIDE)))
   )
-  info = ModelInfo(reference, frozenset(unsupported_parameters), actuator, body_dofmask, free_then_scalar)
+  info = ModelInfo(
+    reference, frozenset(unsupported_parameters), actuator, body_dofmask, free_then_scalar, sensor_bwd.model_info(m)
+  )
   info = smooth_bwd.rne_indices(m, info, jnt_type)
   _MODEL_CACHE[key] = info
   return info
@@ -711,7 +715,10 @@ def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, .
     return ("pass a separate d_out for each recorded step",)
   try:
     _assert_step_supported(m)
-    _check_parameter_layout(m, _model_info(m))
+    info = _model_info(m)
+    _check_parameter_layout(m, info)
+    if d_out.sensordata.requires_grad:
+      sensor_bwd.check_supported(m, info.sensors)
     if d.naconmax and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT)):
       if (m.opt.enableflags & EnableBit.SPECULATIVE) and not (m.opt.disableflags & DisableBit.NATIVECCD):
         return ("speculative contacts",)
@@ -853,7 +860,14 @@ def _step_recording(m: Model, steps: tuple[SavedStep, ...], save_outputs=None) -
   optional = ()
   if conditional_euler and not wp.get_device().is_capturing:
     optional = (forward._euler_damp_qfrc(False),)
-  return diff.Recording(steps, lambda step: _step_callbacks(step, conditional_euler), save_outputs, optional_kernels=optional)
+
+  def callbacks(step):
+    result = _step_callbacks(step, conditional_euler)
+    if save_outputs is not None:
+      sensor_bwd.record_contacts(step, result)
+    return result
+
+  return diff.Recording(steps, callbacks, save_outputs, optional_kernels=optional)
 
 
 def record_integrator(integrator: IntegratorType, _tape: wp.Tape | None, m: Model, d: Data) -> diff.Recording | None:
@@ -957,7 +971,9 @@ def _replay_dynamics(step: SavedStep) -> Data:
   # Inertia and velocity depend on the poses, independently of contact detection
   # and row construction. Connect and weld constraints would also read cvel.
   mass = "M" in shared or (step.integration.free_block is not None and "crb" in shared)
-  velocity = "cvel" in shared or ("cdof_dot" in shared and not smooth_bwd.use_fused_rne(m, bc.model_info))
+  velocity = "cvel" in shared or (
+    "cdof_dot" in shared and (step.d_out.sensordata.requires_grad or not smooth_bwd.use_fused_rne(m, bc.model_info))
+  )
   stream = side_stream(d.qpos.device) if (mass or velocity) and not forward.needs_eq_com_vel(m) else None
   with wp.ScopedStream(stream):
     if mass:
@@ -966,7 +982,12 @@ def _replay_dynamics(step: SavedStep) -> Data:
     if velocity:
       smooth.com_vel(m, d)
 
-  if "nacon" in shared or any(name.startswith("contact.") for name in shared):
+  if step.d_bwd.contact is not step.d_out.contact:
+    # Preserve the original addresses for decoding the measurement. The
+    # reconstructed Jacobian can assign different addresses to the same IDs.
+    contact = dataclasses.replace(d.contact, efc_address=step.d_out.contact.efc_address)
+    d = dataclasses.replace(d, contact=contact)
+  elif "nacon" in shared or any(name.startswith("contact.") for name in shared):
     collision_driver.collision(m, d)
   constraint.make_constraint(m, d)
   if stream is not None:
@@ -1003,19 +1024,43 @@ def step_backward(step: SavedStep):
   m, bc = step.m, step.context
   d_in, d_out, d_bwd = step.d_in, step.d_out, step.d_bwd
   integration = step.integration
-  io_bwd.prepare(m, d_bwd, bc, tiled_advance=_can_tile_advance(m, d_bwd, integration))
+  sensors = bc.model_info.sensors if m.nsensor and d_out.sensordata.grad is not None else None
+  if sensors is not None:
+    sensor_bwd.check_supported(m, sensors)
+  io_bwd.prepare(m, d_bwd, bc, tiled_advance=_can_tile_advance(m, d_bwd, integration), sensors=sensors)
 
   compact = step.compact
   if step.shared_fields and not compact:
     d_bwd = _replay_dynamics(step)
+  elif compact and sensors is not None:
+    d_bwd = io_bwd.replay_kinematics(m, d_out, d_bwd, bc)
+    if sensors.motion:
+      smooth.com_vel(m, d_bwd)
   elif step.replay_poses:
     # Forward ran on d_out. Its fixed geom poses survive the kinematics refresh.
     d_bwd = io_bwd.replay_kinematics(m, d_out, d_bwd, bc)
+  motion = bc.sensors if sensors is not None and sensors.motion else None
+  contacts = bc.sensors if sensors is not None and step.matches and bc.adj_contact_pos is not None else None
+  if sensors is not None:
+    if motion is not None:
+      motion.velocity.zero_()
+      motion.acceleration.zero_()
+      motion.momentum.zero_()
+      motion.com.zero_()
+    if contacts is not None:
+      measured = d_bwd
+      if d_bwd.contact is not step.d_bwd.contact:
+        measured = dataclasses.replace(d_bwd, contact=step.d_bwd.contact)
+      sensor_bwd.contact_backward(step, measured, contacts)
+      constraint_bwd.contact_acceleration_backward(m, measured, bc, contacts, d_out.qacc.grad)
+    if sensors.ncontact < m.nsensor:
+      sensor_bwd.motion_backward(step, d_bwd, bc.sensors)
+    d_out.sensordata.grad.zero_()
   d_bwd = io_bwd.solver_data(d_bwd, bc)
   uses_velocity_solve = integration.Q is not None
   stream = None
   # Tendon and flex residuals share scratch with their force derivatives.
-  if bc.solver_ctx is not None and not (m.ntendon or m.nflex) and smooth_bwd.use_fused_rne(m, bc.model_info):
+  if bc.solver_ctx is not None and motion is None and not (m.ntendon or m.nflex) and smooth_bwd.use_fused_rne(m, bc.model_info):
     stream = side_stream(d_in.qpos.device)
 
   # Expand noncontact rows alongside integration. Both must finish before the Hessian solve.
@@ -1041,7 +1086,7 @@ def step_backward(step: SavedStep):
     bc.res_ten_J.zero_()
   if m.nflex:
     bc.res_flexvert_xpos.zero_()
-  if step.poses_used:
+  if step.poses_used or (sensors is not None and sensors.ncontact < m.nsensor):
     _kinematics_backward(m, d_in, d_out, d_bwd, bc, step=True)
   io_bwd.accumulate_copies(d_in, d_out, BackwardFields.USER)
 
@@ -1052,9 +1097,9 @@ def step_backward(step: SavedStep):
   # Fused RNE subtracts directly into adj_qpos and adj_qvel, so it can run
   # alongside constraints. Staged RNE shares the residual and pose buffers.
   with wp.ScopedStream(stream):
-    constraint_bwd.constraint_backward(m, d_bwd, bc, compact=compact)
+    constraint_bwd.constraint_backward(m, d_bwd, bc, compact=compact, sensors=contacts)
   smooth_bwd.smooth_backward(
-    m, d_in, d_out, d_bwd, integration.qacc_step, bc, uses_velocity_solve=uses_velocity_solve, compact=compact
+    m, d_in, d_out, d_bwd, integration.qacc_step, bc, uses_velocity_solve=uses_velocity_solve, compact=compact, motion=motion
   )
   if stream is not None:
     wp.wait_stream(stream)

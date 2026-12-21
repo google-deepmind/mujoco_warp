@@ -194,6 +194,7 @@ class BackwardFields:
 
   # When replaying dynamics, callers can retain these results independently.
   STEP_OPTIONAL = (
+    "sensordata",
     "M",
     "crb",
     "cvel",
@@ -336,6 +337,28 @@ class CollisionBackwardContext:
 
 
 @dataclasses.dataclass(frozen=True)
+class SensorInfo:
+  """Static sensor dispatch for a model, independent of which steps receive seeds."""
+
+  motion: bool = False
+  force: bool = False
+  ncontact: int = 0
+  unsupported: tuple[str, ...] = ()
+
+
+@dataclasses.dataclass
+class SensorWorkspace:
+  """Only allocated on a backward pass with a sensordata gradient."""
+
+  velocity: wp.array | None = None
+  acceleration: wp.array | None = None
+  momentum: wp.array | None = None
+  com: wp.array | None = None
+  force: wp.array | None = None
+  distance: wp.array | None = None
+
+
+@dataclasses.dataclass(frozen=True)
 class ModelInfo:
   """Model indices shared by backward passes.
 
@@ -348,6 +371,7 @@ class ModelInfo:
     actuator: servo id per joint, -1 if unactuated              (njnt,)
     body_dofmask: ancestor DOFs in descending column order      (nbody,)
     free_then_scalar: a leading free joint followed only by hinges or slides
+    sensors: active sensor families and unsupported measurement types
     rne_axis: body id, dof id, qpos address and rotation axis   (nlane, 4)
     rne_parent: previous lane toward the root, -1 if none       (nlane,)
     rne_reduction: source lane for each force reduction round   (nround, nlane)
@@ -363,6 +387,7 @@ class ModelInfo:
   actuator: array("njnt", int) = None
   body_dofmask: array("nbody", wp.uint64) = None
   free_then_scalar: bool = False
+  sensors: SensorInfo = SensorInfo()
   rne_axis: array("*", wp.vec4i) = None
   rne_parent: array("*", int) = None
   rne_reduction: array("*", "*", int) = None
@@ -401,6 +426,7 @@ class BackwardContext:
     efc_state: constraint state at the recorded acceleration    (nworld, njmax_pad)
     res_qpos: position derivative of the contracted residual    (nworld, nq)
     res_qvel: velocity derivative of the contracted residual    (nworld, nv)
+    sensors: shared scratch for direct sensor contributions
     xpos: replayed body position                                (nworld, nbody, 3)
     xquat: replayed body orientation                            (nworld, nbody, 4)
     xanchor: replayed joint anchor                              (nworld, njnt, 3)
@@ -471,6 +497,7 @@ class BackwardContext:
   efc_state: array("nworld", "njmax_pad", int) = None
   res_qpos: array("nworld", "nq", float) = None
   res_qvel: array("nworld", "nv", float) = None
+  sensors: SensorWorkspace | None = None
 
   # Only needed when a later call overwrites the step's pose outputs.
   xpos: array("nworld", "nbody", wp.vec3) = None
@@ -572,6 +599,7 @@ class SavedStep:
     poses_used: whether to propagate gradients from the step's pose outputs
     replay_poses: whether a later kinematics call overwrote the step's poses
     shared_fields: intermediate arrays shared with other steps and rebuilt on demand
+    matches: sensor indices, counts and signed contact IDs captured after each reduction
   """
 
   m: Model
@@ -588,6 +616,7 @@ class SavedStep:
   poses_used: bool = True
   replay_poses: bool = False
   shared_fields: frozenset[str] = frozenset()
+  matches: list[tuple[wp.array, wp.array, wp.array]] = dataclasses.field(default_factory=list)
 
   @property
   def compact(self) -> bool:

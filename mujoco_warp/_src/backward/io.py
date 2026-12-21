@@ -36,6 +36,8 @@ from mujoco_warp._src.backward.types import ModelInfo
 from mujoco_warp._src.backward.types import SavedFwdKinematics
 from mujoco_warp._src.backward.types import SavedIntegration
 from mujoco_warp._src.backward.types import SavedStep
+from mujoco_warp._src.backward.types import SensorInfo
+from mujoco_warp._src.backward.types import SensorWorkspace
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EnableBit
@@ -240,10 +242,8 @@ def create_context(m: Model, d: Data, *, model_info: ModelInfo | None = None) ->
   return bc
 
 
-def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = False):
-  """Allocate workspace on first use, outside the recorded forward."""
-  if bc.lam is not None:
-    return
+def _prepare_dynamics(m: Model, d: Data, bc: BackwardContext, tiled_advance: bool):
+  """Allocate the integration and solver workspaces shared by every step."""
   bc.adj_qpos = _empty(d.qpos)
   if m.nflex:
     bc.res_flexvert_xpos = _empty(d.flexvert_xpos)
@@ -275,11 +275,6 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
       bc.lam = bc.solver_ctx.search
     bc.efc_force = _empty(d.efc.force)
     bc.efc_state = _empty(d.efc.state)
-    if d.naconmax and not (m.opt.disableflags & DisableBit.CONTACT) and not constraint_bwd.use_contact_projection(m, d):
-      bc.collision_ctx = collision_convex_bwd.create_collision_backward_context(m, d)
-      bc.adj_contact_pos = _empty(d.contact.pos)
-      bc.adj_contact_frame = _empty(d.contact.frame)
-      bc.adj_efc_pos = _empty(d.efc.pos)
   else:
     bc.lam = _empty(d.qvel)
 
@@ -287,19 +282,47 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
     bc.adj_cinert = _empty(d.cinert)
     bc.adj_cfrc_body = _empty(d.cfrc_int)
 
-  # Fused RNE writes into joint coordinates. Tendons, flexes and staged
-  # geometry replay can still need the pose projection buffers.
-  fused = smooth_bwd.use_fused_rne(m, bc.model_info)
+
+def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = False, sensors: SensorInfo | None = None):
+  """Allocate scratch once, including any sensor fields first needed by an earlier step."""
+  if bc.lam is None:
+    _prepare_dynamics(m, d, bc, tiled_advance)
+  elif sensors is None or bc.sensors is not None:
+    return
+
+  # Direct CUDA projection bypasses contact cotangents. A sensor can also
+  # observe geometry with no active constraint row, so it needs these buffers.
+  contacts = sensors is not None and sensors.ncontact > 0
+  staged = bc.solver_ctx is not None and not constraint_bwd.use_contact_projection(m, d)
+  if d.naconmax and not (m.opt.disableflags & DisableBit.CONTACT) and (contacts or staged) and bc.adj_contact_pos is None:
+    bc.collision_ctx = collision_convex_bwd.create_collision_backward_context(m, d)
+    bc.adj_contact_pos = _empty(d.contact.pos)
+    bc.adj_contact_frame = _empty(d.contact.frame)
+    bc.adj_efc_pos = _empty(d.efc.pos)
+
+  motion = sensors is not None and sensors.motion
+  fused = not motion and smooth_bwd.use_fused_rne(m, bc.model_info)
   if not fused or m.ntendon or m.nflex or bc.adj_contact_pos is not None:
     prepare_kinematics(m, d, bc)
-  if bc.adj_contact_pos is not None or not fused:
+  if (bc.adj_contact_pos is not None or not fused) and bc.res_geom_xpos is None:
     bc.res_geom_xpos = _empty(d.geom_xpos)
     bc.res_geom_xquat = _empty(d.geom_xquat)
-  if fused:
-    return
-  bc.adj_cdof_dot = _empty(d.cdof_dot)
-  bc.adj_cvel = _empty(d.cvel)
-  bc.smooth_children = _empty(d.cvel) if m.nbody > smooth.WORLD_SUM_BLOCK else None
+  if not fused and bc.adj_cvel is None:
+    bc.adj_cdof_dot = _empty(d.cdof_dot)
+    bc.adj_cvel = _empty(d.cvel)
+    bc.smooth_children = _empty(d.cvel) if m.nbody > smooth.WORLD_SUM_BLOCK else None
+
+  if sensors is not None:
+    bc.sensors = SensorWorkspace()
+    if motion:
+      bc.sensors.velocity = _empty(d.cvel)
+      bc.sensors.acceleration = _empty(d.cacc)
+      bc.sensors.momentum = _empty(d.subtree_com)
+      bc.sensors.com = _empty(d.subtree_com)
+    if contacts:
+      bc.sensors.distance = _empty(d.contact.dist)
+      if sensors.force:
+        bc.sensors.force = wp.empty(d.naconmax, dtype=wp.spatial_vector)
 
 
 def prepare_kinematics(m: Model, d: Data, bc: BackwardContext):
@@ -526,8 +549,30 @@ def _shared_workspace(
   for step, common in shared.items():
     names = {name for _, _, name, _ in common}
     step.shared_fields |= names
+    _save_sensor_inputs(step)
     fields.update(names)
   return frozenset(fields)
+
+
+def _save_sensor_inputs(step: SavedStep):
+  """Keep sensor values that a later step would overwrite before the pullback."""
+  if not step.d_out.sensordata.requires_grad or not step.shared_fields:
+    return
+  d, out, shared = step.d_bwd, step.d_out, step.shared_fields
+  if "sensordata" in shared and d.sensordata is out.sensordata:
+    d.sensordata = wp.clone(out.sensordata, requires_grad=False)
+  if step.m.sensor_rne_postconstraint and "cacc" in shared and d.cacc is out.cacc:
+    d.cacc = wp.clone(out.cacc, requires_grad=False)
+  if not step.matches:
+    return
+  if step.context.model_info.sensors.force and d.efc is out.efc and not shared.isdisjoint(("force", "state")):
+    d.efc = dataclasses.replace(out.efc, force=wp.clone(out.efc.force), state=wp.clone(out.efc.state))
+  if d.contact is out.contact and ("nacon" in shared or any(k.startswith("contact.") for k in shared)):
+    # The recorded match list addresses this exact contact ordering. Repeating
+    # broadphase and sorting can change both the IDs and the selected rows.
+    d.nacon = wp.clone(out.nacon)
+    fields = {k: wp.clone(a, requires_grad=False) for k, a in vars(out.contact).items() if isinstance(a, wp.array) and a.size}
+    d.contact = dataclasses.replace(out.contact, **fields)
 
 
 def save_step_inputs(
@@ -558,10 +603,11 @@ def save_step_outputs(step: SavedStep):
   step.d_out = diff.snapshot(step.d_out)
   # A later policy can write the next command into d_out.ctrl.
   step.d_bwd = dataclasses.replace(step.d_out, time=d_in.time, qpos=d_in.qpos, qvel=d_in.qvel, act=d_in.act, ctrl=d_in.ctrl)
+  _save_sensor_inputs(step)
   step.in_buffers = tuple(_step_buffers(d_in))
   step.out_buffers = tuple(_step_buffers(step.d_out))
   # Captured forwards already write their temporaries at fixed addresses.
-  if not d_in.qpos.device.is_capturing and step.integration.Q is not None:
+  if not d_in.qpos.device.is_capturing and (step.integration.Q is not None or step.matches):
     _STEP_RECORDINGS.setdefault(step.d_out.qacc, weakref.WeakSet()).add(step)
 
 

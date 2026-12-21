@@ -36,6 +36,7 @@ from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
 from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.backward.types import BackwardFields
+from mujoco_warp._src.backward.types import SensorWorkspace
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINMU
 from mujoco_warp._src.types import MJ_MINVAL
@@ -1205,6 +1206,26 @@ def _contact_pose(
   return p, math.mul_quat(q, geom_quat[w % geom_quat.shape[0], geom])
 
 
+@wp.func
+def _contact_sensor_rows(
+  seed: wp.spatial_vector, force: vec10, friction: vec5, condim: int, elliptic: bool
+) -> tuple[vec10, vec5]:
+  """Transpose the forward contact wrench decoding, including pyramid edge scales."""
+  rows, friction_bar = vec10(), vec5()
+  if elliptic or condim == 1:
+    for i in range(_MAXCONDIM):
+      if i < condim:
+        rows[i] = seed[i]
+  else:
+    for i in range(_MAXCONDIM - 1):
+      if i < condim - 1:
+        tangent = friction[i] * seed[i + 1]
+        rows[2 * i] = seed[0] + tangent
+        rows[2 * i + 1] = seed[0] - tangent
+        friction_bar[i] = (force[2 * i] - force[2 * i + 1]) * seed[i + 1]
+  return rows, friction_bar
+
+
 @cache_kernel
 def _contact_residual(
   cone_type: int,
@@ -1218,6 +1239,9 @@ def _contact_residual(
   nq: int,
   deterministic: bool = False,
   compact: bool = False,
+  sensors: bool = False,
+  force_sensor: bool = False,
+  pre_solve: bool = False,
 ):
   """Gathers, differentiates and scatters one contact with scalar generated adjoints."""
   IS_ELLIPTIC = cone_type == ConeType.ELLIPTIC
@@ -1294,6 +1318,7 @@ def _contact_residual(
     nacon_in: wp.array[int],
     # In:
     lam: wp.array2d[float],
+    sensor_force_bar: wp.array[wp.spatial_vector],
     # Out:
     res_qpos_out: wp.array2d[float],
     res_qvel_out: wp.array2d[float],
@@ -1308,20 +1333,24 @@ def _contact_residual(
     pair_solimp_grad_out: wp.array2d[vec5],
     geom_friction_grad_out: wp.array2d[wp.vec3],
     pair_friction_grad_out: wp.array2d[vec5],
+    qacc_grad_out: wp.array2d[float],
   ):
     contactid = wp.tid()
     if contactid >= nacon_in[0]:
       return
     # Each contact owns its pose and first constraint row. Initialize even inactive
     # contacts before the geometry reverse.
-    if wp.static(not project):
+    if wp.static(pre_solve):
+      if sensor_force_bar[contactid] == wp.spatial_vector():
+        return
+    if wp.static(not project and not sensors):
       res_contact_pos_out[contactid] = wp.vec3()
       res_contact_frame_out[contactid] = wp.mat33()
     worldid = contact_worldid_in[contactid]
     first_row = contact_efc_address_in[contactid, 0]
     if first_row < 0:
       return
-    if wp.static(not project):
+    if wp.static(not project and not pre_solve):
       res_efc_pos_out[worldid, first_row] = 0.0
     geom = contact_geom_in[contactid]
     if geom[0] < 0 or geom[1] < 0:
@@ -1373,7 +1402,8 @@ def _contact_residual(
       h = side * column
       V += h * qvel_in[worldid, dofid]
       A += h * qacc_in[worldid, dofid]
-      Z += h * lam[worldid, dofid]
+      if wp.static(not pre_solve):
+        Z += h * lam[worldid, dofid]
       d0, d1 = constraint._dof_chain_advance(dof_parentid, d0, d1, 1)
     if wp.static(single_free_base):
       # Kinematics normalizes the free joint for rotations. The pullback
@@ -1404,6 +1434,14 @@ def _contact_residual(
     friction = contact_friction_in[contactid]
     jacobian_derivatives = wp.grad(_contact_jacobian_contract)(frame, friction, Z, force_ref, condim, wp.static(IS_ELLIPTIC))
     force_bar = jacobian_derivatives[3]  # -J @ lambda
+    if wp.static(force_sensor):
+      seed, mu_bar = _contact_sensor_rows(sensor_force_bar[contactid], force_ref, friction, condim, wp.static(IS_ELLIPTIC))
+      # Before the solve we need dL/da. Afterwards the direct force-law
+      # derivative has the opposite sign to the contracted residual.
+      if wp.static(pre_solve):
+        force_bar = seed
+      else:
+        force_bar -= seed
     # _efc_row stores the normal position with its margin added back.
     margin = contact_includemargin_in[contactid]
     pos = (contact_dist_in[contactid] - margin) + margin
@@ -1458,7 +1496,20 @@ def _contact_residual(
     friction_bar = force_derivatives[1] + jacobian_derivatives[1]
     V_bar, A_bar, dist_bar = force_derivatives[2], force_derivatives[3], force_derivatives[4]
     Z_bar = jacobian_derivatives[2]
+    if wp.static(pre_solve):
+      # The same relative motion columns map the local force-law seed back to qacc.
+      d0 = body_dofadr[b0] + body_dofnum[b0] - 1
+      d1 = body_dofadr[b1] + body_dofnum[b1] - 1
+      while wp.max(d0, d1) >= 0 and d0 != d1:
+        dofid, side, _, column = _contact_dof(cdof_in, worldid, d0, d1, offset0, offset1)
+        wp.atomic_add(qacc_grad_out, worldid, dofid, side * wp.dot(column, A_bar))
+        d0, d1 = constraint._dof_chain_advance(dof_parentid, d0, d1, 1)
+      return
+    if wp.static(force_sensor):
+      friction_bar -= mu_bar
     if wp.static(not project):
+      if wp.static(sensors):
+        frame_bar += res_contact_frame_out[contactid]
       res_contact_frame_out[contactid] = frame_bar
       res_efc_pos_out[worldid, first_row] = dist_bar
     if wp.static(solver_grad):
@@ -1608,6 +1659,8 @@ def _contact_residual(
       wp.atomic_sub(res_subtree_com_out, worldid, root0, offset0_bar)
     if root1 != 0 and root1 != root0:
       wp.atomic_sub(res_subtree_com_out, worldid, root1, offset1_bar)
+    if wp.static(sensors):
+      offset0_bar += res_contact_pos_out[contactid]
     res_contact_pos_out[contactid] = offset0_bar + offset1_bar
 
   return kernel
@@ -2216,10 +2269,19 @@ def _flex_contact_backward(m: Model, d: Data, bc: BackwardContext):
 
 
 @event_scope
-def _contact_backward(m: Model, d: Data, bc: BackwardContext, *, compact: bool = False):
+def _contact_backward(
+  m: Model,
+  d: Data,
+  bc: BackwardContext,
+  *,
+  compact: bool = False,
+  sensors: SensorWorkspace | None = None,
+  qacc_grad: wp.array | None = None,
+):
   """Accumulate contact derivatives directly or through the geometry pose gradients."""
-  project = use_contact_projection(m, d)
-  if not project:
+  pre_solve = qacc_grad is not None
+  project = sensors is None and use_contact_projection(m, d)
+  if not project and not pre_solve:
     bc.adj_subtree_com.zero_()
     bc.adj_cdof.zero_()
 
@@ -2240,6 +2302,9 @@ def _contact_backward(m: Model, d: Data, bc: BackwardContext, *, compact: bool =
       m.nq if det_atomics else 0,
       det_atomics,
       compact,
+      sensors is not None,
+      sensors is not None and sensors.force is not None,
+      pre_solve,
     ),
     dim=d.naconmax,
     # A warp per block spreads sparse contact batches across more SMs.
@@ -2305,6 +2370,7 @@ def _contact_backward(m: Model, d: Data, bc: BackwardContext, *, compact: bool =
       d.efc.state,
       d.nacon,
       bc.lam,
+      sensors.force if sensors else None,
     ],
     outputs=[
       bc.res_qpos if project else None,
@@ -2317,13 +2383,14 @@ def _contact_backward(m: Model, d: Data, bc: BackwardContext, *, compact: bool =
       *solver_grads,
       m.geom_friction.grad,
       m.pair_friction.grad,
+      qacc_grad,
     ],
   )
 
-  if not project:
+  if not project and not pre_solve:
     if m.nflex:
       _flex_contact_backward(m, d, bc)
-    collision_primitive_bwd.contact_qpos_vjp(m, d, bc)
+    collision_primitive_bwd.contact_qpos_vjp(m, d, bc, sensors.distance if sensors else None)
     if m.nmocap:
       smooth_bwd.kinematics_mocap_backward(m, d, bc, contact=True)
     if m.nflex:
@@ -2331,10 +2398,25 @@ def _contact_backward(m: Model, d: Data, bc: BackwardContext, *, compact: bool =
       smooth_flex_bwd.scatter_vertex_gradients(m, d, bc, bc.res_flexvert_xpos, bc.res_qpos, mocap_scale=-1.0)
 
 
-def constraint_backward(m: Model, d: Data, bc: BackwardContext, *, compact: bool = False):
+def contact_acceleration_backward(m: Model, d: Data, bc: BackwardContext, sensors: SensorWorkspace, qacc_grad: wp.array):
+  """Use recorded forces and active sets before the Hessian workspace is populated."""
+  if bc.solver_ctx is not None and sensors.force is not None:
+    _contact_backward(m, d, bc, sensors=sensors, qacc_grad=qacc_grad)
+
+
+def constraint_backward(
+  m: Model, d: Data, bc: BackwardContext, *, compact: bool = False, sensors: SensorWorkspace | None = None
+):
   """Contract constraint forces with the implicit multiplier at the recorded acceleration."""
   if bc.solver_ctx is None:
+    if sensors is not None:
+      bc.adj_cdof.zero_()
+      bc.adj_subtree_com.zero_()
+      bc.adj_efc_pos.zero_()
+      collision_primitive_bwd.contact_qpos_vjp(m, d, bc, sensors.distance)
+      if m.nmocap:
+        smooth_bwd.kinematics_mocap_backward(m, d, bc, contact=True)
     return
   if d.naconmax and not (m.opt.disableflags & DisableBit.CONTACT):
-    _contact_backward(m, d, bc, compact=compact)
+    _contact_backward(m, d, bc, compact=compact, sensors=sensors)
   _noncontact_backward(m, d, bc)

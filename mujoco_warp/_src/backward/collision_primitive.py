@@ -511,6 +511,7 @@ def _narrowphase_vjp(collision_types: tuple, deterministic: bool = False):
     adj_contact_pos: wp.array[wp.vec3],
     adj_contact_frame: wp.array[wp.mat33],
     res_efc_pos: wp.array2d[float],
+    distance_bar: wp.array[float],
     # Out:
     adj_geom_xpos_out: wp.array2d[wp.vec3],
     adj_geom_xquat_out: wp.array2d[wp.quat],
@@ -526,6 +527,9 @@ def _narrowphase_vjp(collision_types: tuple, deterministic: bool = False):
     dist_bar = float(0.0)
     if efc >= 0:
       dist_bar = res_efc_pos[worldid, efc]
+    # A sensor can see a contact in the gap with no constraint row.
+    if distance_bar:
+      dist_bar -= distance_bar[cid]
     if dist_bar == 0.0 and pos_bar == wp.vec3() and frame_bar == wp.mat33():
       return
     g0, g1 = contact_geom_in[cid][0], contact_geom_in[cid][1]
@@ -641,7 +645,7 @@ def _narrowphase_vjp(collision_types: tuple, deterministic: bool = False):
 
 
 @event_scope
-def contact_qpos_vjp(m: Model, d: Data, bc: BackwardContext):
+def contact_qpos_vjp(m: Model, d: Data, bc: BackwardContext, distance_bar: wp.array | None = None):
   """Project geometry gradients from contact points, frames and distances onto qpos."""
   # Mirror forward dispatch, including its primitive box-box override.
   collision_table = MJ_COLLISION_TABLE
@@ -697,6 +701,7 @@ def contact_qpos_vjp(m: Model, d: Data, bc: BackwardContext):
       bc.adj_contact_pos,
       bc.adj_contact_frame,
       bc.adj_efc_pos,
+      distance_bar,
     ],
     outputs=[bc.res_geom_xpos, bc.res_geom_xquat, d.contact.includemargin.grad],
   )
