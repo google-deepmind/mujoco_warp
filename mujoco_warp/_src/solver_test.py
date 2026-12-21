@@ -5468,12 +5468,15 @@ class SolverSleepTest(parameterized.TestCase):
     np.testing.assert_array_equal(search_noflip[0], sentinel)
     np.testing.assert_allclose(search_noflip[1], np.linalg.solve(h_sym[1], -new_grad_nv[1]), atol=1e-3, rtol=1e-3)
 
-  @parameterized.parameters(20, 86)
-  def test_newton_partial_refactorization(self, nbox):
+  @parameterized.product(nbox=(20, 86), cone=("pyramidal", "elliptic"))
+  def test_newton_partial_refactorization(self, nbox, cone):
     """Refactoring the columns that changed rows reach gives a full refactorization's result."""
     # 120 DOFs factor in one block on 16 x 16 tiles, 516 in several blocks on 32 x 32 tiles
-    m, d = _megakernel_fixture("pyramidal", "sparse", nbox)
-    m.opt.deterministic = int(types.DeterminismType.ATOMICS)
+    m, d = _megakernel_fixture(cone, "sparse", nbox)
+    # the incremental elliptic H is not taken with deterministic atomics
+    pyramidal = cone == "pyramidal"
+    if pyramidal:
+      m.opt.deterministic = int(types.DeterminismType.ATOMICS)
 
     solver.solve(m, d, dataclasses.replace(solver.create_solver_context(m, d), h_dirty=None))
     qacc, force, niter = d.qacc.numpy(), d.efc.force.numpy(), d.solver_niter.numpy()
@@ -5484,16 +5487,21 @@ class SolverSleepTest(parameterized.TestCase):
     d.qacc.fill_(wp.inf)
     d.efc.force.fill_(wp.inf)
     solver.solve(m, d, ctx)
-    np.testing.assert_array_equal(d.qacc.numpy(), qacc)
-    force_partial = d.efc.force.numpy()
-    for w, n in enumerate(d.nefc.numpy()):
-      np.testing.assert_array_equal(force_partial[w, :n], force[w, :n])
-    np.testing.assert_array_equal(d.solver_niter.numpy(), niter)
+    if pyramidal:
+      np.testing.assert_array_equal(d.qacc.numpy(), qacc)
+      force_partial = d.efc.force.numpy()
+      for w, n in enumerate(d.nefc.numpy()):
+        np.testing.assert_array_equal(force_partial[w, :n], force[w, :n])
+      np.testing.assert_array_equal(d.solver_niter.numpy(), niter)
+    else:
+      # unordered atomics: the same up to rounding
+      np.testing.assert_allclose(d.qacc.numpy(), qacc, rtol=1e-3, atol=1e-3)
 
     # with no tile marked, every column keeps its factor and H is not read
     ctx.done.zero_()
     solver._update_gradient(m, d, ctx)
     search = ctx.search.numpy()
+    ctx.h_dirty.zero_()
     ctx.h.fill_(float("nan"))
     ctx.quad_changed_count.fill_(1)
     ctx.state_changed_count.fill_(1)

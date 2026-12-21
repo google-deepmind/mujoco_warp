@@ -9160,11 +9160,15 @@ def _newton_direction_elliptic_sparse(m: types.Model, d: types.Data, ctx: Solver
 
 
 @cache_kernel
-def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: bool):
-  """Adds scale times the curvature of the contacts in the cone's middle zone to H (sparse J)."""
+def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: bool, mark_tile: int = 0):
+  """Adds scale times the curvature of the contacts in the cone's middle zone to H (sparse J).
+
+  mark_tile: marks the factorization tiles of this size that these contacts touch (0: none).
+  """
   MAX_CONDIM = max_condim
   SKIP_UNCHANGED = skip_unchanged
   PERMUTED = permuted
+  MARK_TILE = mark_tile
   curvature_terms, hessian_entry = elliptic_curvature_funcs(max_condim, False)
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -9192,6 +9196,7 @@ def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: b
     scale: float,
     # Out:
     ctx_h_out: wp.array3d[float],
+    ctx_h_dirty_out: wp.array2d[wp.uint64],
   ):
     worldid, slot, lane = wp.tid()
     if ctx_done_in[worldid]:
@@ -9200,10 +9205,19 @@ def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: b
       if refactor_count_in[worldid] == 0:
         return
     lanes = wp.static(JTDAJ_THREADS_PER_GROUP)
+    tiles = wp.uint64(0)
     for blockid in range(slot, efc_jtdaj_nblock_in[worldid], groups_per_world):
       head_row = efc_jtdaj_adr_in[worldid, blockid]
       if efc_state_in[worldid, head_row] != types.ConstraintState.CONE.value:
         continue
+      if wp.static(MARK_TILE > 0):
+        # the contact's whole support, as the tile pattern takes it, also when its curvature is zero
+        head_adr = efc_J_rowadr_in[worldid, head_row]
+        for i in range(lane, efc_J_rownnz_in[worldid, head_row], lanes):
+          col = efc_J_colind_in[worldid, 0, head_adr + i]
+          if wp.static(PERMUTED):
+            col = h_perm[col]
+          tiles = tiles | (wp.uint64(1) << wp.uint64(col // wp.static(MARK_TILE)))
       conid = efc_id_in[worldid, head_row]
       if wp.static(MAX_CONDIM == 3):
         condim = int(3)
@@ -9235,6 +9249,9 @@ def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: b
           wp.atomic_add(
             ctx_h_out[worldid, wp.min(dof_row, dof_col)], wp.max(dof_row, dof_col), scale * hval
           )  # kernel_analyzer: ignore[atomic]
+    if wp.static(MARK_TILE > 0):
+      if tiles != wp.uint64(0):
+        wp.atomic_or(ctx_h_dirty_out, worldid, 0, tiles)  # kernel_analyzer: ignore[atomic]
 
   return kernel
 
@@ -9242,10 +9259,15 @@ def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: b
 def _add_cone_contacts_h(
   m: types.Model, d: types.Data, ctx: SolverContext, refactor: wp.array, skip_unchanged: bool, scale: float
 ):
-  """Adds (scale 1) or removes (scale -1) the curvature of the cone contacts in ctx.h."""
+  """Adds (scale 1) or removes (scale -1) the curvature of the cone contacts in ctx.h.
+
+  Both mark the contacts' tiles for partial refactorization: taking them out marks what the next
+  factorization must redo.
+  """
   permuted = _use_h_perm(m)
   max_condim = max(3, int(m.nmaxcondim))
-  kernel = _add_cone_contacts_sparse(max_condim, skip_unchanged, permuted)
+  mark_tile = m.M_tile_size if ctx.h_dirty is not None else 0
+  kernel = _add_cone_contacts_sparse(max_condim, skip_unchanged, permuted, mark_tile)
   groups_per_world = jtdaj_groups_per_world(d.nworld, d.njmax, kernel)
   wp.launch(
     kernel,
@@ -9270,7 +9292,7 @@ def _add_cone_contacts_h(
       groups_per_world,
       scale,
     ],
-    outputs=[ctx.h],
+    outputs=[ctx.h, ctx.h_dirty],
   )
 
 
