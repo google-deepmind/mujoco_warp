@@ -917,7 +917,7 @@ class SolverTest(parameterized.TestCase):
     (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3),
     # more dofs than a warp has threads
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 6),
-    # more dofs than a Hessian of one tile has
+    # more dofs than a Hessian of one tile has (with the tier's bound raised to take them)
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 10),
     # more rows than the block holds in shared memory, and values of more rows than Jacobian rows
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3, 2560),
@@ -929,6 +929,8 @@ class SolverTest(parameterized.TestCase):
   def test_megakernel_onchip(self, cone, jacobian, nbox, shared_bytes=None, condim=3):
     """The solve of a world in one block gives the same solve as the launch per phase."""
     m, d = _megakernel_fixture(cone, jacobian, nbox, condim)
+    if m.nv > solver._ONCHIP_MAX_NV:
+      self.enter_context(mock.patch.object(solver, "_ONCHIP_MAX_NV", m.nv))
     if shared_bytes is not None:
       self.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", shared_bytes))
       # (so few rows held would leave the model to the megakernel)

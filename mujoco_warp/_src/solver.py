@@ -10506,9 +10506,9 @@ _ONCHIP_BOUND_MAX_DOFS = 10
 # in turn: a group is requested while the group before it is used.
 _ONCHIP_STAGE_ROWS = 4
 _ONCHIP_STAGE_BUFFERS = 2
-# The largest model the tier takes, in a block of two warps: above it the megakernel is faster
-# (measured: models of 49 to 60 DOFs gain, of 66 lose).
-_ONCHIP_MAX_NV = 64
+# The largest model the tier takes (measured: models of 49 to 51 DOFs gain on most GPUs; of 54 to
+# 60 DOFs only on workstation GPUs, of 66 on none).
+_ONCHIP_MAX_NV = 52
 
 
 def _megakernel_onchip(m: types.Model, d: types.Data) -> bool:
