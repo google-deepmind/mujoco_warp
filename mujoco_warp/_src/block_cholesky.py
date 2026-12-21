@@ -374,6 +374,11 @@ def clz64(x: wp.uint64) -> int: ...
 def _tile_sync(): ...
 
 
+# The largest tiles the single-block factorization refactors partially on: with larger ones the kept
+# columns' own tiles cost more resident blocks than they save.
+PARTIAL_TILE_MAX = 16
+
+
 @lru_cache(maxsize=None)
 def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
   block_size: int,
@@ -386,8 +391,7 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
   PARTIAL = partial
   block_size_pad = block_size + 1
   nwords_static = (matrix_size_static // block_size + 63) // 64
-  if partial and (nwords_static != 1 or block_size > 16):
-    # larger tiles for kept columns cost more resident blocks than they save
+  if partial and (nwords_static != 1 or block_size > PARTIAL_TILE_MAX):
     raise ValueError("partial refactorization needs at most 64 tiles of at most 16 x 16")
   # Warp keeps a branch under wp.static in a runtime condition, with its shared tiles: without
   # partial, the kept-column tiles are the smallest an aligned load takes.

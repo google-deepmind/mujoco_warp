@@ -29,6 +29,7 @@ from mujoco_warp._src import passive
 from mujoco_warp._src import smooth
 from mujoco_warp._src import support
 from mujoco_warp._src import types
+from mujoco_warp._src.block_cholesky import PARTIAL_TILE_MAX
 from mujoco_warp._src.block_cholesky import clz64
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_factorize_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_factorize_solve_func
@@ -185,7 +186,7 @@ def create_solver_context(
       # the dense H update marks no tiles
       and m.is_sparse
       and ntiles <= 64
-      and (alloc_multi_block or m.M_tile_size <= types.TILE_SIZE_JTDAJ_DENSE)
+      and (alloc_multi_block or m.M_tile_size <= PARTIAL_TILE_MAX)
     )
     h_dirty = wp.empty((nworld, 2 if alloc_multi_block else 1), dtype=wp.uint64) if alloc_dirty else None
   else:
@@ -9210,10 +9211,11 @@ def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: b
       head_row = efc_jtdaj_adr_in[worldid, blockid]
       if efc_state_in[worldid, head_row] != types.ConstraintState.CONE.value:
         continue
+      head_adr = efc_J_rowadr_in[worldid, head_row]
+      support = efc_J_rownnz_in[worldid, head_row]
       if wp.static(MARK_TILE > 0):
         # the contact's whole support, as the tile pattern takes it, also when its curvature is zero
-        head_adr = efc_J_rowadr_in[worldid, head_row]
-        for i in range(lane, efc_J_rownnz_in[worldid, head_row], lanes):
+        for i in range(lane, support, lanes):
           col = efc_J_colind_in[worldid, 0, head_adr + i]
           if wp.static(PERMUTED):
             col = h_perm[col]
@@ -9228,8 +9230,6 @@ def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: b
       )
       if terms[12] == 0.0:
         continue
-      head_adr = efc_J_rowadr_in[worldid, head_row]
-      support = efc_J_rownnz_in[worldid, head_row]
       # the rows of a contact are stored one after the other over the same columns
       rowadr = types.vec6i(head_adr, head_adr, head_adr, head_adr, head_adr, head_adr)
       for dim in range(1, wp.static(MAX_CONDIM)):

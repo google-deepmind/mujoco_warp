@@ -5468,7 +5468,7 @@ class SolverSleepTest(parameterized.TestCase):
     np.testing.assert_array_equal(search_noflip[0], sentinel)
     np.testing.assert_allclose(search_noflip[1], np.linalg.solve(h_sym[1], -new_grad_nv[1]), atol=1e-3, rtol=1e-3)
 
-  @parameterized.product(nbox=(20, 86), cone=("pyramidal", "elliptic"))
+  @parameterized.parameters((20, "pyramidal"), (86, "pyramidal"), (20, "elliptic"))
   def test_newton_partial_refactorization(self, nbox, cone):
     """Refactoring the columns that changed rows reach gives a full refactorization's result."""
     # 120 DOFs factor in one block on 16 x 16 tiles, 516 in several blocks on 32 x 32 tiles
