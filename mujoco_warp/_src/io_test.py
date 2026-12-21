@@ -3536,7 +3536,7 @@ class IOTest(parameterized.TestCase):
     mjm = mujoco.MjModel.from_xml_string(xml_2d)
     m = mjwarp.put_model(mjm)
     self.assertTrue(m.has_flex_ipc)
-    self.assertFalse(m.has_non_ipc_2d_flex)
+    self.assertFalse(m.has_non_ipc_flex)
     np.testing.assert_array_equal(m.flex_ipc.numpy(), [True])
 
     # Unsupported 1D flex with per-flex ipc="true" raises NotImplementedError.
@@ -3551,7 +3551,7 @@ class IOTest(parameterized.TestCase):
       </worldbody>
     </mujoco>
     """
-    with self.assertRaisesRegex(NotImplementedError, "per-flex ipc is only supported for 2D flexes"):
+    with self.assertRaisesRegex(NotImplementedError, "per-flex ipc is only supported for 2D flexes and 3D trilinear flexes"):
       mjwarp.put_model(mujoco.MjModel.from_xml_string(xml_1d))
 
     # Unsupported adhesive 2D flex with per-flex ipc="true" raises NotImplementedError.
@@ -3589,7 +3589,7 @@ class IOTest(parameterized.TestCase):
     mjm_mix = mujoco.MjModel.from_xml_string(xml_mixed)
     m_mix = mjwarp.put_model(mjm_mix)
     self.assertTrue(m_mix.has_flex_ipc)
-    self.assertTrue(m_mix.has_non_ipc_2d_flex)
+    self.assertTrue(m_mix.has_non_ipc_flex)
     np.testing.assert_array_equal(m_mix.flex_ipc.numpy(), [True, False])
     self.assertEqual(m_mix.ipc_flex_error, 4)
 
@@ -3598,34 +3598,73 @@ class IOTest(parameterized.TestCase):
     with self.assertRaisesRegex(NotImplementedError, "flex adhesion is not supported"):
       mjwarp.forward(m_mix, d_mix)
 
-    # Unsupported 3D, interpolated 2D, and capstan models with per-flex ipc="true" raise.
+    # 3D trilinear and 2D volumetric trilinear flexes with per-flex ipc="true" load cleanly.
     xml_3d = """
     <mujoco>
-      <option integrator="discrete" solver="Newton"/>
+      <option integrator="discrete"/>
       <worldbody>
-        <flexcomp type="box" count="2 2 2" cellcount="1 1 1" spacing="0.1 0.1 0.1"
-                  pos="0 0 0.5" name="vol" dim="3" dof="trilinear" mass="1" radius="0.005">
+        <flexcomp type="box" count="2 2 2" spacing="0.1 0.1 0.1"
+                  pos="0 0 0.5" name="vol" dim="3" dof="trilinear" mass="1">
           <contact ipc="true" selfcollide="none"/>
         </flexcomp>
       </worldbody>
     </mujoco>
     """
-    with self.assertRaisesRegex(NotImplementedError, "per-flex ipc is only supported for 2D flexes"):
-      mjwarp.put_model(mujoco.MjModel.from_xml_string(xml_3d))
+    m_3d = mjwarp.put_model(mujoco.MjModel.from_xml_string(xml_3d))
+    self.assertTrue(m_3d.has_flex_ipc)
+    self.assertTrue(m_3d.has_ipc_eligible_flex)
+    self.assertTrue(m_3d.has_ipc_interp_flex)
+    self.assertTrue(m_3d.has_flex_ipc_interp)
+    self.assertFalse(m_3d.has_non_ipc_flex)
+    self.assertGreater(m_3d.ipc_tri.shape[0], 0)
+    self.assertGreater(m_3d.ipc_edge.shape[0], 0)
+    self.assertGreater(m_3d.ipc_tet_tri.shape[0], 0)
 
-    xml_interp = """
+    xml_2d_trilin = """
     <mujoco>
-      <option integrator="discrete" solver="Newton"/>
+      <option integrator="discrete"/>
       <worldbody>
-        <flexcomp type="box" count="3 3 3" cellcount="1 1 1" spacing="0.1 0.1 0.1"
-                  pos="0 0 0.5" name="shell" dim="2" dof="trilinear" mass="1" radius="0.005">
+        <flexcomp type="box" count="3 3 3" spacing="0.1 0.1 0.1"
+                  pos="0 0 0.5" name="shell" dim="2" dof="trilinear" mass="1">
           <contact ipc="true" selfcollide="none"/>
         </flexcomp>
       </worldbody>
     </mujoco>
     """
-    with self.assertRaisesRegex(NotImplementedError, "interpolated 2D flexes are not supported"):
-      mjwarp.put_model(mujoco.MjModel.from_xml_string(xml_interp))
+    m_2d_trilin = mjwarp.put_model(mujoco.MjModel.from_xml_string(xml_2d_trilin))
+    self.assertTrue(m_2d_trilin.has_flex_ipc)
+    self.assertTrue(m_2d_trilin.has_ipc_interp_flex)
+    self.assertTrue(m_2d_trilin.has_flex_ipc_interp)
+
+    # Unsupported quadratic 3D and shell-cage (elastic2d) flexes with per-flex ipc="true" raise.
+    xml_quad = """
+    <mujoco>
+      <option integrator="discrete"/>
+      <worldbody>
+        <flexcomp type="box" count="3 3 3" spacing="0.1 0.1 0.1"
+                  pos="0 0 0.5" name="quad" dim="3" dof="quadratic" mass="1">
+          <contact ipc="true" selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    with self.assertRaisesRegex(NotImplementedError, "Quadratic flex interpolation"):
+      mjwarp.put_model(mujoco.MjModel.from_xml_string(xml_quad))
+
+    xml_cage = """
+    <mujoco>
+      <option integrator="discrete"/>
+      <worldbody>
+        <flexcomp type="box" count="3 3 3" spacing="0.1 0.1 0.1"
+                  pos="0 0 0.5" name="shell" dim="2" dof="trilinear" mass="1">
+          <elasticity young="1e4" poisson="0.3" elastic2d="both" thickness="0.01"/>
+          <contact ipc="true" selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    with self.assertRaisesRegex(NotImplementedError, "shell-cage and quadratic interpolated flexes are not supported"):
+      mjwarp.put_model(mujoco.MjModel.from_xml_string(xml_cage))
 
     xml_capstan = """
     <mujoco>

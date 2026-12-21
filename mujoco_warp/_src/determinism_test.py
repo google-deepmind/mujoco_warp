@@ -391,6 +391,14 @@ _FLEX_IPC_CASES = (
   ),
 )
 
+_FLEX_IPC_TRILIN_CASES = (
+  dict(
+    testcase_name="trilinear_newton",
+    overrides={"opt.solver": "NEWTON"},
+    covers=("ipc._ipc_active_area_accum_kernel",),
+  ),
+)
+
 _CONTACT_CASES = (
   dict(
     testcase_name="sparse",
@@ -907,6 +915,34 @@ class DeterminismTest(parameterized.TestCase):
       nworld=2,
       qvel_noise=0.1,
       ctrl_noise=0.5,
+    )
+    self._check_scene(mjm, m, d, covers, replay=True, tol=5e-2)
+
+  # TODO(team): remove once mujoco >= 4.2.0 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.0"), "Requires MuJoCo >= 4.2.0")
+  @parameterized.named_parameters(*_FLEX_IPC_TRILIN_CASES)
+  def test_flex_ipc_trilinear(self, overrides, covers):
+    """IPC 3D trilinear flex contacts with active-area mass accumulation."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" jacobian="sparse">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="1 1 .1" friction=".6"/>
+          <flexcomp name="cube" type="grid" dim="3" dof="trilinear"
+                    count="3 3 2" spacing=".03 .03 .03"
+                    pos="0 0 .018" mass=".04" radius=".003">
+            <contact selfcollide="none" friction=".6"/>
+            <elasticity young="5e4" poisson=".3" damping=".005"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides=overrides,
+      nworld=2,
+      qvel_noise=0.1,
     )
     self._check_scene(mjm, m, d, covers, replay=True, tol=5e-2)
 
@@ -1458,6 +1494,7 @@ class DeterminismTest(parameterized.TestCase):
       *_FLEX_SHELL_CASES,
       *_FLEX_CONTACT_CASES,
       *_FLEX_IPC_CASES,
+      *_FLEX_IPC_TRILIN_CASES,
       *_DISCRETE_CG_FOLD_CASES,
       *_CONTACT_CASES,
       *_SLEEP_CASES,

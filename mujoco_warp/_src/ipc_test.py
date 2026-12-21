@@ -581,7 +581,7 @@ class IpcTest(parameterized.TestCase):
             </worldbody>
           </mujoco>
           """,
-          "IPC mode: interpolated 2D flexes are not supported",
+          "IPC mode: shell-cage and quadratic interpolated flexes are not supported",
         ),
         (
           """
@@ -2655,7 +2655,7 @@ class IpcTest(parameterized.TestCase):
     mjm, mjd, m, d = test_data.fixture(xml=xml_per_flex, nworld=nworld)
     _, _, m_glob, d_glob = test_data.fixture(xml=xml_global, nworld=nworld)
     self.assertTrue(m.has_flex_ipc)
-    self.assertFalse(m.has_non_ipc_2d_flex)
+    self.assertFalse(m.has_non_ipc_flex)
     self.assertTrue(ipc.is_ipc(m))
     self.assertTrue(ipc.ipc_skip_constraint(m))
 
@@ -2714,7 +2714,7 @@ class IpcTest(parameterized.TestCase):
     """
     mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=nworld)
     self.assertTrue(m.has_flex_ipc)
-    self.assertTrue(m.has_non_ipc_2d_flex)
+    self.assertTrue(m.has_non_ipc_flex)
     np.testing.assert_array_equal(m.flex_ipc.numpy(), [True, False])
 
     if nworld == 2:
@@ -2850,6 +2850,411 @@ class IpcTest(parameterized.TestCase):
     m.opt.enableflags |= int(mjw.EnableBit.INVDISCRETE)
     with self.assertRaisesRegex(ValueError, "discrete inverse dynamics"):
       mjw.inverse(m, d)
+
+  # TODO(team): remove skipIf once mujoco >= 4.2.0 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.0"), "Requires MuJoCo >= 4.2.0")
+  @parameterized.product(
+    solver_name=("CG", "Newton"),
+    nworld=(1, 2),
+  )
+  def test_trilinear_3d_drop_and_friction_parity(self, solver_name, nworld):
+    """Verifies free 3D trilinear IPC drop and sliding friction match MuJoCo C."""
+    jacobian = "sparse" if solver_name == "CG" else "dense"
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="discrete" solver="{solver_name}" jacobian="{jacobian}"
+                iterations="200" tolerance="1e-6" gravity="3 0 -9.81">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1" friction="0.6"/>
+          <geom name="step" type="box" pos="0.04 0 0.01" size="0.03 0.08 0.01" friction="0.6"/>
+          <flexcomp name="cube" type="grid" dim="3" dof="trilinear"
+                    count="3 3 3" spacing="0.03 0.03 0.03"
+                    pos="0 0 0.055" radius="0.003" mass="0.08">
+            <contact selfcollide="none" friction="0.6"/>
+            <elasticity young="5e4" poisson="0.3" damping="0.005"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertTrue(m.has_ipc_eligible_flex)
+    self.assertTrue(m.has_ipc_interp_flex)
+    self.assertEqual(m.is_sparse, jacobian == "sparse")
+
+    mjd_list = [mujoco.MjData(mjm) for _ in range(nworld)]
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2::3] += 0.008
+      d.qpos.assign(qpos)
+      mjd_list[1].qpos[2::3] += 0.008
+
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+    for _ in range(25):
+      for w in range(nworld):
+        mujoco.mj_step(mjm, mjd_list[w])
+      wp.capture_launch(capture.graph)
+
+    np.testing.assert_array_equal(d.overflow.numpy(), 0)
+    qpos_np = d.qpos.numpy()
+    qvel_np = d.qvel.numpy()
+    fv_np = d.flexvert_xpos.numpy()
+    lam_np = d.flexvert_lambda.numpy()
+    self.assertGreater(float(lam_np[0].max()), 0.0)
+    for w in range(nworld):
+      np.testing.assert_allclose(qpos_np[w], mjd_list[w].qpos, atol=2e-3)
+      np.testing.assert_allclose(fv_np[w], mjd_list[w].flexvert_xpos, atol=2e-3)
+      np.testing.assert_allclose(qvel_np[w], mjd_list[w].qvel, atol=5e-2)
+    if nworld == 2:
+      self.assertFalse(np.allclose(fv_np[0], fv_np[1]))
+
+  # TODO(team): remove skipIf once mujoco >= 4.2.0 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.0"), "Requires MuJoCo >= 4.2.0")
+  @parameterized.parameters(1, 2)
+  def test_trilinear_2d_volumetric_parity(self, nworld):
+    """Verifies 2D volumetric trilinear IPC flex matches MuJoCo C."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" tolerance="1e-6">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1" friction="0.5"/>
+          <geom name="bump" pos="0 0 0.01" size="0.02" friction="0.5"/>
+          <flexcomp name="shell" type="box" dim="2" dof="trilinear"
+                    count="3 3 3" spacing="0.03 0.03 0.03"
+                    pos="0 0 0.063" radius="0.003" mass="0.08">
+            <contact selfcollide="none" friction="0.5"/>
+            <elasticity young="5e4" poisson="0.3" damping="0.005"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertTrue(m.has_ipc_interp_flex)
+
+    mjd_list = [mujoco.MjData(mjm) for _ in range(nworld)]
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 0::3] += 0.01
+      d.qpos.assign(qpos)
+      mjd_list[1].qpos[0::3] += 0.01
+
+    for _ in range(20):
+      for w in range(nworld):
+        mujoco.mj_step(mjm, mjd_list[w])
+      mjw.step(m, d)
+
+    np.testing.assert_array_equal(d.overflow.numpy(), 0)
+    self.assertGreater(float(d.flexvert_lambda.numpy()[0].max()), 0.0)
+    fv_np = d.flexvert_xpos.numpy()
+    qvel_np = d.qvel.numpy()
+    for w in range(nworld):
+      np.testing.assert_allclose(fv_np[w], mjd_list[w].flexvert_xpos, atol=2e-3)
+      np.testing.assert_allclose(qvel_np[w], mjd_list[w].qvel, atol=5e-2)
+    if nworld == 2:
+      self.assertFalse(np.allclose(fv_np[0], fv_np[1]))
+
+  # TODO(team): remove skipIf once mujoco >= 4.2.0 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.0"), "Requires MuJoCo >= 4.2.0")
+  @parameterized.product(
+    solver_name=("CG", "Newton"),
+    nworld=(1, 2),
+  )
+  def test_trilinear_pinned_gripper_pinch_parity(self, solver_name, nworld):
+    """Verifies pinned 3D trilinear pads pinching 2D IPC cloth alongside an efc cloth."""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option cone="elliptic" impratio="10" integrator="discrete" solver="{solver_name}" iterations="200" tolerance="1e-6"/>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1"/>
+          <geom name="ridge_ipc" type="box" size="0.005 0.06 0.020" pos="0 0.25 0.020" condim="1"/>
+          <body name="gripper" pos="0 0 0.14">
+            <joint name="lift" type="slide" range="-0.06 0.30" damping="15"/>
+            <geom name="gantry" type="box" size="0.02 0.28 0.01" pos="0 0 0.02" mass="0.3"
+                  contype="0" conaffinity="0"/>
+            <body name="left_ipc" pos="-0.055 0.25 -0.105">
+              <joint name="left_slide" type="slide" axis="1 0 0" range="0 0.05" damping="2"/>
+              <geom size="0.008" mass="0.04" contype="0" conaffinity="0"/>
+              <flexcomp name="pad_left_ipc" type="grid" dim="3" dof="trilinear"
+                        count="2 3 2" spacing="0.016 0.030 0.016"
+                        radius="0.002" mass="0.04">
+                <contact ipc="true" selfcollide="none"/>
+                <elasticity young="2e5" poisson="0.3" damping="0.005"/>
+                <pin gridrange="0 0 0 0 1 1"/>
+              </flexcomp>
+            </body>
+            <body name="right_ipc" pos="0.055 0.25 -0.105">
+              <joint name="right_slide" type="slide" axis="-1 0 0" range="0 0.05" damping="2"/>
+              <geom size="0.008" mass="0.04" contype="0" conaffinity="0"/>
+              <flexcomp name="pad_right_ipc" type="grid" dim="3" dof="trilinear"
+                        count="2 3 2" spacing="0.016 0.030 0.016"
+                        radius="0.002" mass="0.04">
+                <contact ipc="true" selfcollide="none"/>
+                <elasticity young="2e5" poisson="0.3" damping="0.005"/>
+                <pin gridrange="1 0 0 1 1 1"/>
+              </flexcomp>
+            </body>
+          </body>
+          <flexcomp name="cloth_ipc" type="grid" dim="2" count="5 5 1" spacing="0.03 0.03 0.03"
+                    pos="0 0.25 0.048" radius="0.005" mass="0.06">
+            <contact ipc="true" selfcollide="none"/>
+            <elasticity young="3e3" poisson="0.2" thickness="1.5e-3" elastic2d="both" damping="0.01"/>
+          </flexcomp>
+          <flexcomp name="cloth_efc" type="grid" dim="2" count="3 3 1" spacing="0.03 0.03 0.03"
+                    pos="0 -0.25 0.020" radius="0.005" mass="0.04">
+            <contact selfcollide="none" friction="0.8"/>
+            <elasticity young="3e3" poisson="0.2" thickness="1.5e-3" elastic2d="both" damping="0.01"/>
+          </flexcomp>
+        </worldbody>
+        <equality>
+          <joint joint1="right_slide" joint2="left_slide"/>
+        </equality>
+        <tendon>
+          <fixed name="grasp">
+            <joint joint="left_slide" coef="0.5"/>
+            <joint joint="right_slide" coef="0.5"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <position name="lift" joint="lift" kp="800" dampratio="1" ctrlrange="-0.06 0.30"/>
+          <position name="grasp" tendon="grasp" kp="400" dampratio="1" ctrlrange="0 0.10"
+                    forcerange="-16 16"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertTrue(m.has_flex_ipc)
+    self.assertTrue(m.has_ipc_interp_flex)
+    self.assertTrue(m.has_flex_ipc_interp)
+    self.assertTrue(m.has_non_ipc_flex)
+    self.assertLessEqual(m.ipc_fric_max_dof, 27)
+
+    mjd_list = [mujoco.MjData(mjm) for _ in range(nworld)]
+    ctrl_np = np.zeros((nworld, mjm.nu), dtype=np.float32)
+
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+
+    pad_v1 = int(mjm.flex_vertadr[2])
+    max_pad_lam = 0.0
+    for step_i in range(30):
+      # Phase 1: drape & close jaws; Phase 2: squeeze & lift.
+      lift_u = 0.0 if step_i < 15 else 0.04
+      grasp_u = 0.045 if step_i >= 5 else 0.02
+      ctrl_np[0] = [lift_u, grasp_u]
+      if nworld == 2:
+        ctrl_np[1] = [lift_u, grasp_u * 0.5]
+      d.ctrl.assign(ctrl_np)
+      for w in range(nworld):
+        mjd_list[w].ctrl[:] = ctrl_np[w]
+        mujoco.mj_step(mjm, mjd_list[w])
+      wp.capture_launch(capture.graph)
+      max_pad_lam = max(max_pad_lam, float(d.flexvert_lambda.numpy()[0, :pad_v1].max()))
+
+    np.testing.assert_array_equal(d.overflow.numpy(), 0)
+    self.assertGreater(max_pad_lam, 0.0)
+    fv_np = d.flexvert_xpos.numpy()
+    qpos_np = d.qpos.numpy()
+    for w in range(nworld):
+      np.testing.assert_allclose(qpos_np[w], mjd_list[w].qpos, atol=3e-3)
+      np.testing.assert_allclose(fv_np[w], mjd_list[w].flexvert_xpos, atol=3e-3)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qpos_np[0], qpos_np[1]))
+
+  # TODO(team): remove skipIf once mujoco >= 4.2.0 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.0"), "Requires MuJoCo >= 4.2.0")
+  @parameterized.parameters(1, 2)
+  def test_trilinear_selfcollide_parity(self, nworld):
+    """Verifies 3D trilinear IPC self-collision cell filtering engages and matches MuJoCo C."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" tolerance="1e-6" gravity="0 0 0">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="bar" type="grid" dim="3" dof="trilinear"
+                    count="5 2 2" cellcount="3 1 1" spacing="0.025 0.025 0.025"
+                    pos="0 0 0.06" radius="0.003" mass="0.08">
+            <contact friction="0.4"/>
+            <elasticity young="1e3" poisson="0.2" damping="0.01"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    mjd_list = [mujoco.MjData(mjm) for _ in range(nworld)]
+
+    # Pre-fold outer lattice planes (cells 0 and 2) into a tight U-shape and drive them together
+    # with zero gravity and no geoms so any flexvert_lambda > 0 must come from self-collision.
+    qpos = d.qpos.numpy()
+    qvel = d.qvel.numpy()
+    nnode = int(mjm.flex_nodenum[0])
+    na = int(mjm.flex_nodeadr[0])
+    for ni in range(nnode):
+      nb = int(mjm.flex_nodebodyid[na + ni])
+      dof = int(mjm.body_dofadr[nb])
+      x0 = float(mjm.flex_node0[na + ni, 0])
+      if x0 < -0.03:
+        qpos[:, dof] = 0.041
+        qpos[:, dof + 2] = 0.035
+        qvel[0, dof] = 1.2
+        if nworld == 2:
+          qvel[1, dof] = 1.8
+      elif x0 > 0.03:
+        qpos[:, dof] = -0.041
+        qpos[:, dof + 2] = 0.035
+        qvel[0, dof] = -1.2
+        if nworld == 2:
+          qvel[1, dof] = -1.8
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    for w in range(nworld):
+      mjd_list[w].qpos[:] = qpos[w]
+      mjd_list[w].qvel[:] = qvel[w]
+
+    max_lam_mjw = 0.0
+    max_lam_c = 0.0
+    for _ in range(15):
+      for w in range(nworld):
+        mujoco.mj_step(mjm, mjd_list[w])
+      mjw.step(m, d)
+      max_lam_mjw = max(max_lam_mjw, float(d.flexvert_lambda.numpy()[0].max()))
+      max_lam_c = max(max_lam_c, float(mjd_list[0].flexvert_lambda.max()))
+
+    np.testing.assert_array_equal(d.overflow.numpy(), 0)
+    self.assertGreater(max_lam_c, 0.0)
+    self.assertGreater(max_lam_mjw, 0.0)
+    fv_np = d.flexvert_xpos.numpy()
+    for w in range(nworld):
+      np.testing.assert_allclose(fv_np[w], mjd_list[w].flexvert_xpos, atol=2e-3)
+    if nworld == 2:
+      self.assertFalse(np.allclose(fv_np[0], fv_np[1]))
+
+    # A trilinear flex with cellcount <= (2, 2, 2) skips self-collision entirely (matching C).
+    if nworld == 1:
+      mjm_2c, mjd_2c, m_2c, d_2c = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="discrete" tolerance="1e-6" gravity="0 0 0">
+            <flag ipc="enable"/>
+          </option>
+          <worldbody>
+            <flexcomp name="bar2" type="grid" dim="3" dof="trilinear"
+                      count="4 2 2" cellcount="2 1 1" spacing="0.025 0.025 0.025"
+                      pos="0 0 0.06" radius="0.003" mass="0.08">
+              <contact friction="0.4"/>
+              <elasticity young="1e3" poisson="0.2" damping="0.01"/>
+            </flexcomp>
+          </worldbody>
+        </mujoco>
+        """,
+      )
+      qpos_2c = d_2c.qpos.numpy()
+      qvel_2c = d_2c.qvel.numpy()
+      for ni in range(int(mjm_2c.flex_nodenum[0])):
+        dof = int(mjm_2c.body_dofadr[mjm_2c.flex_nodebodyid[ni]])
+        x0 = float(mjm_2c.flex_node0[ni, 0])
+        if x0 < -0.02:
+          qpos_2c[0, dof] = 0.03
+          qvel_2c[0, dof] = 1.0
+        elif x0 > 0.02:
+          qpos_2c[0, dof] = -0.03
+          qvel_2c[0, dof] = -1.0
+      d_2c.qpos.assign(qpos_2c)
+      d_2c.qvel.assign(qvel_2c)
+      mjd_2c.qpos[:] = qpos_2c[0]
+      mjd_2c.qvel[:] = qvel_2c[0]
+      for _ in range(5):
+        mujoco.mj_step(mjm_2c, mjd_2c)
+        mjw.step(m_2c, d_2c)
+      self.assertEqual(float(mjd_2c.flexvert_lambda.max()), 0.0)
+      self.assertEqual(float(d_2c.flexvert_lambda.numpy()[0].max()), 0.0)
+
+  # TODO(team): remove skipIf once mujoco >= 4.2.0 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.0"), "Requires MuJoCo >= 4.2.0")
+  def test_mixed_direct_ipc_and_non_ipc_trilinear(self):
+    """Verifies direct 2D IPC + non-IPC trilinear scene keeps trilinear IPC path disabled."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" tolerance="1e-6"/>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1"/>
+          <flexcomp name="cloth" type="grid" dim="2" count="2 2 1" spacing="0.05 0.05 1"
+                    pos="0 0 0.008" radius="0.004" mass="0.04">
+            <contact ipc="true" selfcollide="none"/>
+            <elasticity young="1e3" poisson="0.2" thickness="2e-3" elastic2d="both"/>
+          </flexcomp>
+          <flexcomp name="cube" type="grid" dim="3" dof="trilinear"
+                    count="2 2 2" spacing="0.03 0.03 0.03"
+                    pos="0.2 0 0.02" radius="0.003" mass="0.06">
+            <contact selfcollide="none"/>
+            <elasticity young="5e4" poisson="0.3" damping="0.005"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    self.assertTrue(m.has_flex_ipc)
+    self.assertTrue(m.has_ipc_interp_flex)
+    self.assertFalse(m.has_flex_ipc_interp)
+    self.assertFalse(ipc._has_active_ipc_interp(m))
+    ws = ipc._get_ipc_workspace(m, d)
+    self.assertEqual(ws.nx.shape[1], 1)
+
+    for _ in range(10):
+      mujoco.mj_step(mjm, mjd)
+      mjw.step(m, d)
+    np.testing.assert_array_equal(d.overflow.numpy(), 0)
+    np.testing.assert_allclose(d.flexvert_xpos.numpy()[0], mjd.flexvert_xpos, atol=2e-3)
+
+  # TODO(team): remove skipIf once mujoco >= 4.2.0 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.0"), "Requires MuJoCo >= 4.2.0")
+  def test_trilinear_ipc_hinge_pin_rejected(self):
+    """Verifies 3D trilinear flex pinned to a hinge joint raises ValueError under IPC."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete"/>
+        <worldbody>
+          <body name="arm" pos="0 0 0.2">
+            <joint name="hinge" axis="0 1 0"/>
+            <geom size="0.01" mass="0.1" contype="0" conaffinity="0"/>
+            <flexcomp name="pad" type="grid" dim="3" dof="trilinear"
+                      count="2 2 2" spacing="0.02 0.02 0.02"
+                      pos="0.05 0 0" radius="0.002" mass="0.05">
+              <contact selfcollide="none"/>
+              <elasticity young="1e4" poisson="0.3"/>
+              <pin gridrange="0 0 0 0 1 1"/>
+            </flexcomp>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    # Reject at put_model when per-flex flex_ipc is set.
+    mjm.flex_ipc[0] = 1
+    with self.assertRaisesRegex(ValueError, "joint that is not a slide"):
+      mjw.put_model(mjm)
+    mjm.flex_ipc[0] = 0
+
+    # Reject on runtime EnableBit.IPC toggle via both forward() and direct ipc().
+    m.opt.enableflags |= int(mjw.EnableBit.IPC)
+    with self.assertRaisesRegex(ValueError, "joint that is not a slide"):
+      mjw.forward(m, d)
+    with self.assertRaisesRegex(ValueError, "joint that is not a slide"):
+      mjw.ipc(m, d)
 
 
 if __name__ == "__main__":
