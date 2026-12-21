@@ -42,7 +42,6 @@ from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
 from mujoco_warp._src.types import CollisionType
 from mujoco_warp._src.types import OverflowType
 
-# Ignore d_out to match the in-place call step(m, d).
 _FUNCS = {
   n: f
   for n, f in inspect.getmembers(mjw, inspect.isfunction)
