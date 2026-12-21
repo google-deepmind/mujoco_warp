@@ -1918,6 +1918,451 @@ class CollisionTest(parameterized.TestCase):
 
     self.assertEqual(mjd.ncon > 0, d.nacon.numpy()[0] > 0, "If MJ collides, MJW should too")
 
+  @parameterized.parameters(1, 2)
+  def test_hfield_exterior_projection_and_dedup(self, nworld):
+    """Tests hfield exterior-face projection (cut wall, buried, ridge) and seam deduplication."""
+    # Include a dummy first hfield so the tested hfields exercise hfield_adr > 0.
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <asset>
+          <hfield name="pad" nrow="2" ncol="2" size="0.1 0.1 0.1 0.1"/>
+          <hfield name="flat" nrow="3" ncol="3" size="1 1 0.1 0.1"/>
+          <hfield name="ridge" nrow="2" ncol="2" size="0.5 0.5 0.5 0.1" elevation="1 0 0 1"/>
+          <hfield name="peak" nrow="7" ncol="7" size="2 2 0.35 0.15"
+                  elevation="0.3 0.2 0.1 0.0 0.1 0.2 0.3
+                             0.2 0.3 0.2 0.1 0.2 0.3 0.2
+                             0.1 0.2 0.4 0.3 0.4 0.2 0.1
+                             0.0 0.1 0.3 0.5 0.3 0.1 0.0
+                             0.1 0.2 0.4 0.3 0.4 0.2 0.1
+                             0.2 0.3 0.2 0.1 0.2 0.3 0.2
+                             0.3 0.2 0.1 0.0 0.1 0.2 0.3"/>
+        </asset>
+        <worldbody>
+          <geom name="hf_flat" type="hfield" hfield="flat"/>
+          <geom name="hf_ridge" type="hfield" hfield="ridge" pos="5 0 0"/>
+          <geom name="hf_peak" type="hfield" hfield="peak" pos="10 0 0"/>
+          <body name="shared_vert" pos="0 0 0.04">
+            <freejoint/>
+            <geom size="0.05"/>
+          </body>
+          <body name="buried" pos="-0.5 -0.48 -0.05">
+            <freejoint/>
+            <geom size="0.01"/>
+          </body>
+          <body name="ridge_ball" pos="5 0 0.04">
+            <freejoint/>
+            <geom size="0.05"/>
+          </body>
+          <body name="peak_box" pos="11.229153 -1.301833 0.211121" quat="0.703197 0.050449 0.056606 -0.706939">
+            <freejoint/>
+            <geom type="box" size="0.18 0.14 0.10"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      # Shift world 1's shared_vert sphere deeper to verify distinct per-world outputs.
+      qpos[1, 2] = 0.02
+      d.qpos.assign(qpos)
+      mjw.kinematics(m, d)
+
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    d.contact.geom.fill_(-1)
+    d.contact.worldid.fill_(-1)
+    mjw.collision(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertGreater(nacon, 0)
+    dists = d.contact.dist.numpy()[:nacon]
+    frames = d.contact.frame.numpy()[:nacon]
+    geoms = d.contact.geom.numpy()[:nacon]
+    worldids = d.contact.worldid.numpy()[:nacon]
+
+    for w in range(nworld):
+      mask_w = worldids == w
+      # shared_vert (geom 3) on flat hfield (geom 0): deduplicated to 1 upward contact.
+      m_sv = mask_w & (geoms[:, 0] == 0) & (geoms[:, 1] == 3)
+      self.assertEqual(int(np.sum(m_sv)), 1)
+      expected_dist = -0.01 if w == 0 else -0.03
+      np.testing.assert_allclose(dists[m_sv][0], expected_dist, atol=1e-5)
+      np.testing.assert_allclose(frames[m_sv][0, 0], np.array([0.0, 0.0, 1.0]), atol=1e-5)
+
+      # buried (geom 4) near internal cut wall: recovered out the top face (+Z).
+      m_buried = mask_w & (geoms[:, 0] == 0) & (geoms[:, 1] == 4)
+      self.assertEqual(int(np.sum(m_buried)), 1)
+      np.testing.assert_allclose(dists[m_buried][0], -0.06, atol=1e-5)
+      np.testing.assert_allclose(frames[m_buried][0, 0], np.array([0.0, 0.0, 1.0]), atol=1e-5)
+
+      # ridge_ball (geom 5) in diagonal V-groove (geom 1): keeps 2 distinct normals.
+      m_ridge = mask_w & (geoms[:, 0] == 1) & (geoms[:, 1] == 5)
+      self.assertEqual(int(np.sum(m_ridge)), 2)
+      self.assertLess(float(np.dot(frames[m_ridge][0, 0], frames[m_ridge][1, 0])), 0.9)
+
+      # peak_box (geom 6) on gentle convex peak (geom 2): projected upward, not sideways.
+      m_peak = mask_w & (geoms[:, 0] == 2) & (geoms[:, 1] == 6)
+      self.assertGreaterEqual(int(np.sum(m_peak)), 1)
+      self.assertLess(float(np.min(dists[m_peak])), -0.1)
+      self.assertTrue(np.all(frames[m_peak, 0, 2] > 0.95))
+
+    if nworld == 2:
+      d0 = dists[(worldids == 0) & (geoms[:, 0] == 0) & (geoms[:, 1] == 3)]
+      d1 = dists[(worldids == 1) & (geoms[:, 0] == 0) & (geoms[:, 1] == 3)]
+      self.assertFalse(np.allclose(d0, d1))
+
+  @parameterized.parameters((0.0, False), (0.002, False), (0.002, True))
+  def test_hfield_slot_insertion_bottom_contact(self, margin, disable_multiccd):
+    """Tests straddle-probe exterior projection for a thin box on fine floor prisms."""
+    option = '<option><flag multiccd="disable"/></option>' if disable_multiccd else ""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        {option}
+        <asset>
+          <hfield name="slot" nrow="13" ncol="13" size="0.006 0.006 0.08 0.02"
+                  elevation="1 1 1 1 1 1 1 1 1 1 1 1 1
+                             1 0 0 0 0 0 0 0 0 0 0 0 1
+                             1 0 0 0 0 0 0 0 0 0 0 0 1
+                             1 0 0 0 0 0 0 0 0 0 0 0 1
+                             1 0 0 0 0 0 0 0 0 0 0 0 1
+                             1 0 0 0 0 0 0 0 0 0 0 0 1
+                             1 0 0 0 0 0 0 0 0 0 0 0 1
+                             1 0 0 0 0 0 0 0 0 0 0 0 1
+                             1 0 0 0 0 0 0 0 0 0 0 0 1
+                             1 0 0 0 0 0 0 0 0 0 0 0 1
+                             1 0 0 0 0 0 0 0 0 0 0 0 1
+                             1 0 0 0 0 0 0 0 0 0 0 0 1
+                             1 1 1 1 1 1 1 1 1 1 1 1 1"/>
+        </asset>
+        <worldbody>
+          <geom name="socket" type="hfield" hfield="slot" margin="{margin}"/>
+          <body name="peg" pos="0 0 0.042">
+            <freejoint/>
+            <geom name="peg_geom" type="box" size="0.0045 0.0045 0.05" margin="{margin}"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    mjw.collision(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertGreater(nacon, 0)
+    dists = d.contact.dist.numpy()[:nacon]
+    pos = d.contact.pos.numpy()[:nacon]
+    frames = d.contact.frame.numpy()[:nacon]
+    floor = frames[:, 0, 2] > 0.999
+    self.assertTrue(np.any(floor))
+    np.testing.assert_allclose(np.min(dists[floor]), -0.008, atol=1e-4)
+    # the contact position is midway between the floor and the bottom of the box
+    np.testing.assert_allclose(pos[floor, 2], -0.004, atol=1e-4)
+    if margin == 0.0:
+      np.testing.assert_allclose(frames[:, 0, 2], np.ones(nacon), atol=1e-4)
+
+  def test_hfield_tilted_no_duplicates(self):
+    """Tests deduplication of coincident contacts across shared edges on a tilted hfield."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <asset>
+          <hfield name="hf" nrow="4" ncol="4" size="0.5 0.5 0.1 0.1"/>
+        </asset>
+        <worldbody>
+          <geom type="hfield" hfield="hf" pos="0.3 -0.7 0.2" euler="6 12 18"/>
+          <body pos="0.3 -0.7 0.249" euler="6 12 18">
+            <freejoint/>
+            <geom type="box" size="0.2 0.15 0.05"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    d.nacon.fill_(-1)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    mjw.collision(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertGreater(nacon, 0)
+    pos = d.contact.pos.numpy()[:nacon]
+    normals = d.contact.frame.numpy()[:nacon, 0]
+    for i in range(nacon):
+      for j in range(i + 1, nacon):
+        if np.linalg.norm(pos[i] - pos[j]) < 1e-4:
+          self.assertLess(float(np.dot(normals[i], normals[j])), 0.99)
+
+  @parameterized.product(nworld=[1, 2], disable_multiccd=[False, True])
+  def test_hfield_box_multicontact(self, nworld, disable_multiccd):
+    """Tests box resting strictly inside a single hfield prism with and without multiccd."""
+    flag = '<option><flag multiccd="disable"/></option>' if disable_multiccd else ""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        {flag}
+        <asset>
+          <hfield name="hf" nrow="2" ncol="2" size="2 2 0.1 0.1"/>
+        </asset>
+        <worldbody>
+          <geom name="terrain" type="hfield" hfield="hf"/>
+          <body pos="-0.6 0.6 0.095">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2] = 0.09
+      d.qpos.assign(qpos)
+      mjw.kinematics(m, d)
+
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    d.contact.geom.fill_(-1)
+    d.contact.worldid.fill_(-1)
+    mjw.collision(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    expected_per_world = 1 if disable_multiccd else 4
+    self.assertEqual(nacon, expected_per_world * nworld)
+    dists = d.contact.dist.numpy()[:nacon]
+    frames = d.contact.frame.numpy()[:nacon]
+    worldids = d.contact.worldid.numpy()[:nacon]
+    for w in range(nworld):
+      mask = worldids == w
+      self.assertEqual(int(np.sum(mask)), expected_per_world)
+      expected_dist = -0.005 if w == 0 else -0.01
+      np.testing.assert_allclose(dists[mask], expected_dist, atol=1e-5)
+      np.testing.assert_allclose(frames[mask, 0, 2], 1.0, atol=1e-5)
+
+  @parameterized.parameters(
+    (
+      "capsule",
+      '<body pos="-0.6 0.6 0.045"><freejoint/><geom type="capsule" size="0.05 0.15" euler="0 90 0"/></body>',
+      "",
+      2,
+      -0.005,
+    ),
+    (
+      "cylinder",
+      '<body pos="-0.6 0.6 0.095"><freejoint/><geom type="cylinder" size="0.1 0.1"/></body>',
+      "",
+      4,
+      -0.005,
+    ),
+    (
+      "mesh",
+      '<body pos="-0.6 0.6 0.095"><freejoint/><geom type="mesh" mesh="cube"/></body>',
+      (
+        '<mesh name="cube" vertex="0.1 0.1 0.1  0.1 0.1 -0.1  0.1 -0.1 0.1  0.1 -0.1 -0.1'
+        ' -0.1 0.1 0.1  -0.1 0.1 -0.1  -0.1 -0.1 0.1  -0.1 -0.1 -0.1"/>'
+      ),
+      4,
+      -0.005,
+    ),
+    (
+      "box_margin_shallow",
+      '<body pos="-0.6 0.6 0.105"><freejoint/><geom type="box" size="0.1 0.1 0.1" margin="0.02"/></body>',
+      "",
+      4,
+      0.005,
+    ),
+  )
+  def test_hfield_multicontact_geoms(self, name, body_xml, mesh_xml, expected_ncon, expected_dist):
+    """Tests hfield prism multicontact for capsule, cylinder, mesh, and shallow-margin box."""
+    del name
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>
+          <hfield name="hf" nrow="2" ncol="2" size="2 2 0.1 0.1"/>
+          {mesh_xml}
+        </asset>
+        <worldbody>
+          <geom name="terrain" type="hfield" hfield="hf"/>
+          {body_xml}
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    mjw.collision(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertEqual(nacon, expected_ncon)
+    np.testing.assert_allclose(d.contact.dist.numpy()[:nacon], expected_dist, atol=1e-5)
+    np.testing.assert_allclose(d.contact.frame.numpy()[:nacon, 0, 2], 1.0, atol=1e-5)
+
+  def test_hfield_tilted_multicontact(self):
+    """Tests multicontact for a box resting on a tilted hfield prism."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <hfield name="hf" nrow="2" ncol="2" size="2 2 0.1 0.1"/>
+        </asset>
+        <worldbody>
+          <body pos="0.3 -0.2 0.5" euler="15 -10 25">
+            <geom name="terrain" type="hfield" hfield="hf"/>
+          </body>
+          <body pos="0.3 -0.2 0.5" euler="15 -10 25">
+            <body pos="-0.6 0.6 0.095">
+              <joint type="slide" axis="0 0 1"/>
+              <geom type="box" size="0.1 0.1 0.1"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    mjw.collision(m, d)
+
+    g_hf = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "terrain")
+    expected_normal = mjd.geom_xmat[g_hf].reshape(3, 3)[:, 2]
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertEqual(nacon, 4)
+    np.testing.assert_allclose(d.contact.dist.numpy()[:nacon], -0.005, atol=1e-5)
+    frames = d.contact.frame.numpy()[:nacon, 0]
+    for i in range(nacon):
+      np.testing.assert_allclose(frames[i], expected_normal, atol=1e-5)
+
+  def test_hfield_edge_cases(self):
+    """Tests hfield margin/gap, bottom face, cliff margin, far-origin dedup, and mesh."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <asset>
+          <hfield name="elev1" nrow="3" ncol="3" size="0.5 0.5 0.1 0.2"
+                  elevation="0 1 1  0 1 1  0 0 0"/>
+          <hfield name="flat9" nrow="9" ncol="9" size="1 1 0.2 0.3"/>
+          <hfield name="cliff" nrow="2" ncol="2" size="0.5 0.5 0.1 0.2"/>
+          <mesh name="pointy"
+                vertex="-.1 -.07 -.05  .1 -.07 -.05  .1 .07 -.05  -.1 .07 -.05
+                        -.06 -.04 .06  .06 -.04 .06  .06 .04 .06  -.06 .04 .06
+                        0 0 -.08"/>
+        </asset>
+        <worldbody>
+          <!-- 0: elevation=1 plateau on [0, 0.5]x[0, 0.5] at z=0.1 for gap/pair margin culling + bottom face -->
+          <geom name="hf_elev1" type="hfield" hfield="elev1" pos="0 0 0"/>
+          <!-- 1: 9x9 flat hfield for pointy mesh deep contact -->
+          <geom name="hf_flat9" type="hfield" hfield="flat9" pos="5 0 0"/>
+          <!-- 2: cliff hfield for large-margin lateral separation -->
+          <geom name="hf_cliff" type="hfield" hfield="cliff" pos="10 0 0" margin="0.2"/>
+          <!-- 3: far-from-origin hfield for float32 local-frame deduplication -->
+          <geom name="hf_far" type="hfield" hfield="flat9" pos="1000 1000 0"/>
+
+          <!-- 4: sphere hovering 0.015 above z=0.1 top with gap=0.03 (margin=0) -->
+          <body pos="0.15 0.15 0.165"><freejoint/><geom name="gap_sphere" size="0.05" gap="0.03"/></body>
+          <!-- 5: box hovering 0.015 above z=0.1 top via explicit pair margin=0.03 -->
+          <body pos="0.35 0.35 0.215"><freejoint/><geom name="pair_box" type="box" size="0.05 0.05 0.1"/></body>
+          <!-- 6: box underneath bottom face z=-0.2 (-Z multicontact + above_bottom guard) -->
+          <body pos="-0.2 0.2 -0.295"><freejoint/><geom name="under_box" type="box" size="0.05 0.05 0.1"/></body>
+          <!-- 7: sphere underneath bottom face z=-0.2 -->
+          <body pos="0.02 0.02 -0.22"><freejoint/><geom name="under_sphere" size="0.025"/></body>
+          <!-- 8: pointy mesh deep contact on flat 9x9 hfield -->
+          <body pos="4.98163418 -0.39639542 0.07834918" quat="0.11216143 0.24399636 -0.05615624 0.96162990">
+            <freejoint/><geom name="pointy_geom" type="mesh" mesh="pointy"/>
+          </body>
+          <!-- 9: large-margin sphere laterally outside x=10.5 cliff edge -->
+          <body pos="10.62 0 0.08"><freejoint/><geom name="cliff_sphere" size="0.05" margin="0.2"/></body>
+          <!-- 10: far-from-origin shared-vertex sphere -->
+          <body pos="1000 1000 0.04"><freejoint/><geom name="far_sphere" size="0.05"/></body>
+        </worldbody>
+        <contact>
+          <pair geom1="hf_elev1" geom2="pair_box" margin="0.03"/>
+        </contact>
+      </mujoco>
+      """
+    )
+
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    d.contact.geom.fill_(-1)
+    d.contact.worldid.fill_(-1)
+    mjw.collision(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    dists = d.contact.dist.numpy()[:nacon]
+    frames = d.contact.frame.numpy()[:nacon, 0]
+    geoms = d.contact.geom.numpy()[:nacon]
+
+    # gap > 0 above elevation=1 hfield: must not be culled by _hfield_filter
+    m_gap = (geoms[:, 0] == 0) & (geoms[:, 1] == 4)
+    self.assertEqual(int(np.sum(m_gap)), 1)
+    np.testing.assert_allclose(dists[m_gap][0], 0.015, atol=1e-4)
+    np.testing.assert_allclose(frames[m_gap][0, 2], 1.0, atol=1e-4)
+
+    # explicit <pair margin=0.03> above elevation=1 hfield: 4 multicontact corners
+    m_pair = (geoms[:, 0] == 0) & (geoms[:, 1] == 5)
+    self.assertEqual(int(np.sum(m_pair)), 4)
+    np.testing.assert_allclose(dists[m_pair], 0.015, atol=1e-4)
+    np.testing.assert_allclose(frames[m_pair, 2], 1.0, atol=1e-4)
+
+    # box underneath bottom face: 4 downward (-Z) contacts
+    m_ubox = (geoms[:, 0] == 0) & (geoms[:, 1] == 6)
+    self.assertEqual(int(np.sum(m_ubox)), 4)
+    np.testing.assert_allclose(dists[m_ubox], -0.005, atol=1e-4)
+    np.testing.assert_allclose(frames[m_ubox, 2], -1.0, atol=1e-4)
+
+    # sphere underneath bottom face: pushed downward (-Z), not pulled up through top
+    m_usph = (geoms[:, 0] == 0) & (geoms[:, 1] == 7)
+    self.assertEqual(int(np.sum(m_usph)), 1)
+    np.testing.assert_allclose(dists[m_usph][0], -0.005, atol=1e-4)
+    np.testing.assert_allclose(frames[m_usph][0, 2], -1.0, atol=1e-4)
+
+    # pointy mesh deep contact: not dropped by 7x cap
+    m_pt = (geoms[:, 0] == 1) & (geoms[:, 1] == 8)
+    self.assertGreater(int(np.sum(m_pt)), 0)
+    np.testing.assert_allclose(np.min(dists[m_pt]), -0.0173, atol=1e-3)
+    self.assertTrue(np.all(frames[m_pt, 2] > 0.99))
+
+    # large-margin sphere outside cliff edge: diagonal cliff contact, not plateau projection
+    m_cliff = (geoms[:, 0] == 2) & (geoms[:, 1] == 9)
+    self.assertEqual(int(np.sum(m_cliff)), 1)
+    expected_cliff_dist = np.sqrt(0.12**2 + 0.08**2) - 0.05
+    np.testing.assert_allclose(dists[m_cliff][0], expected_cliff_dist, atol=1e-4)
+    self.assertGreater(float(frames[m_cliff][0, 0]), 0.8)
+    self.assertLess(float(frames[m_cliff][0, 2]), 0.6)
+
+    # far-from-origin shared-vertex sphere: deduplicated cleanly to 1 contact in local frame
+    m_far = (geoms[:, 0] == 3) & (geoms[:, 1] == 10)
+    self.assertEqual(int(np.sum(m_far)), 1)
+    np.testing.assert_allclose(dists[m_far][0], -0.01, atol=1e-4)
+    np.testing.assert_allclose(frames[m_far][0, 2], 1.0, atol=1e-4)
+
   def test_contact_exclude(self):
     """Tests contact exclude."""
     _, _, m, _ = test_data.fixture(
