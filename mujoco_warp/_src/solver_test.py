@@ -915,10 +915,9 @@ class SolverTest(parameterized.TestCase):
   @parameterized.parameters(
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3),
     (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3),
-    # more dofs than a warp has threads: one warp with a tail (its triangle in every thread, and
-    # spread over the threads), and two warps
+    # more dofs than a warp has threads: one warp with a tail, and two warps
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 6),
-    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 6, None, 3, 0),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 6),
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 8),
     # more rows than the block holds in shared memory, and values of more rows than Jacobian rows
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3, 2560),
@@ -927,11 +926,9 @@ class SolverTest(parameterized.TestCase):
     (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3, None, 6),
     (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3, 2560, 6),
   )
-  def test_megakernel_onchip(self, cone, jacobian, nbox, shared_bytes=None, condim=3, tail_copies=None):
+  def test_megakernel_onchip(self, cone, jacobian, nbox, shared_bytes=None, condim=3):
     """The solve of a world in one block gives the same solve as the launch per phase."""
     m, d = _megakernel_fixture(cone, jacobian, nbox, condim)
-    if tail_copies is not None:
-      self.enter_context(mock.patch.object(solver, "_ONCHIP_TAIL_COPIES", tail_copies))
     if shared_bytes is not None:
       self.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", shared_bytes))
       # (so few rows held would leave the model to the megakernel)
@@ -978,6 +975,40 @@ class SolverTest(parameterized.TestCase):
     clear = active & (np.abs(force) > 1e-3 * np.abs(force[active]).max())
     np.testing.assert_array_equal(s1[clear], s0[clear])
     return results
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
+  def test_megakernel_onchip_tail(self):
+    """A chain of 40 dofs in one warp: a spread tail, rows with more nonzeros than threads."""
+    spec = mujoco.MjSpec()
+    spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[10, 10, 0.1])
+    body = spec.worldbody.add_body(pos=[0, 0, 0.025])
+    body.add_freejoint()
+    for i in range(34):
+      body.add_geom(type=mujoco.mjtGeom.mjGEOM_CAPSULE, size=[0.03, 0], fromto=[0, 0, 0, 0.1, 0, 0])
+      body = body.add_body(pos=[0.1, 0, 0])
+      body.add_joint(axis=[0, i % 2, 1 - i % 2], range=[-30, 30])
+    body.add_geom(type=mujoco.mjtGeom.mjGEOM_CAPSULE, size=[0.03, 0], fromto=[0, 0, 0, 0.1, 0, 0])
+    # (converged: at the default tolerance rounding moves this chain's solution by 1e-3)
+    _, _, m, d = test_data.fixture(
+      xml=spec.to_xml(),
+      qvel_noise=0.05,
+      nworld=4,
+      nconmax=96,
+      njmax=384,
+      overrides=["opt.tolerance=1e-12", "opt.iterations=60", "opt.ls_iterations=60"],
+    )
+    # rows past the 32 held in shared memory pass through it
+    self.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", 4096))
+    self.enter_context(mock.patch.object(solver, "_ONCHIP_ROW_FACTOR", d.njmax))
+    d.qacc_warmstart.zero_()
+    mjw.forward(m, d)
+    self.assertTrue(m.is_sparse)
+    self.assertTrue(solver._megakernel_onchip(m, d))
+    self.assertEqual(solver._onchip_tail(m, d), 8)
+    nr = solver._onchip_rows(m, d)[0]
+    nnz = d.efc.J_rownnz.numpy()
+    self.assertTrue(any((nnz[w, nr : d.nefc.numpy()[w]] > 32).any() for w in range(d.nworld)))
+    self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d, tol=1e-3), tol=1e-3)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
   @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)

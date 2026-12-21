@@ -10529,14 +10529,12 @@ def _megakernel_onchip(m: types.Model, d: types.Data) -> bool:
   return d.njmax <= _ONCHIP_ROW_FACTOR * _onchip_rows(m, d)[1]
 
 
-def onchip_tail(nv: int) -> int:
-  """Dofs of a world past the 32 that one warp of the on-chip tier solves with them, or 0."""
-  return nv - 32 if 32 < nv <= 32 + _ONCHIP_TAIL_MAX else 0
-
-
 def _onchip_tail(m: types.Model, d: types.Data) -> int:
-  """onchip_tail of a world, or 0 if one warp holds too few rows for its row capacity and two do."""
-  tail = onchip_tail(m.nv)
+  """Dofs of a world past the 32 that one warp of the on-chip tier solves with them, or 0.
+
+  0 also where one warp holds too few rows for the world's row capacity: two warps hold more.
+  """
+  tail = m.nv - 32 if 32 < m.nv <= 32 + _ONCHIP_TAIL_MAX else 0
   if tail and d.njmax > _ONCHIP_ROW_FACTOR * onchip_row_budget(m.nv_pad, 32, d.njmax, False, tail)[1]:
     return 0
   return tail
@@ -10606,7 +10604,7 @@ def solve_megakernel_onchip(
   the group and rest.
   arch: the device's compute capability (wp.Device.arch), which the bound of a world's kernel
   of two warps depends on.
-  tail: a world's dofs past 32 that one warp solves with them (onchip_tail); tail_spread: their
+  tail: a world's dofs past 32 that one warp solves with them (_onchip_tail); tail_spread: their
   triangle of the Hessian is spread over the threads rather than in every thread.
   """
   if tail and groups:
@@ -11004,8 +11002,8 @@ def solve_megakernel_onchip(
     row0 = wp.static(NR) + wp.static(STAGE) * stage
     dst = STG + (stage % wp.static(NBUF)) * wp.static(STAGE * TSP)
     if wp.static(IS_SPARSE):
-      # a row has a nonzero per dof at most, so a thread has one entry of each row at most, and
-      # the loads for the rows of the group are in flight together
+      # a row has a nonzero per dof at most, so a thread has one entry of each row at most (but
+      # with a tail), and the loads for the rows of the group are in flight together
       nnz = vecsi(0)
       adr = vecsi(0)
       col = vecsi(-1)
@@ -11023,6 +11021,12 @@ def solve_megakernel_onchip(
       for c in range(wp.static(STAGE)):
         if col[c] >= 0:
           copy_async(sf, dst + c * wp.static(TSP) + col[c], efc_J_in, worldid, 0, adr[c])
+      if wp.static(TAIL):
+        # (one warp: a row can have more nonzeros than threads)
+        for c in range(wp.static(STAGE)):
+          for e in range(tid + wp.static(BLOCK), nnz[c], wp.static(BLOCK)):
+            more = efc_J_colind_in[worldid, 0, adr[c] - tid + e]
+            copy_async(sf, dst + c * wp.static(TSP) + more, efc_J_in, worldid, 0, adr[c] - tid + e)
       if wp.static(SLEEP):
         # (with the nonzeros on sleeping trees' dofs a row can have more entries than threads)
         for c in range(wp.static(STAGE)):
