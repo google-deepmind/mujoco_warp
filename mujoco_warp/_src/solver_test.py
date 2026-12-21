@@ -940,8 +940,14 @@ class SolverTest(parameterized.TestCase):
       self.assertLess(nr, nrv)
       self.assertLess(nrv, d.nefc.numpy().max())
     self.assertTrue(solver._megakernel_onchip(m, d))
-    self.assertEqual(solver.onchip_tail(m.nv), 4 if nbox == 6 else 0)
-    self.assertEqual(solver.onchip_block_dim(m.nv, solver.onchip_tail(m.nv)), 64 if nbox == 8 else 32)
+    tail = solver._onchip_tail(m, d)
+    self.assertEqual(tail, 4 if nbox == 6 else 0)
+    self.assertEqual(solver.onchip_block_dim(m.nv, tail), 32 if nbox == 3 or tail else 64)
+    if tail and shared_bytes is None:
+      # a row capacity that one warp's shared memory does not cover but two warps' does
+      wide = dataclasses.replace(d, njmax=400)
+      self.assertEqual(solver._onchip_tail(m, wide), 0)
+      self.assertTrue(solver._megakernel_onchip(m, wide))
     self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d))
     if cone == ConeType.ELLIPTIC:
       # contacts in the middle zone of their cone, which add rows to the Hessian: with the small

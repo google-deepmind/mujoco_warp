@@ -10534,6 +10534,14 @@ def onchip_tail(nv: int) -> int:
   return nv - 32 if 32 < nv <= 32 + _ONCHIP_TAIL_MAX else 0
 
 
+def _onchip_tail(m: types.Model, d: types.Data) -> int:
+  """onchip_tail of a world, or 0 if one warp holds too few rows for its row capacity and two do."""
+  tail = onchip_tail(m.nv)
+  if tail and d.njmax > _ONCHIP_ROW_FACTOR * onchip_row_budget(m.nv_pad, 32, d.njmax, False, tail)[1]:
+    return 0
+  return tail
+
+
 def onchip_block_dim(nv: int, tail: int = 0) -> int:
   """Threads of a block of the on-chip tier: a thread per dof in whole warps, or one with a tail."""
   return 32 if nv <= 32 or tail else 64
@@ -10546,7 +10554,7 @@ def _onchip_rows(m: types.Model, d: types.Data) -> tuple[int, int]:
   and linesearch terms) are read in every phase, its Jacobian row in two passes of an
   iteration: the values of more rows are held.
   """
-  tail = onchip_tail(m.nv)
+  tail = _onchip_tail(m, d)
   return onchip_row_budget(m.nv_pad, onchip_block_dim(m.nv, tail), d.njmax, m.opt.cone == types.ConeType.ELLIPTIC, tail)
 
 
@@ -12255,7 +12263,7 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
   """Solves every world in one launch of the on-chip tier."""
   nr_shared, nr_values = _onchip_rows(m, d)
   elliptic = m.opt.cone == types.ConeType.ELLIPTIC
-  tail = onchip_tail(m.nv)
+  tail = _onchip_tail(m, d)
   if ctx is not None:
     jaref, jv, quad = ctx.Jaref, ctx.jv, ctx.quad
   else:
