@@ -1039,7 +1039,7 @@ class IOTest(parameterized.TestCase):
 
     mjwarp.forward(m, d)
 
-    for world_id in range(nworld):
+    for world_id in range(-nworld, nworld):
       result = mujoco.MjData(mjm)
       mjwarp.get_data_into(result, mjm, d, world_id=world_id)
       self.assertEqual(result.ncon, mjds[world_id].ncon)
@@ -1060,6 +1060,10 @@ class IOTest(parameterized.TestCase):
         mjds[world_id].efc_pos[: mjds[world_id].nefc],
         f"efc_pos_world_{world_id}",
       )
+
+    for invalid in (-nworld - 1, nworld):
+      with self.assertRaises(IndexError):
+        mjwarp.get_data_into(result, mjm, d, world_id=invalid)
 
     if nworld == 2:
       self.assertNotEqual(mjds[0].ncon, mjds[1].ncon)

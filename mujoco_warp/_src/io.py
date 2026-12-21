@@ -4363,8 +4363,10 @@ def get_data_into(
     result: The data object containing the current state and output arrays (host).
     mjm: The model containing kinematic and dynamic information (host).
     d: The data object containing the current state and output arrays (device).
-    world_id: The id of the world to get the data from.
+    world_id: The id of the world to get the data from. Negative indices count from the end.
   """
+  # Match NumPy indexing when filtering the flat contact buffer by world ID.
+  world_id = range(d.nworld)[world_id]
   # nacon and nefc can overflow.  in that case, only pull up to the max contacts and constraints
   nacon = min(d.nacon.numpy()[0], d.naconmax)
   nefc_raw = min(d.nefc.numpy()[world_id], d.njmax)
