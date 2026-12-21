@@ -47,15 +47,17 @@ class Recording:
 
   Attributes:
     states: values to populate during the call
-    kernel_callbacks: map each required kernel to a callback for its first launch
+    kernel_callbacks: map each kernel to a callback for its first launch
     save_outputs: finish populating each value after the forward succeeds
     auxiliary_inputs: arrays read only to compute outputs outside the backward rule
+    optional_kernels: kernels that a conditional forward may skip
   """
 
   states: Sequence[object]
   kernel_callbacks: Callable[[Any], dict[wp.Kernel, Callable]] | None = None
   save_outputs: Callable[[Any], None] | None = None
   auxiliary_inputs: tuple[wp.array, ...] = ()
+  optional_kernels: tuple[wp.Kernel, ...] = ()
 
 
 class _ScratchTape(wp.Tape):
@@ -83,9 +85,12 @@ class _ScratchTape(wp.Tape):
         _call(None, save, bound)
 
   def save_outputs(self, name: str):
-    if self.callbacks:
-      raise RuntimeError(f"Missing expected kernel launch for '{name}'.")
-    if self.recording and self.recording.save_outputs:
+    if self.recording is None:
+      return
+    for kernel in self.callbacks:
+      if kernel not in self.recording.optional_kernels:
+        raise RuntimeError(f"Missing expected kernel launch for '{name}'.")
+    if self.recording.save_outputs:
       for state in self.recording.states:
         _call(None, self.recording.save_outputs, state)
 

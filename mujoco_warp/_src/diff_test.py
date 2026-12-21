@@ -352,21 +352,28 @@ class DiffApiTest(parameterized.TestCase):
     call = _register(update, in_fields=("qvel",), out_fields=(), **rule)
     self._assert_not_supported("accesses Data field 'qacc'", call, d)
 
-  def test_missing_saved_launch(self):
-    """A missing forward kernel leaves no partial rule on the tape."""
+  @parameterized.parameters(False, True)
+  def test_missing_saved_launch(self, with_optional):
+    """A required launch must occur even if another callback is optional."""
 
     def square(x, y, launch):
       if launch:
         wp.launch(_square_kernel, dim=x.shape, inputs=[x], outputs=[y])
 
     def record(tape, x, y, launch):
-      return diff.Recording((dict(x=x, y=y),), kernel_callbacks) if tape is not None else None
+      if tape is None:
+        return None
+      optional = (_scale_kernel,) if with_optional else ()
+      return diff.Recording((dict(x=x, y=y),), kernel_callbacks, optional_kernels=optional)
 
     def kernel_callbacks(state):
       def save(args):
         self.assertIs(args["x"], state["x"])
 
-      return {_square_kernel: save}
+      callbacks = {_square_kernel: save}
+      if with_optional:
+        callbacks[_scale_kernel] = self.fail
+      return callbacks
 
     def backward(state):
       x, y = state["x"], state["y"]
