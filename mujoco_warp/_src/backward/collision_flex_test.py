@@ -37,7 +37,7 @@ class FlexContactTest(parameterized.TestCase):
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
-        <option gravity="0 0 0" timestep=".001" ccd_tolerance="1e-10"/>
+        <option gravity="0 0 0" timestep=".001"/>
         <worldbody>
           <geom type="{geom}" size="{size}" pos=".01 .03 {z}" gap=".0025" condim="1"/>
           <flexcomp name="sheet" type="grid" count="2 2 1" dim="2" mass="1"
