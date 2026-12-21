@@ -32,6 +32,55 @@ from mujoco_warp._src.types import SolverContext
 class SolverTest(parameterized.TestCase):
   """Adjoint Hessian solves preserve padded and sparse layouts."""
 
+  @parameterized.product(nworld=(1, 2), cone=("pyramidal", "elliptic"))
+  def test_diagonal_mass_single_row(self, nworld, cone):
+    """One oblique contact couples two independent, differently weighted sliders."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option jacobian="sparse" cone="{cone}" gravity="0 0 0"/>
+        <default><geom condim="1"/></default>
+        <worldbody>
+          <body>
+            <joint type="slide" axis="1 0 0"/>
+            <geom size=".1" mass="1.4"/>
+          </body>
+          <body pos=".15 .116 0">
+            <joint type="slide" axis="0 1 0"/>
+            <geom size=".1" mass=".35"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=2,
+      njmax=8,
+    )
+    self.assertEqual(m.nC, m.nv)
+    d.qpos.assign(np.array([[0.0, 0.0], [-0.02, 0.05]], np.float32)[:nworld])
+    d.qvel.assign(np.array([[0.11, -0.03], [0.12, 0.06]], np.float32)[:nworld])
+    d.nefc.fill_(-1)
+    mjw.forward(m, d)
+    np.testing.assert_array_equal(d.nefc.numpy(), [1, 0][:nworld])
+    rhs = np.array([[0.3, -0.8], [-0.2, 0.7]], np.float32)[:nworld]
+    bc = io_bwd.create_context(m, d)
+    bc.lam.fill_(wp.inf)
+    solver_bwd.solve_backward(m, io_bwd.solver_data(d, bc), wp.array(rhs), bc)
+    actual = bc.lam.numpy()
+    for w in range(nworld):
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qpos[:], mjd.qvel[:] = d.qpos.numpy()[w], d.qvel.numpy()[w]
+      mujoco.mj_forward(mjm, mjd)
+      h = np.empty((m.nv, m.nv))
+      mujoco.mj_fullM(mjm, mjd, h)
+      if mjd.nefc:
+        row = np.zeros(m.nv)
+        row[mjd.efc_J_colind] = mjd.efc_J
+        h += mjd.efc_D[0] * np.outer(row, row)
+      np.testing.assert_allclose(actual[w], np.linalg.solve(h, rhs[w]), rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*actual))
+
   @parameterized.product(nworld=(1, 2), capacity=(0, 8), jacobian=("dense", "sparse"))
   def test_mass_and_contact(self, nworld, capacity, jacobian):
     """The same solve handles a free world and a world with a coupled contact row."""

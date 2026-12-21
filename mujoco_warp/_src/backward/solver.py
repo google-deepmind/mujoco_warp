@@ -777,6 +777,23 @@ def _solve_sparse(
       # Pad a partial chunk with zero curvature. A fixed contraction length
       # allows the compiler to unroll the forward upper-triangle update.
       wp.tile_scatter_masked(D, lane, weight, lane < wp.static(chunk))
+      if wp.static(nC == nv and nv <= lanes):
+        if nefc == 1:
+          # For diagonal M a single row is a rank-one update. Solve directly to
+          # avoid rounding the outer product and then factoring a dense Hessian.
+          tile_sync()
+          inv_mass, jac, seed = float(0.0), float(0.0), float(0.0)
+          if lane < wp.static(nv):
+            inv_mass = 1.0 / M_in[w, lane]
+            jac = J[0, lane]
+            seed = hessian_rhs[w, lane]
+          terms = (jac * inv_mass) * wp.vec2(seed, jac)
+          sums = wp.tile_sum(wp.tile(terms, preserve_type=True))[0]
+          curvature = D[0]
+          scale = sums[0] / (1.0 / curvature + sums[1]) if curvature > 0.0 else 0.0
+          if lane < wp.static(nv):
+            lam_out[w, lane] = inv_mass * (seed - jac * scale)
+          return
       if wp.static(assemble_jacobian):
         # A contact often moves just one branch. Skip the trailing all-zero
         # columns while preserving the forward helper's 4-by-2 block layout.
