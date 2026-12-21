@@ -606,6 +606,69 @@ class ForwardTest(parameterized.TestCase):
           mjw.step(m, d, out)
     self.assertEmpty(called)
 
+  @parameterized.product(feature=("tendon", "gravity"), rebind=(False, True))
+  def test_actuator_flags_after_warmup(self, feature, rebind):
+    """Starting a new recording must check the current actuator flags."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body gravcomp="1">
+            <joint name="slide" type="slide"/>
+            <geom size=".1" mass="1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="t" actuatorfrcrange="-.2 .2" actuatorfrclimited="false">
+            <joint joint="slide" coef="1"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <motor tendon="t"/>
+        </actuator>
+      </mujoco>
+      """,
+      nconmax=0,
+      njmax=0,
+    )
+    out = mjw.make_data(mjm, nconmax=0, njmax=0)
+    d.ctrl.fill_(0.9)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    tape.reset()
+    if feature == "gravity":
+      if rebind:
+        m.jnt_actgravcomp = wp.clone(m.jnt_actgravcomp)
+      flag = m.jnt_actgravcomp
+      reason = "jnt_actgravcomp"
+    else:
+      if rebind:
+        m.tendon_actfrclimited = wp.clone(m.tendon_actfrclimited)
+      flag = m.tendon_actfrclimited
+      reason = "aggregate tendon actuator force limits"
+    flag.fill_(1)
+    out.qvel.fill_(wp.inf)
+
+    def check_capture():
+      with wp.ScopedCapture(), tape:
+        with self.assertRaisesRegex(NotImplementedError, "before CUDA graph capture"):
+          mjw.step(m, d, out)
+      self.assertEmpty(tape.launches)
+
+    if rebind:
+      check_capture()
+    with tape, self.assertRaisesRegex(NotImplementedError, reason):
+      mjw.step(m, d, out)
+    self.assertEmpty(tape.launches)
+    check_capture()
+    np.testing.assert_array_equal(out.qvel.numpy(), wp.inf)
+    flag.zero_()
+    with tape:
+      mjw.step(m, d, out)
+    tape.zero()
+    tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
+    np.testing.assert_allclose(d.ctrl.grad.numpy(), mjm.opt.timestep, atol=1e-6)
+
   @parameterized.parameters("actuator_zero", "actuator_changed", "passive_changed")
   def test_gravcomp_support(self, case):
     """Actuator-routed gravcomp is rejected independently of mutable body parameters."""

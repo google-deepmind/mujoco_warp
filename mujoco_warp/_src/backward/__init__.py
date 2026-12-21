@@ -62,7 +62,6 @@ def register(namespace: dict[str, object]) -> None:
     out_fields=forward_bwd.STEP_OUT_FIELDS,
     optional_out_fields=(*geom_fields, "sensordata"),
     model_fields=forward_bwd.STEP_MODEL_FIELDS,
-    supported=forward_bwd.step_supported,
     record=forward_bwd.record_step,
   )
   # An untaped integrator replay refreshes the forward values saved for step.

@@ -551,15 +551,29 @@ def _unsupported_wraps(m: Model) -> tuple[str, ...]:
   return ()
 
 
+def _check_actuator_flags(m: Model):
+  if m.ntendon and np.any(m.tendon_actfrclimited.numpy()):
+    reason = "aggregate tendon actuator force limits"
+  elif np.any(m.jnt_actgravcomp.numpy()):
+    reason = "gravity compensation routed to an actuator (jnt_actgravcomp)"
+  else:
+    return
+  # A failed warm-up invalidates the previous capture check, even for an in-place edit.
+  _MODEL_CACHE.pop(id(m), None)
+  raise NotImplementedError(reason)
+
+
 def _model_info(m: Model) -> ModelInfo:
-  """Validate the compiled model once and cache its read-only indices."""
+  """Cache topology and the flag bindings validated before graph capture."""
   key = id(m)
   cached = _MODEL_CACHE.get(key)
-  if cached is not None and cached.m_ref() is m:
+  flags = m.jnt_actgravcomp, m.tendon_actfrclimited
+  if cached is not None and cached.m_ref() is m and cached.actuator_flags == flags:
     return cached
   if wp.get_device().is_capturing:
     raise NotImplementedError("run a taped step with this model before CUDA graph capture")
 
+  _check_actuator_flags(m)
   reasons = []
   actuator = None
   unsupported_parameters = set()
@@ -575,14 +589,10 @@ def _model_info(m: Model) -> ModelInfo:
     if m.ncap:
       reasons.append("capstan friction")
     reasons.extend(_unsupported_wraps(m))
-    if np.any(m.tendon_actfrclimited.numpy()):
-      reasons.append("aggregate tendon actuator force limits")
   if m.nplastic:
     reasons.append("plastic joint state")
   if m.has_fluid:
     reasons.append("fluid-capable models")
-  if np.any(m.jnt_actgravcomp.numpy() != 0):
-    reasons.append("gravity compensation routed to an actuator (jnt_actgravcomp)")
   if m.body_freeadr.size:
     dofadr = m.body_dofadr.numpy()[m.body_freeadr.numpy()]
     rowadr, rownnz, colind = m.M_rowadr.numpy(), m.M_rownnz.numpy(), m.M_colind.numpy()
@@ -644,7 +654,7 @@ def _model_info(m: Model) -> ModelInfo:
     m.njnt and jnt_type[0] == JointType.FREE and np.all(np.isin(jnt_type[1:], (JointType.HINGE, JointType.SLIDE)))
   )
   info = ModelInfo(
-    reference, frozenset(unsupported_parameters), actuator, body_dofmask, free_then_scalar, sensor_bwd.model_info(m)
+    reference, flags, frozenset(unsupported_parameters), actuator, body_dofmask, free_then_scalar, sensor_bwd.model_info(m)
   )
   info = smooth_bwd.rne_indices(m, info, jnt_type)
   _MODEL_CACHE[key] = info
@@ -707,13 +717,23 @@ def kinematics_supported(m: Model, d: Data) -> tuple[str, ...]:
   return _unsupported_wraps(m)
 
 
-def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:
-  """Reject features whose contribution to the residual is not yet differentiated."""
+def step_supported(m: Model, d: Data, d_out: Data | None = None, *, tape: wp.Tape | None = None) -> tuple[str, ...]:
+  """Check step support before recording.
+
+  Actuator routing and force-limit flags must stay fixed throughout a tape and
+  from CUDA graph warm-up through replay. Warm up again after changing them.
+  """
   if d_out is None or d_out is d:
     return ("pass a separate d_out for each recorded step",)
   try:
     _assert_step_supported(m)
+    cached = _MODEL_CACHE.get(id(m))
     info = _model_info(m)
+    if cached is info and not wp.get_device().is_capturing:
+      if tape is None or not any(
+        isinstance(step, SavedStep) and step.context.model_info is info for _, step in diff.recorded_states(tape)
+      ):
+        _check_actuator_flags(m)
     _check_parameter_layout(m, info)
     if d_out.sensordata.requires_grad:
       sensor_bwd.check_supported(m, info.sensors)
@@ -911,10 +931,9 @@ def record_step(tape: wp.Tape | None, m: Model, d: Data, d_out: Data | None = No
     if not steps:
       return None
   else:
-    if wp.get_device().is_capturing:
-      reasons = step_supported(m, d, d_out)
-      if reasons:
-        raise NotImplementedError(", ".join(reasons))
+    reasons = step_supported(m, d, d_out, tape=tape)
+    if reasons:
+      raise NotImplementedError(f"Differentiation of 'step' is not supported: {', '.join(reasons)}.")
     steps = (io_bwd.save_step_inputs(tape, m, d, d_out, _model_info(m), STEP_MODEL_FIELDS),)
   return _step_recording(m, steps, _save_step_outputs)
 

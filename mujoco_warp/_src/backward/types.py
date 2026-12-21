@@ -355,6 +355,7 @@ class ModelInfo:
 
   Attributes:
     m_ref: weak reference to the model that owns the indices
+    actuator_flags: gravity routing and tendon limit arrays checked before capture
     limitations: parameter gradients unavailable with this mass matrix layout
     actuator: servo id per joint, -1 if unactuated              (njnt,)
     body_dofmask: ancestor DOFs in descending column order      (nbody,)
@@ -371,6 +372,7 @@ class ModelInfo:
   """
 
   m_ref: weakref.ReferenceType[Model]
+  actuator_flags: tuple[wp.array, wp.array]
   limitations: frozenset[str]
   actuator: array("njnt", int) = None
   body_dofmask: array("nbody", wp.uint64) = None
