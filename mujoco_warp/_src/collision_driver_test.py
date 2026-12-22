@@ -2218,6 +2218,94 @@ class CollisionTest(parameterized.TestCase):
     np.testing.assert_allclose(d.contact.dist.numpy()[:nacon], expected_dist, atol=1e-5)
     np.testing.assert_allclose(d.contact.frame.numpy()[:nacon, 0, 2], 1.0, atol=1e-5)
 
+  @parameterized.named_parameters(
+    (
+      "edge_clipped",
+      '<body pos="-1.5 0.6 0.045" euler="0 90 0"><freejoint/><geom type="capsule" size="0.05 0.8"/></body>',
+      2,
+      -0.005,
+      1.0,
+    ),
+    (
+      "bottom_face",
+      '<body pos="-0.6 0.6 -0.145" euler="0 90 0"><freejoint/><geom type="capsule" size="0.05 0.2"/></body>',
+      2,
+      -0.005,
+      -1.0,
+    ),
+    (
+      "positive_margin",
+      '<body pos="-0.6 0.6 0.055" euler="0 90 0"><freejoint/><geom type="capsule" size="0.05 0.2" margin="0.02"/></body>',
+      2,
+      0.005,
+      1.0,
+    ),
+  )
+  def test_hfield_capsule_multicontact_cases(self, body_xml, expected_ncon, expected_dist, expected_nz):
+    """Tests hfield-capsule multicontact edge clipping, bottom face, and positive margin."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>
+          <hfield name="hf" nrow="2" ncol="2" size="2 2 0.1 0.1"/>
+        </asset>
+        <worldbody>
+          <geom name="terrain" type="hfield" hfield="hf"/>
+          {body_xml}
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    mjw.collision(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertEqual(nacon, expected_ncon)
+    np.testing.assert_allclose(d.contact.dist.numpy()[:nacon], expected_dist, atol=1e-5)
+    np.testing.assert_allclose(d.contact.frame.numpy()[:nacon, 0, 2], expected_nz, atol=1e-5)
+    # Clipped capsule contacts should stay within the hfield x bounds [-2, 2].
+    pos = d.contact.pos.numpy()[:nacon]
+    self.assertTrue(np.all(pos[:, 0] >= -2.0 - 1e-4))
+    self.assertTrue(np.all(pos[:, 0] <= 2.0 + 1e-4))
+    # Verify parity with MuJoCo C contact count and distance.
+    self.assertEqual(nacon, mjd.ncon)
+    np.testing.assert_allclose(np.sort(d.contact.dist.numpy()[:nacon]), np.sort(mjd.contact.dist[: mjd.ncon]), atol=1e-4)
+
+  def test_hfield_hit_buffer_overflow(self):
+    """Stage 1 heightfield hit-pool and per-pair raw-hit overflows set OverflowType.HFIELD."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <hfield name="hf" nrow="15" ncol="15" size="2 2 0.1 0.1"/>
+        </asset>
+        <worldbody>
+          <geom type="hfield" hfield="hf"/>
+          <body pos="0 0 0.08">
+            <freejoint/>
+            <geom type="box" size="1.5 1.5 0.1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    m.opt.warn_overflow = 0
+    # Shared hit-pool overflow (nhitmax=2).
+    with mock.patch.object(collision_convex, "_hfield_scratch_dims", lambda *_: (True, 2, True)):
+      d.overflow.fill_(0)
+      d.nacon.fill_(-1)
+      mjw.collision(m, d)
+    self.assertTrue(int(d.overflow.numpy()[0]) & int(types.OverflowType.HFIELD))
+    # Per-pair raw-hit cap overflow (> 256 prisms hit on 15x15 grid without overflowing shared pool).
+    d.overflow.fill_(0)
+    d.nacon.fill_(-1)
+    mjw.collision(m, d)
+    self.assertTrue(int(d.overflow.numpy()[0]) & int(types.OverflowType.HFIELD))
+
   def test_hfield_tilted_multicontact(self):
     """Tests multicontact for a box resting on a tilted hfield prism."""
     mjm, mjd, m, d = test_data.fixture(
