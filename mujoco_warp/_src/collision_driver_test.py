@@ -326,6 +326,17 @@ class CollisionTest(parameterized.TestCase):
           </worldbody>
         </mujoco>
       """,
+    "box_plane_deep": """
+        <mujoco>
+          <worldbody>
+            <geom size="40 40 40" type="plane"/>
+            <body pos="0 0 -0.05" euler="30 0 0">
+              <freejoint/>
+              <geom size="0.1 0.1 0.1" type="box"/>
+            </body>
+          </worldbody>
+        </mujoco>
+      """,
     "box_box_vf": """
         <mujoco>
           <worldbody>
