@@ -980,6 +980,67 @@ class CollisionTest(parameterized.TestCase):
     for expected, actual in zip(*contact):
       np.testing.assert_array_equal(actual, expected)
 
+  def test_hfield_scratch_row_per_thread(self):
+    """Heightfield scan/resolve threads reusing scratch rows match one row per candidate."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <hfield name="hf" nrow="3" ncol="3" size="2 2 0.2 0.1"
+                  elevation="0 0.2 0 0.2 0.5 0.2 0 0.2 0"/>
+        </asset>
+        <worldbody>
+          <geom type="hfield" hfield="hf"/>
+          <replicate count="4" offset="0.35 0 0">
+            <body pos="-0.5 0 0.12">
+              <freejoint/>
+              <geom type="box" size="0.12 0.12 0.12"/>
+            </body>
+          </replicate>
+          <replicate count="2" offset="0.5 0 0">
+            <body pos="-0.2 0.5 0.08">
+              <freejoint/>
+              <geom type="capsule" size="0.06 0.15" euler="0 90 0"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=4,
+      nconmax=64,
+    )
+
+    qpos = d.qpos.numpy()
+    qpos[:, 2::7] -= np.linspace(0.0, 0.04, d.nworld)[:, None]
+    d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+
+    # On CUDA, _ccd_scratch_rows caps heightfield scratch rows by grid width, not naccdmax.
+    d_cuda = mock.MagicMock(ncollision=mock.MagicMock(device=mock.MagicMock(is_cpu=False, sm_count=1)), naccdmax=1_000_000)
+    self.assertLess(collision_convex._ccd_scratch_rows(m, d_cuda), d_cuda.naccdmax)
+
+    contact = []
+    for thread_rows in (False, True):
+      with mock.patch.object(collision_convex, "_ccd_scratch_rows", lambda m_, d_: 2 if thread_rows else d_.naccdmax):
+        d.contact.pos.fill_(wp.inf)
+        d.contact.dist.fill_(wp.inf)
+        d.contact.geom.fill_(-1)
+        d.contact.worldid.fill_(-1)
+        mjw.collision(m, d)
+      nacon = int(d.nacon.numpy()[0])
+      worldid = d.contact.worldid.numpy()[:nacon]
+      geom = d.contact.geom.numpy()[:nacon]
+      pos = d.contact.pos.numpy()[:nacon]
+      dist = d.contact.dist.numpy()[:nacon]
+      order = np.lexsort((dist, *pos.T, geom[:, 1], geom[:, 0], worldid))
+      contact.append((worldid[order], geom[order], pos[order], dist[order]))
+
+    hf_mask = contact[0][1][:, 0] == 0
+    self.assertGreater(int(np.sum(hf_mask)), 24)
+    self.assertLess(contact[0][3][hf_mask].min(), 0.0)
+    for expected, actual in zip(*contact):
+      np.testing.assert_array_equal(actual, expected)
+
   def test_native_ccd_disable_does_not_mutate_global_table(self):
     initial_type = MJ_COLLISION_TABLE[(GeomType.BOX, GeomType.BOX)]
     self.assertEqual(initial_type, CollisionType.CONVEX)
