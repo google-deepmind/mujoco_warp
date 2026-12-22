@@ -32,6 +32,7 @@ from mujoco_warp._src import solver
 from mujoco_warp._src import sort
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
+from mujoco_warp._src.collision_core import reduce_max_nccd
 from mujoco_warp._src.support import mat33_to_quat_polar
 from mujoco_warp._src.support import next_act
 from mujoco_warp._src.support import xfrc_accumulate
@@ -3045,6 +3046,11 @@ def rungekutta4(m: Model, d: Data):
   # stage velocities with the RKMK correction (rates of the rotation vectors of ball and
   # free joints); the first stage has a zero rotation vector, so it needs no correction
   qvel_stage = wp.clone(d.qvel)
+  # track peak CCD count across all RK4 stages when collision detection is active
+  track_nccd = bool(
+    m.opt.run_collision_detection and d.naconmax > 0 and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT))
+  )
+  nccd_max = wp.clone(d.nccd) if track_nccd else None
 
   _rk_accumulate(m, d, B[0], qvel_stage, qvel_rk, qacc_rk, act_dot_rk)
 
@@ -3053,6 +3059,11 @@ def rungekutta4(m: Model, d: Data):
     _rk_perturb_state(m, d, a, qpos_t0, qvel_t0, qvel_stage, act_t0, time_t0, check_badqacc=(i == 0))
     # sensors keep their values from the start of the step, as in mj_RungeKutta
     _forward(m, d, skip_sensor=True)
+    if nccd_max is not None:
+      if i < 2:
+        wp.launch(reduce_max_nccd, dim=1, inputs=[d.nccd], outputs=[nccd_max])
+      else:
+        wp.launch(reduce_max_nccd, dim=1, inputs=[nccd_max], outputs=[d.nccd])
     wp.launch(
       _rk_correct_velocity,
       dim=(d.nworld, m.njnt),
@@ -3991,6 +4002,8 @@ def fwd_position_rows(m: Model, d: Data, factorize: bool, island_rows: bool):
         sort.contacts(d)
     else:
       collision_driver.collision(m, d)
+  else:
+    d.nccd.zero_()
 
   if sleep_enabled:
     if m.neq > 0:
