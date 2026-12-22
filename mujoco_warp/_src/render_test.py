@@ -2407,14 +2407,18 @@ class RenderTest(parameterized.TestCase):
     self.assertLess(depth[1, py, px], 0.0)
     _assert_eq(depth[1, py, px], hit * np.cos(theta_px), "depth")
 
-  def test_lens_distortion_pixels_without_ray(self):
+  @parameterized.named_parameters(
+    ("fisheye", 'projection="fisheye"', (-0.5, 0.0)),
+    ("perspective", 'distortion="-0.1"', (-0.5, 0.08)),
+  )
+  def test_lens_distortion_pixels_without_ray(self, cam_attr: str, k1_k2: tuple[float, float]):
     """Pixels that see no ray are black, with per-world lens distortion coefficients."""
     nworld = 2
     mjm, mjd, m, d = test_data.fixture(
-      xml="""
+      xml=f"""
       <mujoco>
         <worldbody>
-          <camera xyaxes="1 0 0 0 0 1" fovy="90" projection="fisheye"/>
+          <camera xyaxes="1 0 0 0 0 1" fovy="90" {cam_attr}/>
           <geom name="wall" type="plane" size="10 10 0.1" pos="0 1 0" zaxis="0 -1 0" rgba="1 0 0 1"/>
         </worldbody>
       </mujoco>
@@ -2423,13 +2427,16 @@ class RenderTest(parameterized.TestCase):
       batch_sizes={"cam_distortion": nworld},
     )
 
-    # world 0: the distorted radius is the angle theta, and every pixel sees the wall
-    # world 1: the distorted radius theta - 0.5 * theta^3 peaks at theta = sqrt(2 / 3),
-    # where the image folds over itself: pixels at a larger radius see no ray
-    coef = m.cam_distortion.numpy()
-    coef[1, 0, 0] = -0.5
+    # World 0: zero distortion (every pixel sees the wall).
+    # World 1: barrel distortion that folds over past its first peak.
+    coef = np.zeros_like(m.cam_distortion.numpy())
+    k1, k2 = k1_k2
+    coef[1, 0, 0] = k1
+    coef[1, 0, 1] = k2
     m.cam_distortion.assign(coef)
-    radius_max = np.sqrt(2.0 / 3.0) * (2.0 / 3.0)
+    grid = np.linspace(0.0, 2.0, 100001)
+    rd_grid = grid * (1.0 + k1 * grid**2 + k2 * grid**4)
+    radius_max = rd_grid[np.nonzero(np.diff(rd_grid) <= 0.0)[0][0]]
 
     width, height = 16, 16
     rc = mjw.create_render_context(
@@ -2525,19 +2532,22 @@ class RenderTest(parameterized.TestCase):
     np.testing.assert_array_equal(seg[py, px], [off_axis_id, int(mjw.ObjType.GEOM)])
     self.assertGreater(depth[py, px], 0.0)
 
-  @parameterized.named_parameters(("precomputed_rays", True), ("dynamic_rays", False))
-  def test_lens_distortion_supersampling_no_ray_mixed_rgb(self, use_precomputed_rays: bool):
-    """Supersampling no-ray pixels in a non-RGB fisheye camera does not overwrite RGB output."""
+  @parameterized.product(
+    cam_attr=['projection="fisheye" distortion="-0.5"', 'distortion="-0.5"'],
+    use_precomputed_rays=[True, False],
+  )
+  def test_lens_distortion_supersampling_no_ray_mixed_rgb(self, cam_attr: str, use_precomputed_rays: bool):
+    """Supersampling no-ray pixels in a non-RGB distorted camera does not overwrite RGB output."""
     mjm, _, m, d = test_data.fixture(
-      xml="""
+      xml=f"""
       <mujoco>
         <visual>
           <headlight ambient="1 1 1" diffuse="0 0 0" specular="0 0 0"/>
         </visual>
         <worldbody>
           <camera name="rgb_cam" xyaxes="1 0 0 0 0 1" fovy="90"/>
-          <camera name="depth_fisheye" xyaxes="1 0 0 0 0 1" fovy="90" projection="fisheye" distortion="-0.5 0 0 0"/>
-          <camera name="rgb_fisheye" xyaxes="1 0 0 0 0 1" fovy="90" projection="fisheye" distortion="-0.5 0 0 0"/>
+          <camera name="depth_dist" xyaxes="1 0 0 0 0 1" fovy="90" {cam_attr}/>
+          <camera name="rgb_dist" xyaxes="1 0 0 0 0 1" fovy="90" {cam_attr}/>
           <geom name="wall" type="plane" size="10 10 0.1" pos="0 1 0" zaxis="0 -1 0" rgba="1 0 0 1"/>
         </worldbody>
       </mujoco>
@@ -2634,6 +2644,112 @@ class RenderTest(parameterized.TestCase):
     px_behind = int(width * (theta_behind / half_width + 1.0) / 2.0)
     np.testing.assert_array_equal(seg[py, px_behind], [behind_id, int(mjw.ObjType.GEOM)])
     self.assertLess(depth[py, px_behind], 0.0)
+
+  @parameterized.named_parameters(("precomputed_rays", True), ("dynamic_rays", False))
+  def test_perspective_distortion_explicit_intrinsics(self, use_precomputed_rays: bool):
+    """Distorted perspective camera honors intrinsics, OpenCV radtan, and zfar clipping."""
+    width, height = 65, 49
+    fx_px, fy_px = 36.0, 32.0
+    cx_px, cy_px = 5.0, -3.0
+    k1, k2, p1, p2, k3, k4, k5, k6 = -0.25, 0.06, 0.03, -0.02, -0.01, 0.2, -0.04, 0.01
+    dist, size = 2.0, 0.08
+    # Camera looks along +y with +x right and +z up; place targets on-axis, off-axis, and past zfar.
+    targets = {
+      "axis": (0.0, dist, 0.0),
+      "upper_right": (0.9, dist, 0.7),
+      "lower_left": (-0.8, dist, -0.6),
+    }
+    geom_xml = "\n".join(
+      f'          <geom name="{name}" size="{size}" pos="{pos[0]} {pos[1]} {pos[2]}"/>' for name, pos in targets.items()
+    )
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <statistic extent="1"/>
+        <visual>
+          <map zfar="2.5"/>
+        </visual>
+        <worldbody>
+          <camera name="radtan" xyaxes="1 0 0 0 0 1"
+                  resolution="{width} {height}" sensorsize="0.0065 0.0049"
+                  focalpixel="{fx_px} {fy_px}" principalpixel="{cx_px} {cy_px}"
+                  distortion="{k1} {k2} {p1} {p2} {k3} {k4} {k5} {k6}"/>
+{geom_xml}
+          <geom name="far_clipped" size="0.2" pos="-0.6 3.5 0.5"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=(width, height),
+      render_rgb=False,
+      render_depth=True,
+      render_seg=True,
+      use_precomputed_rays=use_precomputed_rays,
+    )
+    mjw.render(m, d, rc)
+    seg = rc.seg_data.numpy()[0].reshape(height, width, 2)
+    depth = rc.depth_data.numpy()[0].reshape(height, width)
+
+    def project_radtan(tx, ty, tz):
+      xu, yu = tx / ty, -tz / ty
+      r2 = xu * xu + yu * yu
+      s = (1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))) / (1.0 + r2 * (k4 + r2 * (k5 + r2 * k6)))
+      xd_cv = s * xu + 2.0 * p1 * xu * yu + p2 * (r2 + 2.0 * xu * xu)
+      yd_cv = s * yu + p1 * (r2 + 2.0 * yu * yu) + 2.0 * p2 * xu * yu
+      return int(0.5 * width - cx_px + fx_px * xd_cv), int(0.5 * height - cy_px + fy_px * yd_cv)
+
+    for name, pos in targets.items():
+      px, py = project_radtan(*pos)
+      geom_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, name)
+      np.testing.assert_array_equal(seg[py, px], [geom_id, int(mjw.ObjType.GEOM)], err_msg=name)
+      self.assertGreater(depth[py, px], 0.0)
+
+    # On-axis sphere depth equals dist - size; sphere past zfar is clipped.
+    px0, py0 = project_radtan(0.0, dist, 0.0)
+    _assert_eq(depth[py0, px0], dist - size, "axis depth")
+    px_far, py_far = project_radtan(-0.6, 3.5, 0.5)
+    np.testing.assert_array_equal(seg[py_far, px_far], [-1, -1])
+    self.assertEqual(depth[py_far, px_far], 0.0)
+
+  def test_perspective_distortion_mixed_cameras_and_batched_guard(self):
+    """Mixed fisheye/radtan/orthographic dynamic rendering works and unflagged batching raises."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <camera name="fisheye" xyaxes="1 0 0 0 0 1" fovy="90" projection="fisheye"/>
+          <camera name="radtan" xyaxes="1 0 0 0 0 1" fovy="90" distortion="-0.2 0.05"/>
+          <camera name="ortho" xyaxes="1 0 0 0 0 1" fovy="2" projection="orthographic"/>
+          <geom name="wall" type="plane" size="10 10 0.1" pos="0 1 0" zaxis="0 -1 0"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    rc = mjw.create_render_context(mjm, cam_res=(8, 8), render_rgb=False, render_depth=True, use_precomputed_rays=False)
+    mjw.render(m, d, rc)
+    depth = rc.depth_data.numpy()[0].reshape(3, 8, 8)
+    _assert_eq(depth, 1.0, "mixed camera wall depth")
+
+    # Randomizing cam_distortion without initial distortion on a perspective-only context raises.
+    mjm_pinhole, _, m_batch, d_batch = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <camera xyaxes="1 0 0 0 0 1"/>
+          <geom size="0.1" pos="0 1 0"/>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+      batch_sizes={"cam_distortion": 2},
+    )
+    rc_pinhole = mjw.create_render_context(
+      mjm_pinhole, nworld=2, cam_res=(8, 8), render_rgb=False, render_depth=True, use_precomputed_rays=False
+    )
+    with self.assertRaisesRegex(ValueError, "Batched cam_distortion"):
+      mjw.render(m_batch, d_batch, rc_pinhole)
 
   @parameterized.parameters(1, 2)
   def test_batched_cam_sensorsize(self, nworld: int):

@@ -3226,22 +3226,14 @@ class IOTest(parameterized.TestCase):
       mjwarp.put_model(mjm)
 
   @parameterized.parameters(
-    ('<worldbody><camera name="c" projection="perspective" distortion="0.1"/></worldbody>', False),
-    (
-      '<worldbody><camera name="c" resolution="4 4"/></worldbody><sensor><rangefinder camera="c"/></sensor>',
-      True,
-    ),
-    (
-      '<worldbody><camera name="c" resolution="4 4"/><site name="s"/></worldbody><sensor><camprojection site="s" camera="c"/></sensor>',
-      True,
-    ),
+    '<worldbody><camera name="c" resolution="4 4"/></worldbody><sensor><rangefinder camera="c"/></sensor>',
+    '<worldbody><camera name="c" resolution="4 4"/><site name="s"/></worldbody><sensor><camprojection site="s" camera="c"/></sensor>',
   )
-  def test_camera_lens_distortion_error(self, body_xml, set_fisheye):
-    """Verify unsupported perspective distortion or fisheye sensors raise NotImplementedError."""
+  def test_camera_lens_distortion_error(self, body_xml):
+    """Verify unsupported fisheye camera sensors raise NotImplementedError."""
     xml = f"<mujoco>{body_xml}</mujoco>"
     mjm = mujoco.MjModel.from_xml_string(xml)
-    if set_fisheye:
-      mjm.cam_projection[0] = mujoco.mjtProjection.mjPROJ_FISHEYE
+    mjm.cam_projection[0] = mujoco.mjtProjection.mjPROJ_FISHEYE
     with self.assertRaises(NotImplementedError):
       mjwarp.put_model(mjm)
 

@@ -297,7 +297,7 @@ class ProjectionType(enum.IntEnum):
   """Type of camera projection.
 
   Attributes:
-    PERSPECTIVE: perspective projection
+    PERSPECTIVE: perspective projection, optional radtan coefficients: k1 k2 p1 p2 k3 k4 k5 k6
     ORTHOGRAPHIC: orthographic projection
     FISHEYE: fisheye (Kannala-Brandt) projection, coefficients: k1 k2 k3 k4
   """
@@ -3585,9 +3585,15 @@ class RenderContext:
     has_orthographic_camera: True iff any actively rendering camera uses
       orthographic projection. When False, the kernel skips the ray origin
       offset since it is always zero for perspective-only scenes.
+    has_fisheye_camera: True iff any actively rendering camera uses fisheye
+      projection. When False, the kernel skips fisheye ray generation and
+      near/far clipping branches.
+    has_perspective_distortion: True iff any actively rendering perspective
+      camera has non-zero lens distortion coefficients. When False, the kernel
+      skips Brown-Conrady ray generation.
     has_lens_distortion: True iff any actively rendering camera has a lens
-      distortion model. When False, the kernel skips the check for pixels
-      that see no ray.
+      distortion model (fisheye or distorted perspective). When False, the
+      kernel skips the check for pixels that see no ray.
     enable_vertex_normals: when True, shade meshes from their authored vertex
       normals, matching mjr_uploadMesh; when False, use the face normal.
     enable_specular: when True, evaluate the Phong specular highlight per
@@ -3697,6 +3703,8 @@ class RenderContext:
   light_attenuation_is_default: bool
   has_spot_lights: bool
   has_orthographic_camera: bool
+  has_fisheye_camera: bool
+  has_perspective_distortion: bool
   has_lens_distortion: bool
   splat_position: array("*", wp.vec3)
   splat_rotation: array("*", wp.quat)
