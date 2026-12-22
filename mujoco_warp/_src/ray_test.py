@@ -956,6 +956,75 @@ class RayTest(parameterized.TestCase):
       np.testing.assert_array_equal(geomid_mo[1, : nray // 2], -99)
       np.testing.assert_array_equal(normal_mo[1, : nray // 2], 9.0)
 
+  @parameterized.parameters((1, False), (2, False), (2, True))
+  def test_rays_optix_static_scene(self, nworld, moving):
+    """Tests that OptiX refits a scene of only static geoms only when they may have changed."""
+    mocap = '<body mocap="true" pos="-1 0 .5"><geom type="sphere" size=".2"/></body>' if moving else ""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>
+          <mesh name="cube" vertex="-.2 -.2 0  .2 -.2 0  -.2 .2 0  .2 .2 0  -.2 -.2 .2  .2 -.2 .2  -.2 .2 .2  .2 .2 .2"/>
+        </asset>
+        <worldbody>
+          <geom type="box" size="2 2 .1" pos="0 0 -.1"/>
+          <body pos="1 0 0">
+            <geom type="mesh" mesh="cube"/>
+          </body>
+          {mocap}
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    rc = mjw.create_render_context(mjm, nworld=nworld, backend="optix")
+    if rc.backend != "optix":
+      self.skipTest("OptiX is unavailable")
+    rc_warp = mjw.create_render_context(mjm, nworld=nworld)
+    self.assertEqual(rc.optix.all_static, not moving)
+
+    # vertical rays between the geom edges
+    x, y = np.meshgrid(np.linspace(-1.55, 1.55, 32), np.linspace(-1.55, 1.55, 32))
+    pnt_np = np.stack([x.ravel(), y.ravel(), np.full(x.size, 3.0)], axis=-1)
+    pnt = wp.array(np.tile(pnt_np, (nworld, 1, 1)), dtype=wp.vec3)
+    vec = wp.array(np.tile([0.0, 0.0, -1.0], (nworld, x.size, 1)), dtype=wp.vec3)
+    bodyexclude = wp.full(x.size, -1, dtype=int)
+
+    def cast(ctx):
+      mjw.refit_bvh(m, d, ctx)
+      dist = wp.empty((nworld, x.size), dtype=float)
+      geomid = wp.empty((nworld, x.size), dtype=int)
+      normal = wp.empty((nworld, x.size), dtype=wp.vec3)
+      mjw.rays(m, d, pnt, vec, vec6(-1, -1, -1, -1, -1, -1), True, bodyexclude, dist, geomid, normal, rc=ctx)
+      return dist.numpy(), geomid.numpy()
+
+    def assert_matches_warp():
+      (dist, geomid), (dist_warp, geomid_warp) = cast(rc), cast(rc_warp)
+      _assert_eq(geomid, geomid_warp, "geomid")
+      np.testing.assert_allclose(dist, dist_warp, rtol=1e-4, atol=1e-4)
+      return dist
+
+    assert_matches_warp()
+
+    # kinematics never moves static geoms, so a pose written to Data is only seen once marked
+    # dirty, unless moving geoms make every refit rewrite the scene
+    geom_xpos = d.geom_xpos.numpy()
+    geom_xpos[:, 1, 0] += 0.4
+    d.geom_xpos.assign(geom_xpos)
+    if not moving:
+      (_, geomid), (_, geomid_warp) = cast(rc), cast(rc_warp)
+      self.assertFalse(np.array_equal(geomid, geomid_warp))
+      rc.optix.static_dirty = True
+    assert_matches_warp()
+
+    # every refit rewrites the scene while a model field of static geoms varies per world
+    if nworld == 2:
+      m.geom_size = wp.array(np.tile(m.geom_size.numpy(), (nworld, 1, 1)), dtype=wp.vec3)
+      geom_xpos[:, 1, 1] += [-0.5, 0.3]
+      d.geom_xpos.assign(geom_xpos)
+      dist = assert_matches_warp()
+      self.assertFalse(np.array_equal(dist[0], dist[1]))
+
   def test_ray_module_is_unique(self):
     """Ensure _ray does not share a module with _ray_bvh."""
     self.assertNotEqual(mjw._src.ray._ray.module, mjw._src.ray._ray_bvh.module)

@@ -3476,6 +3476,11 @@ class OptixScene:
     flexes: (flex id, surface points, vertex and side of each point) of each 2D and 3D flex
     flex_accels: acceleration structure over each flex's surface points in all worlds
     flexvert_norm: vertex normals the 2D flex surfaces are offset along (nworld, nflexvert)
+    all_static: whether every enabled geom is static (not moved by kinematics) and there are
+                no flexes, so refit_bvh can skip the scene
+    static_dirty: whether refit_bvh refits a scene of only static geoms; set it after writing
+                  their poses in Data, or changing their model fields without a per-world
+                  batch dimension
     pipeline: render pipeline (warp_optix.Pipeline), compiled with the render context
     ray_pipeline: ray pipeline (warp_optix.Pipeline) for rays(), compiled on first use
   """
@@ -3492,6 +3497,8 @@ class OptixScene:
   flexes: tuple = ()
   flex_accels: tuple = ()
   flexvert_norm: Optional[wp.array2d] = None
+  all_static: bool = False
+  static_dirty: bool = True
   pipeline: object = None
   ray_pipeline: object = None
 
