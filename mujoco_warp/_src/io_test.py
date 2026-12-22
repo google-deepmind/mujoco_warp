@@ -2289,6 +2289,42 @@ class IOTest(parameterized.TestCase):
     if m.oct_aabb.size > 0:
       self.assertEqual(m.oct_aabb.shape[1], 2)
 
+  @parameterized.parameters(
+    ('<config key="radius1" value="0.35"/><config key="radius2" value="0.15"/>', [0.35, 0.15], None),
+    ('<config key="radius2" value="0.15"/>', [0.0, 0.15], r"'torus' does not set the attributes at positions \[0\]"),
+    ('<config key="radius1" value="0.35"/>', [0.35, 0.0], r"'torus' does not set the attributes at positions \[1\]"),
+  )
+  def test_unset_plugin_attribute(self, config, expected, message):
+    """Tests that plugin attributes keep their position when others are not set."""
+    with warnings.catch_warnings(record=True) as caught:
+      warnings.simplefilter("always")
+      _, _, m, _ = test_data.fixture(
+        xml=f"""
+        <mujoco>
+          <extension>
+            <plugin plugin="mujoco.sdf.torus">
+              <instance name="torus">{config}</instance>
+            </plugin>
+          </extension>
+          <asset>
+            <mesh name="torus"><plugin instance="torus"/></mesh>
+          </asset>
+          <worldbody>
+            <body>
+              <freejoint/>
+              <geom type="sdf" mesh="torus"><plugin instance="torus"/></geom>
+            </body>
+          </worldbody>
+        </mujoco>
+        """
+      )
+
+    np.testing.assert_allclose(m.plugin_attr.numpy()[0, :2], expected)
+    messages = [str(w.message) for w in caught if "does not set the attributes" in str(w.message)]
+    self.assertLen(messages, 0 if message is None else 1)
+    if message is not None:
+      self.assertRegex(messages[0], message)
+
   def test_plugin(self):
     with self.assertRaises(NotImplementedError):
       test_data.fixture(
