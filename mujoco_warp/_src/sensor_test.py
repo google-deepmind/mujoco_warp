@@ -1481,6 +1481,146 @@ class SensorTest(parameterized.TestCase):
     # MuJoCo: -0.141 mm; _assert_eq's 5e-4 tolerance would pass the separated reading
     np.testing.assert_allclose(d.sensordata.numpy()[0], mjd.sensordata, atol=1e-7)
 
+  @parameterized.parameters("sphere", "capsule", "ellipsoid", "cylinder", "box")
+  def test_sensor_collision_site(self, site_type):
+    """Tests collision sensors (distance, normal, fromto) with site endpoints."""
+    _MJCF = f"""
+      <mujoco>
+        <asset>
+          <mesh name="tetra" vertex="0 0 0  0.2 0 0  0 0.2 0  0 0 0.2"/>
+        </asset>
+        <worldbody>
+          <geom name="plane" type="plane" size="10 10 .01" euler="2 2 2"/>
+          <geom name="g_box" type="box" pos="1 0 1" size=".1 .12 .08" euler="10 20 30"/>
+          <geom name="g_mesh" type="mesh" mesh="tetra" pos="0 1.2 1"/>
+          <body name="empty_body" pos="0 0 5"/>
+          <body name="b1" pos="0 0 1">
+            <geom name="bg0" type="sphere" pos="0 -.5 0" size=".1"/>
+            <geom name="bg1" type="capsule" pos="0 .5 0" size=".08 .12" euler="15 0 0"/>
+            <site name="s0" type="{site_type}" pos="0 0 0" size=".1 .12 .09" euler="5 10 15"/>
+            <site name="s1" type="box" pos=".6 0 0" size=".1 .08 .11" euler="-10 5 20"/>
+            <site name="s_pen" type="{site_type}" pos=".95 0 0" size=".1 .1 .1"/>
+            <site name="s_pen2" type="box" pos=".98 .02 0" size=".1 .08 .1" euler="15 -10 5"/>
+            <site name="s_low" type="{site_type}" pos="0 0 -.96" size=".1 .1 .1" euler="10 15 0"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <!-- site-geom separated and penetrating -->
+          <distance site1="s0" geom2="g_box" cutoff="5"/>
+          <normal site1="s0" geom2="g_box" cutoff="5"/>
+          <fromto site1="s0" geom2="g_box" cutoff="5"/>
+          <distance geom1="g_box" site2="s0" cutoff="5"/>
+          <normal geom1="g_box" site2="s0" cutoff="5"/>
+          <fromto geom1="g_box" site2="s0" cutoff="5"/>
+          <distance site1="s_pen" geom2="g_box" cutoff="5"/>
+          <normal site1="s_pen" geom2="g_box" cutoff="5"/>
+          <fromto site1="s_pen" geom2="g_box" cutoff="5"/>
+          <distance geom1="g_box" site2="s_pen" cutoff="5"/>
+          <normal geom1="g_box" site2="s_pen" cutoff="5"/>
+          <fromto geom1="g_box" site2="s_pen" cutoff="5"/>
+          <!-- site-site separated and penetrating -->
+          <distance site1="s0" site2="s1" cutoff="5"/>
+          <normal site1="s0" site2="s1" cutoff="5"/>
+          <fromto site1="s0" site2="s1" cutoff="5"/>
+          <distance site1="s_pen" site2="s_pen2" cutoff="5"/>
+          <normal site1="s_pen" site2="s_pen2" cutoff="5"/>
+          <fromto site1="s_pen" site2="s_pen2" cutoff="5"/>
+          <!-- site-plane separated and penetrating -->
+          <distance site1="s0" geom2="plane" cutoff="5"/>
+          <normal site1="s0" geom2="plane" cutoff="5"/>
+          <fromto site1="s0" geom2="plane" cutoff="5"/>
+          <distance geom1="plane" site2="s0" cutoff="5"/>
+          <normal geom1="plane" site2="s0" cutoff="5"/>
+          <fromto geom1="plane" site2="s0" cutoff="5"/>
+          <distance site1="s_low" geom2="plane" cutoff="5"/>
+          <normal site1="s_low" geom2="plane" cutoff="5"/>
+          <fromto site1="s_low" geom2="plane" cutoff="5"/>
+          <distance geom1="plane" site2="s_low" cutoff="5"/>
+          <normal geom1="plane" site2="s_low" cutoff="5"/>
+          <fromto geom1="plane" site2="s_low" cutoff="5"/>
+          <!-- site-mesh -->
+          <distance site1="s0" geom2="g_mesh" cutoff="5"/>
+          <normal site1="s0" geom2="g_mesh" cutoff="5"/>
+          <fromto site1="s0" geom2="g_mesh" cutoff="5"/>
+          <!-- site-body and empty body -->
+          <distance site1="s0" body2="b1" cutoff="5"/>
+          <normal site1="s0" body2="b1" cutoff="5"/>
+          <fromto site1="s0" body2="b1" cutoff="5"/>
+          <distance body1="b1" site2="s0" cutoff="5"/>
+          <normal body1="b1" site2="s0" cutoff="5"/>
+          <fromto body1="b1" site2="s0" cutoff="5"/>
+          <distance site1="s0" body2="empty_body" cutoff="5"/>
+          <normal site1="s0" body2="empty_body" cutoff="5"/>
+          <fromto site1="s0" body2="empty_body" cutoff="5"/>
+          <!-- cutoff -->
+          <distance site1="s0" geom2="g_box" cutoff="0.2"/>
+          <normal site1="s0" geom2="g_box" cutoff="0.2"/>
+          <fromto site1="s0" geom2="g_box" cutoff="0.2"/>
+          <distance site1="s_pen" geom2="g_box" cutoff="0"/>
+        </sensor>
+      </mujoco>
+      """
+
+    _, mjd, m, d = test_data.fixture(xml=_MJCF)
+
+    d.sensordata.fill_(wp.inf)
+    mjw.sensor_pos(m, d)
+    _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
+
+  @parameterized.parameters(1, 2)
+  def test_sensor_collision_site_contact_disabled(self, nworld):
+    """Site collision sensors work with DisableBit.CONTACT and multiple worlds."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <geom name="g0" type="sphere" pos="1 0 0" size=".1"/>
+          <body pos="0 0 0">
+            <freejoint/>
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <site name="s0" type="sphere" size=".2"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <distance site1="s0" geom2="g0" cutoff="5"/>
+          <normal site1="s0" geom2="g0" cutoff="5"/>
+          <fromto site1="s0" geom2="g0" cutoff="5"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      qpos[1, 0] = 0.85
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_forward(mjm, mjd1)
+      mjw.kinematics(m, d)
+      mjds.append(mjd1)
+
+    d.sensordata.fill_(wp.inf)
+    mjw.sensor_pos(m, d)
+    sensordata = d.sensordata.numpy()
+    for w in range(nworld):
+      _assert_eq(sensordata[w], mjds[w].sensordata, f"sensordata_w{w}")
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+
+    with wp.ScopedCapture() as capture:
+      mjw.sensor_pos(m, d)
+    d.sensordata.fill_(wp.inf)
+    wp.capture_launch(capture.graph)
+    sensordata_graph = d.sensordata.numpy()
+    for w in range(nworld):
+      _assert_eq(sensordata_graph[w], mjds[w].sensordata, f"sensordata_graph_w{w}")
+
   @parameterized.parameters(1, 2)
   def test_sensor_collision_sdf(self, nworld):
     """Collision sensors deterministically select the minimum-distance SDF contact."""

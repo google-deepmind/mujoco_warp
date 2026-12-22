@@ -24,9 +24,19 @@ from mujoco_warp._src import ray
 from mujoco_warp._src import smooth
 from mujoco_warp._src import sort
 from mujoco_warp._src import support
+from mujoco_warp._src.collision_core import Geom
+from mujoco_warp._src.collision_core import epa_horizon_size
+from mujoco_warp._src.collision_core import make_gjk_geom
+from mujoco_warp._src.collision_gjk import ccd
+from mujoco_warp._src.collision_primitive_core import plane_box
+from mujoco_warp._src.collision_primitive_core import plane_capsule
+from mujoco_warp._src.collision_primitive_core import plane_cylinder
+from mujoco_warp._src.collision_primitive_core import plane_ellipsoid
+from mujoco_warp._src.collision_primitive_core import plane_sphere
 from mujoco_warp._src.collision_sdf import get_sdf_params
 from mujoco_warp._src.collision_sdf import sdf
 from mujoco_warp._src.island import is_repeated_fixed_support_efc
+from mujoco_warp._src.types import MJ_MAX_EPAFACES
 from mujoco_warp._src.types import MJ_MAXCONPAIR
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
@@ -54,6 +64,7 @@ from mujoco_warp._src.types import vec5
 from mujoco_warp._src.types import vec6
 from mujoco_warp._src.types import vec8
 from mujoco_warp._src.types import vec8i
+from mujoco_warp._src.types import vec12
 from mujoco_warp._src.types import vec_pluginattr
 from mujoco_warp._src.util_misc import inside_geom
 from mujoco_warp._src.util_misc import poly_potential
@@ -1187,6 +1198,301 @@ def _sensor_collision(
   wp.atomic_min(sensor_collision_out, worldid, collisionid, key)  # kernel_analyzer: ignore[atomic]
 
 
+@wp.func
+def _make_site_geom(
+  # Model:
+  site_size: wp.array2d[wp.vec3],
+  # Data in:
+  site_xpos_in: wp.array2d[wp.vec3],
+  site_xquat_in: wp.array2d[wp.quat],
+  # In:
+  siteid: int,
+  worldid: int,
+) -> Geom:
+  geom = Geom()
+  geom.pos = site_xpos_in[worldid, siteid]
+  geom.rot = math.quat_to_mat(site_xquat_in[worldid, siteid])
+  geom.normal = geom.rot[:, 2]
+  geom.size = site_size[worldid % site_size.shape[0], siteid]
+  geom.margin = 0.0
+  geom.index = -1
+  return geom
+
+
+@wp.func
+def _plane_site_distance(
+  # In:
+  plane: Geom,
+  other: Geom,
+  other_type: int,
+) -> Tuple[float, wp.vec3, wp.vec3]:
+  """Returns (dist, pos, normal_from_plane_to_other) for a plane-site pair."""
+  if other_type == GeomType.SPHERE:
+    dist, pos = plane_sphere(plane.normal, plane.pos, other.pos, other.size[0])
+    return dist, pos, plane.normal
+  if other_type == GeomType.CAPSULE:
+    axis = other.rot[:, 2]
+    cap_dists, cap_pos, cap_frame = plane_capsule(plane.normal, plane.pos, other.pos, axis, other.size[0], other.size[1])
+    if cap_dists[1] < cap_dists[0]:
+      return cap_dists[1], cap_pos[1], cap_frame[0]
+    return cap_dists[0], cap_pos[0], cap_frame[0]
+  if other_type == GeomType.ELLIPSOID:
+    return plane_ellipsoid(plane.normal, plane.pos, other.pos, other.rot, other.size)
+  if other_type == GeomType.CYLINDER:
+    cyl_dists, cyl_pos, cyl_normal = plane_cylinder(plane.normal, plane.pos, other.pos, other.rot, other.size[0], other.size[1])
+    best_cyl_dist = cyl_dists[0]
+    best_cyl_pos = cyl_pos[0]
+    for i in range(1, 4):
+      if cyl_dists[i] < best_cyl_dist:
+        best_cyl_dist = cyl_dists[i]
+        best_cyl_pos = cyl_pos[i]
+    return best_cyl_dist, best_cyl_pos, cyl_normal
+  if other_type == GeomType.BOX:
+    box_dists, box_pos, box_normal = plane_box(plane.normal, plane.pos, other.pos, other.rot, other.size)
+    best_box_dist = box_dists[0]
+    best_box_pos = box_pos[0]
+    for i in range(1, 8):
+      if box_dists[i] < best_box_dist:
+        best_box_dist = box_dists[i]
+        best_box_pos = box_pos[i]
+    return best_box_dist, best_box_pos, box_normal
+  return MJ_MAXVAL, wp.vec3(0.0), wp.vec3(0.0)
+
+
+@wp.kernel
+def _sensor_site_collision(
+  # Model:
+  opt_ccd_tolerance: wp.array[float],
+  opt_ccd_iterations: int,
+  opt_warn_overflow: int,
+  body_geomnum: wp.array[int],
+  body_geomadr: wp.array[int],
+  geom_type: wp.array[int],
+  geom_dataid: wp.array2d[int],
+  geom_size: wp.array2d[wp.vec3],
+  site_type: wp.array[int],
+  site_size: wp.array2d[wp.vec3],
+  mesh_vertadr: wp.array[int],
+  mesh_vertnum: wp.array[int],
+  mesh_graphadr: wp.array[int],
+  mesh_hullvertadr: wp.array[int],
+  mesh_extrema: wp.array2d[int],
+  mesh_vert: wp.array[wp.vec3],
+  mesh_graph: wp.array[int],
+  mesh_hullblk: wp.array[wp.vec2i],
+  mesh_hulledge_vert: wp.array[vec12],
+  mesh_hulledge_id: wp.array[wp.vec4i],
+  mesh_polynum: wp.array[int],
+  mesh_polyadr: wp.array[int],
+  mesh_polynormal: wp.array[wp.vec3],
+  mesh_polyvertadr: wp.array[int],
+  mesh_polyvertnum: wp.array[int],
+  mesh_polyvert: wp.array[int],
+  mesh_polymapadr: wp.array[int],
+  mesh_polymapnum: wp.array[int],
+  mesh_polymap: wp.array[int],
+  sensor_type: wp.array[int],
+  sensor_datatype: wp.array[int],
+  sensor_objtype: wp.array[int],
+  sensor_objid: wp.array[int],
+  sensor_reftype: wp.array[int],
+  sensor_refid: wp.array[int],
+  sensor_cutoff: wp.array2d[float],
+  mesh_graphvert: wp.array[wp.vec3],
+  sensor_site_collision_adr: wp.array[int],
+  # Data in:
+  geom_xpos_in: wp.array2d[wp.vec3],
+  geom_xquat_in: wp.array2d[wp.quat],
+  site_xpos_in: wp.array2d[wp.vec3],
+  site_xquat_in: wp.array2d[wp.quat],
+  # In:
+  epa_vert_in: wp.array2d[wp.vec3],
+  epa_vert_index_in: wp.array2d[int],
+  epa_face_in: wp.array2d[int],
+  epa_face_normal_in: wp.array2d[wp.vec3],
+  epa_face_dist_in: wp.array2d[float],
+  epa_horizon_in: wp.array2d[int],
+  sensor_compute: wp.array2d[bool],
+  out_adr: wp.array2d[int],
+  # Data out:
+  sensordata_out: wp.array2d[float],
+  overflow_out: wp.array[int],
+):
+  worldid, sitecolid = wp.tid()
+  sensorid = sensor_site_collision_adr[sitecolid]
+  if sensor_compute.shape[0] > 0 and not sensor_compute[worldid, sensorid]:
+    return
+
+  nsitecol = sensor_site_collision_adr.shape[0]
+  row = worldid * nsitecol + sitecolid
+  sensor_adr = out_adr[worldid % out_adr.shape[0]]
+  sensortype = sensor_type[sensorid]
+  objtype = sensor_objtype[sensorid]
+  objid = sensor_objid[sensorid]
+  reftype = sensor_reftype[sensorid]
+  refid = sensor_refid[sensorid]
+  cutoff = sensor_cutoff[worldid % sensor_cutoff.shape[0], sensorid]
+  tolerance = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
+  warn_epa = bool(opt_warn_overflow & OverflowType.EPA_HORIZON)
+
+  if objtype == int(ObjType.BODY.value):
+    n1 = body_geomnum[objid]
+    id1 = body_geomadr[objid]
+  else:
+    n1 = 1
+    id1 = objid
+
+  if reftype == int(ObjType.BODY.value):
+    n2 = body_geomnum[refid]
+    id2 = body_geomadr[refid]
+  else:
+    n2 = 1
+    id2 = refid
+
+  dist = float(cutoff)
+  pos = wp.vec3(0.0)
+  segment = wp.vec3(0.0)
+
+  for i1 in range(n1):
+    eid1 = id1 + i1
+    if objtype == int(ObjType.SITE.value):
+      type1 = site_type[eid1]
+      geom1 = _make_site_geom(site_size, site_xpos_in, site_xquat_in, eid1, worldid)
+    else:
+      type1 = geom_type[eid1]
+      geom1 = make_gjk_geom(
+        geom_dataid,
+        geom_size,
+        mesh_vertadr,
+        mesh_vertnum,
+        mesh_graphadr,
+        mesh_hullvertadr,
+        mesh_extrema,
+        mesh_vert,
+        mesh_graph,
+        mesh_hullblk,
+        mesh_hulledge_vert,
+        mesh_hulledge_id,
+        mesh_polynum,
+        mesh_polyadr,
+        mesh_polyvertadr,
+        mesh_polyvertnum,
+        mesh_polyvert,
+        mesh_polymapadr,
+        mesh_polymapnum,
+        mesh_polymap,
+        mesh_graphvert,
+        geom_xpos_in,
+        geom_xquat_in,
+        type1,
+        eid1,
+        worldid,
+      )
+      if type1 == GeomType.MESH:
+        geom1.mesh_polynormal = mesh_polynormal
+
+    for i2 in range(n2):
+      eid2 = id2 + i2
+      if reftype == int(ObjType.SITE.value):
+        type2 = site_type[eid2]
+        geom2 = _make_site_geom(site_size, site_xpos_in, site_xquat_in, eid2, worldid)
+      else:
+        type2 = geom_type[eid2]
+        geom2 = make_gjk_geom(
+          geom_dataid,
+          geom_size,
+          mesh_vertadr,
+          mesh_vertnum,
+          mesh_graphadr,
+          mesh_hullvertadr,
+          mesh_extrema,
+          mesh_vert,
+          mesh_graph,
+          mesh_hullblk,
+          mesh_hulledge_vert,
+          mesh_hulledge_id,
+          mesh_polynum,
+          mesh_polyadr,
+          mesh_polyvertadr,
+          mesh_polyvertnum,
+          mesh_polyvert,
+          mesh_polymapadr,
+          mesh_polymapnum,
+          mesh_polymap,
+          mesh_graphvert,
+          geom_xpos_in,
+          geom_xquat_in,
+          type2,
+          eid2,
+          worldid,
+        )
+        if type2 == GeomType.MESH:
+          geom2.mesh_polynormal = mesh_polynormal
+
+      if (type1 == GeomType.MESH and geom1.dataid < 0) or (type2 == GeomType.MESH and geom2.dataid < 0):
+        continue
+
+      if type1 == GeomType.PLANE:
+        dist_new, pos_new, normal = _plane_site_distance(geom1, geom2, type2)
+        seg_new = wp.where(dist_new < 0.0, -normal, normal)
+        valid = True
+      elif type2 == GeomType.PLANE:
+        dist_new, pos_new, normal = _plane_site_distance(geom2, geom1, type1)
+        seg_new = wp.where(dist_new < 0.0, normal, -normal)
+        valid = True
+      else:
+        g1_shifted = geom1
+        g2_shifted = geom2
+        origin = g1_shifted.pos
+        g1_shifted.pos = wp.vec3(0.0)
+        g2_shifted.pos = g2_shifted.pos - origin
+        dist_new, ncontact, w1, w2, ccd_idx = ccd(
+          tolerance,
+          1.0e32,
+          opt_ccd_iterations,
+          opt_ccd_iterations,
+          g1_shifted,
+          g2_shifted,
+          type1,
+          type2,
+          g1_shifted.pos,
+          g2_shifted.pos,
+          epa_vert_in[row],
+          epa_vert_index_in[row],
+          epa_face_in[row],
+          epa_face_normal_in[row],
+          epa_face_dist_in[row],
+          epa_horizon_in[row],
+          warn_epa,
+          worldid,
+          overflow_out,
+        )
+        valid = ncontact > 0
+        pos_new = 0.5 * (w1 + w2) + origin
+        seg_new, seg_norm = math.normalize_with_norm(w2 - w1)
+
+      if valid and dist_new < dist:
+        dist = dist_new
+        pos = pos_new
+        segment = seg_new
+
+  if dist >= cutoff or dist == 0.0:
+    segment = wp.vec3(0.0)
+
+  out = sensordata_out[worldid]
+  if sensortype == int(SensorType.GEOMDIST.value):
+    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, dist, out)
+  elif sensortype == int(SensorType.GEOMNORMAL.value):
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, segment, out)
+  elif sensortype == int(SensorType.GEOMFROMTO.value):
+    if dist < cutoff:
+      half = 0.5 * wp.abs(dist) * segment
+      fromto = vec6(pos[0] - half[0], pos[1] - half[1], pos[2] - half[2], pos[0] + half[0], pos[1] + half[1], pos[2] + half[2])
+    else:
+      fromto = vec6(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 6, fromto, out)
+
+
 def _compute_sensor_pos(
   m: Model,
   d: Data,
@@ -1362,6 +1668,77 @@ def _compute_sensor_pos(
     ],
     outputs=[sensordata_out],
   )
+
+  if m.sensor_site_collision_adr.size > 0 and (type_mask & collision_mask):
+    epa_iterations = m.opt.ccd_iterations
+    nrow = d.nworld * m.sensor_site_collision_adr.size
+    epa_vert = wp.empty(shape=(nrow, 10 + 2 * epa_iterations), dtype=wp.vec3)
+    epa_vert_index = wp.empty(shape=(nrow, 10 + 2 * epa_iterations), dtype=int)
+    epa_face = wp.empty(shape=(nrow, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=int)
+    epa_face_normal = wp.empty(shape=(nrow, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=wp.vec3)
+    epa_face_dist = wp.empty(shape=(nrow, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float)
+    epa_horizon = wp.empty(shape=(nrow, epa_horizon_size(epa_iterations)), dtype=int)
+
+    def _run_site_collision():
+      wp.launch(
+        _sensor_site_collision,
+        dim=(d.nworld, m.sensor_site_collision_adr.size),
+        inputs=[
+          m.opt.ccd_tolerance,
+          epa_iterations,
+          int(m.opt.warn_overflow),
+          m.body_geomnum,
+          m.body_geomadr,
+          m.geom_type,
+          m.geom_dataid,
+          m.geom_size,
+          m.site_type,
+          m.site_size,
+          m.mesh_vertadr,
+          m.mesh_vertnum,
+          m.mesh_graphadr,
+          m.mesh_hullvertadr,
+          m.mesh_extrema,
+          m.mesh_vert,
+          m.mesh_graph,
+          m.mesh_hullblk,
+          m.mesh_hulledge_vert,
+          m.mesh_hulledge_id,
+          m.mesh_polynum,
+          m.mesh_polyadr,
+          m.mesh_polynormal,
+          m.mesh_polyvertadr,
+          m.mesh_polyvertnum,
+          m.mesh_polyvert,
+          m.mesh_polymapadr,
+          m.mesh_polymapnum,
+          m.mesh_polymap,
+          m.sensor_type,
+          m.sensor_datatype,
+          m.sensor_objtype,
+          m.sensor_objid,
+          m.sensor_reftype,
+          m.sensor_refid,
+          m.sensor_cutoff,
+          m.mesh_graphvert,
+          m.sensor_site_collision_adr,
+          d.geom_xpos,
+          d.geom_xquat,
+          d.site_xpos,
+          d.site_xquat,
+          epa_vert,
+          epa_vert_index,
+          epa_face,
+          epa_face_normal,
+          epa_face_dist,
+          epa_horizon,
+          sensor_compute,
+          out_adr,
+        ],
+        outputs=[sensordata_out, d.overflow],
+      )
+
+    _run_if_active(m, sensor_active, _run_site_collision, type_mask=collision_mask)
 
   # limit position sensors only write when a limit constraint is active, clear them first
   wp.launch(

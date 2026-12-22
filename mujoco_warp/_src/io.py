@@ -1041,14 +1041,11 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   if (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and mjm.opt.solver != mujoco.mjtSolver.mjSOL_NEWTON:
     raise ValueError(f"sleeping requires the Newton solver (got solver={types.SolverType(mjm.opt.solver).name})")
 
-  # TODO(team): support sites in collision sensors once site CCD is implemented.
   collision_sensors = (mujoco.mjtSensor.mjSENS_GEOMDIST, mujoco.mjtSensor.mjSENS_GEOMNORMAL, mujoco.mjtSensor.mjSENS_GEOMFROMTO)
   is_collision_sensor = np.isin(mjm.sensor_type, collision_sensors)
-  if is_collision_sensor.any() and (
-    (mjm.sensor_objtype[is_collision_sensor] == mujoco.mjtObj.mjOBJ_SITE).any()
-    or (mjm.sensor_reftype[is_collision_sensor] == mujoco.mjtObj.mjOBJ_SITE).any()
-  ):
-    raise NotImplementedError("Sites are not supported in collision sensors (distance, normal, fromto).")
+  is_site_collision_sensor = is_collision_sensor & (
+    (mjm.sensor_objtype == mujoco.mjtObj.mjOBJ_SITE) | (mjm.sensor_reftype == mujoco.mjtObj.mjOBJ_SITE)
+  )
 
   def not_implemented(objtype, objid, geomtype):
     if objtype == mujoco.mjtObj.mjOBJ_BODY:
@@ -1605,7 +1602,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.nxn_geom_pair = np.stack((geom1, geom2), axis=1)
   m.max_efc_J_rownnz = _max_efc_J_rownnz(mjm, (geom1, geom2, nxn_pairid_contact), body_isdofancestor[:, : mjm.nv])
 
-  sensor_collision_adr = np.nonzero(is_collision_sensor)[0]
+  m.sensor_site_collision_adr = np.nonzero(is_site_collision_sensor)[0]
+  sensor_collision_adr = np.nonzero(is_collision_sensor & ~is_site_collision_sensor)[0]
   collision_sensor_adr = np.full(mjm.nsensor, -1)
   collision_sensor_adr[sensor_collision_adr] = np.arange(len(sensor_collision_adr))
 
@@ -1873,6 +1871,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     & (mjm.sensor_type != mujoco.mjtSensor.mjSENS_JOINTLIMITPOS)
     & (mjm.sensor_type != mujoco.mjtSensor.mjSENS_TENDONLIMITPOS)
     & ~is_contact
+    & ~is_site_collision_sensor
   )[0]
   m.sensor_limitpos_adr = np.nonzero(
     (mjm.sensor_type == mujoco.mjtSensor.mjSENS_JOINTLIMITPOS) | (mjm.sensor_type == mujoco.mjtSensor.mjSENS_TENDONLIMITPOS)
@@ -2658,6 +2657,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nsensor_contact_vel": len(m.sensor_contact_vel_adr),
       "nsensor_contact_acc": len(m.sensor_contact_acc_adr),
       "nsensor_collision_start_adr": len(m.sensor_collision_start_adr),
+      "nsensor_site_collision": len(m.sensor_site_collision_adr),
       "nqLD_fused_level_adr": len(m.qLD_fused_level_adr),
       "nqLD_fused_pair_adr": len(m.qLD_fused_pair_adr),
       "nqLD_fused_pairs": len(m.qLD_fused_pairs),
