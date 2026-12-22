@@ -3287,6 +3287,23 @@ class GJKTest(parameterized.TestCase):
       np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
     self.assertAlmostEqual(float(np.sum(res[0])), 1.0, places=5)
 
+  @parameterized.parameters((0.2, 0.35, -0.05), (20.0, 35.0, -5.0))
+  def test_box_box_epa_coplanar_horizon(self, half_size: float, offset: float, expected_dist: float):
+    """Test that EPA horizon tolerates float32 rounding on coplanar box faces across scales."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <geom type="box" size="{half_size} {half_size} {half_size}"/>
+          <geom type="box" size="{half_size} {half_size} {half_size}" pos="{offset} 0 0"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    dist, ncon, _, _ = _geom_dist(m, d, 0, 1, multiccd=True)
+    self.assertEqual(ncon, 4)
+    np.testing.assert_allclose(dist, expected_dist, rtol=1e-5, atol=1e-5)
+
 
 if __name__ == "__main__":
   wp.init()
