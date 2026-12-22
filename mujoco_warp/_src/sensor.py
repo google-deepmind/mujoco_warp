@@ -2505,8 +2505,22 @@ def _zero_sensor(
   sensordata_out[worldid, out_adr[worldid % out_adr.shape[0], sensorid]] = 0.0
 
 
+@wp.func
+def _mesh_site_frame(
+  # Model:
+  mesh_pos: wp.array[wp.vec3],
+  mesh_quat: wp.array[wp.quat],
+  # In:
+  dataid: int,
+  pos: wp.vec3,
+  mat: wp.mat33,
+) -> Tuple[wp.vec3, wp.mat33]:
+  """Returns the global frame of the mesh vertices for a site posed in the authored mesh frame."""
+  return pos + mat @ mesh_pos[dataid], mat @ math.quat_to_mat(mesh_quat[dataid])
+
+
 @cache_kernel
-def _sensor_touch(deterministic: bool = False):
+def _sensor_touch(has_mesh_site: bool, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -2514,11 +2528,19 @@ def _sensor_touch(deterministic: bool = False):
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
     # Model:
+    nmeshface: int,
     opt_cone: int,
     geom_bodyid: wp.array[int],
     site_type: wp.array[int],
     site_bodyid: wp.array[int],
+    site_dataid: wp.array[int],
     site_size: wp.array2d[wp.vec3],
+    mesh_vertadr: wp.array[int],
+    mesh_faceadr: wp.array[int],
+    mesh_vert: wp.array[wp.vec3],
+    mesh_face: wp.array[wp.vec3i],
+    mesh_pos: wp.array[wp.vec3],
+    mesh_quat: wp.array[wp.quat],
     sensor_objid: wp.array[int],
     sensor_touch_adr: wp.array[int],
     # Data in:
@@ -2582,14 +2604,30 @@ def _sensor_touch(deterministic: bool = False):
         conray = -conray
 
       # add if ray-zone intersection (always true when contact.pos inside zone)
-      dist, normal = ray.ray_geom(
-        site_xpos_in[worldid, objid],
-        math.quat_to_mat(site_xquat_in[worldid, objid]),
-        site_size[worldid % site_size.shape[0], objid],
-        contact_pos_in[conid],
-        conray,
-        site_type[objid],
-      )
+      pos = site_xpos_in[worldid, objid]
+      mat = math.quat_to_mat(site_xquat_in[worldid, objid])
+      size = site_size[worldid % site_size.shape[0], objid]
+      type = site_type[objid]
+      dist = float(-1.0)
+      if type == GeomType.MESH:
+        if wp.static(has_mesh_site):
+          dataid = site_dataid[objid]
+          pos, mat = _mesh_site_frame(mesh_pos, mesh_quat, dataid, pos, mat)
+          dist, normal = ray.ray_mesh(
+            nmeshface,
+            mesh_vertadr,
+            mesh_faceadr,
+            mesh_vert,
+            mesh_face,
+            dataid,
+            pos,
+            mat,
+            size,
+            contact_pos_in[conid],
+            conray,
+          )
+      else:
+        dist, normal = ray.ray_geom(pos, mat, size, contact_pos_in[conid], conray, type)
       if dist >= 0.0:
         adr = sensor_adr[sensorid]
         wp.atomic_add(sensordata_out[worldid], adr, normalforce)
@@ -3437,14 +3475,22 @@ def _compute_sensor_acc(
         outputs=[sensordata_out],
       )
       wp.launch(
-        _sensor_touch(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
+        _sensor_touch(m.has_mesh_site, bool(m.opt.deterministic & DeterminismType.ATOMICS)),
         dim=(d.naconmax, m.sensor_touch_adr.size),
         inputs=[
+          m.nmeshface,
           m.opt.cone,
           m.geom_bodyid,
           m.site_type,
           m.site_bodyid,
+          m.site_dataid,
           m.site_size,
+          m.mesh_vertadr,
+          m.mesh_faceadr,
+          m.mesh_vert,
+          m.mesh_face,
+          m.mesh_pos,
+          m.mesh_quat,
           m.sensor_objid,
           m.sensor_touch_adr,
           d.site_xpos,

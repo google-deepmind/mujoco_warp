@@ -1566,6 +1566,7 @@ class Model:
     geom_rgba: rgba when material is omitted                 (*, ngeom, 4)
     site_type: geom type for rendering (GeomType)            (nsite,)
     site_bodyid: id of site's body                           (nsite,)
+    site_dataid: id of site's mesh; -1: none                 (nsite,)
     site_size: geom size for rendering                       (*, nsite, 3)
     site_pos: local position offset rel. to body             (*, nsite, 3)
     site_quat: local orientation offset rel. to body         (*, nsite, 4)
@@ -1885,6 +1886,7 @@ class Model:
     has_fluid: True if wind, density, or viscosity are non-zero at put_model time
     flg_surfacevel: whether model has non-zero surfacevel
     has_sdf_geom: whether the model contains SDF geoms
+    has_mesh_site: whether the model contains mesh sites
     has_flex_selfcollide: whether any flex has self-collision enabled
     has_flex_flex_collide: whether at least two flexes have dynamic BVHs
     has_flex_geom_contact: whether any geom-flex pair can collide at put_model
@@ -2269,6 +2271,7 @@ class Model:
   geom_rgba: array("*", "ngeom", wp.vec4)
   site_type: array("nsite", int)
   site_bodyid: array("nsite", int)
+  site_dataid: array("nsite", int)
   site_size: array("*", "nsite", wp.vec3)
   site_pos: array("*", "nsite", wp.vec3)
   site_quat: array("*", "nsite", wp.quat)
@@ -2584,6 +2587,7 @@ class Model:
   has_fluid: bool
   flg_surfacevel: bool
   has_sdf_geom: bool
+  has_mesh_site: bool
   has_flex_selfcollide: bool
   has_flex_flex_collide: bool
   has_flex_geom_contact: bool

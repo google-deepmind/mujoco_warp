@@ -1621,6 +1621,53 @@ class SensorTest(parameterized.TestCase):
 
     _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
 
+  @parameterized.parameters(1, 2)
+  def test_touch_mesh_site(self, nworld):
+    """Tests that touch sums normal forces whose ray hits a mesh site."""
+    # The mesh inertial frame is translated and rotated relative to its authored frame.
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="tet" vertex="-.1 -.1 -.1  .5 0 0  0 .4 0  0 0 .3"/>
+        </asset>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body pos="0 0 .099">
+            <freejoint/>
+            <geom type="sphere" size=".1"/>
+            <site name="s0" type="mesh" mesh="tet" pos="-.2 -.1 -.2" euler="40 50 50"/>
+            <site name="s1" type="mesh" mesh="tet" pos="-.1 .1 -.3" euler="90 0 50"/>
+            <site name="s2" type="mesh" mesh="tet" pos=".3 .4 -.2" euler="-90 -60 70"/>
+            <site name="s3" type="mesh" mesh="tet" pos=".2 0 .1" euler="-70 -30 40"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <touch site="s0"/>
+          <touch site="s1"/>
+          <touch site="s2"/>
+          <touch site="s3"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    qpos = np.tile(mjd.qpos, (nworld, 1))
+    if nworld == 2:
+      qpos[1] = [0.1, 0.0, 0.098, 0.9, -0.3, 0.2, 0.1]
+    d.qpos.assign(qpos)
+
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+    sensordata = d.sensordata.numpy()
+
+    expected = [[1, 1, 0, 1], [0, 1, 1, 1]]
+    for w in range(nworld):
+      mjd.qpos[:] = qpos[w]
+      mujoco.mj_forward(mjm, mjd)
+      np.testing.assert_array_equal(mjd.sensordata > 0, expected[w])
+      _assert_eq(sensordata[w], mjd.sensordata, f"sensordata (world {w})")
+
   def test_sensor_callback(self):
     """Tests sensor_callback populates user sensor data."""
     xml = """
