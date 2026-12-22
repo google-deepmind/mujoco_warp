@@ -17,10 +17,95 @@ from functools import lru_cache
 
 import warp as wp
 
+from mujoco_warp._src import types
+
 
 @wp.func
 def solve_search_sums(grad: float, solution: float):
   return wp.vec2(solution * solution, grad * solution)
+
+
+@lru_cache(maxsize=None)
+def create_cholesky_mindiag_funcs(tile_size: int, zero_lower: bool = True):
+  """MuJoCo's Cholesky with a pivot floor (mju_cholFactor with mindiag = mjMINVAL) for one tile.
+
+  wp.tile_cholesky_inplace has no pivot floor, so a float32 Hessian that rounds to an indefinite or
+  singular matrix (e.g. pyramidal contacts at very low friction) factors to NaN. MuJoCo sets a pivot
+  below mjMINVAL (or NaN) to mjMINVAL and zeroes the rest of its row of the factor.
+  """
+
+  @wp.func
+  def is_deficient(a: wp.tile(dtype=float, shape=(tile_size, tile_size))) -> bool:
+    """Whether a factor may have a pivot below mjMINVAL (or NaN): factor decides at the boundary."""
+    floor = wp.sqrt(types.MJ_MINVAL)
+    for j in range(tile_size):
+      if not (a[j, j] > floor):
+        return True
+    return False
+
+  @wp.func
+  def factor(a: wp.tile(dtype=float, shape=(tile_size, tile_size)), keep_col: int) -> wp.uint64:
+    """Factors a = U'U in place from its upper triangle; returns the rank-deficient rows as bits.
+
+    keep_col: a column also computed in deficient rows (an augmented right-hand side), or -1.
+    """
+    rows = wp.uint64(0)
+    for j in range(tile_size):
+      diag = a[j, j]
+      for k in range(j):
+        u = a[k, j]
+        diag -= u * u
+      full = diag >= types.MJ_MINVAL
+      if not full:
+        diag = types.MJ_MINVAL
+        if wp.static(tile_size <= 64):
+          rows |= wp.uint64(1) << wp.uint64(j)
+      diag = wp.sqrt(diag)
+      a[j, j] = diag
+      inv = 1.0 / diag
+      for i in range(j + 1, tile_size):
+        s = float(0.0)
+        if full or i == keep_col:
+          s = a[j, i]
+          for k in range(j):
+            s -= a[k, i] * a[k, j]
+          s *= inv
+        a[j, i] = s
+        if wp.static(zero_lower):
+          a[i, j] = 0.0
+    return rows
+
+  @wp.func
+  def zero_rows(a: wp.tile(dtype=float, shape=(tile_size, tile_size)), rows: wp.uint64, keep_col: int):
+    """Zeroes a panel's rows of the deficient pivots of its diagonal block, but for keep_col."""
+    for j in range(tile_size):
+      if ((rows >> wp.uint64(j)) & wp.uint64(1)) != wp.uint64(0):
+        for i in range(tile_size):
+          if i != keep_col:
+            a[j, i] = 0.0
+
+  @wp.func
+  def zero_cols(a: wp.tile(dtype=float, shape=(tile_size, tile_size)), rows: wp.uint64):
+    """Zeroes the columns of a reverse-elimination panel S U^-1 for the deficient rows of U."""
+    for j in range(tile_size):
+      if ((rows >> wp.uint64(j)) & wp.uint64(1)) != wp.uint64(0):
+        for i in range(tile_size):
+          a[i, j] = 0.0
+
+  @wp.func
+  def deficient_rows(a: wp.tile(dtype=float, shape=(tile_size, tile_size))) -> wp.uint64:
+    """The rows of a stored factor that factor floored: their diagonal is sqrt(mjMINVAL).
+
+    A full-rank pivot of exactly mjMINVAL reads as floored too.
+    """
+    rows = wp.uint64(0)
+    floor = wp.sqrt(types.MJ_MINVAL)
+    for j in range(tile_size):
+      if a[j, j] == floor:
+        rows |= wp.uint64(1) << wp.uint64(j)
+    return rows
+
+  return is_deficient, factor, zero_rows, zero_cols, deficient_rows
 
 
 @lru_cache(maxsize=None)
@@ -30,6 +115,7 @@ def create_newton_tile_func(tile_size: int):
   H is the tile at row row0 of h; grad and search are at offset (the store drops the entries past
   search's end).
   """
+  is_deficient, factor_mindiag, _, _, _ = create_cholesky_mindiag_funcs(tile_size, zero_lower=False)
 
   @wp.func
   def newton_tile(
@@ -43,6 +129,9 @@ def create_newton_tile_func(tile_size: int):
   ) -> wp.vec2:
     mat_tile = wp.tile_load(h, shape=(tile_size, tile_size), offset=(row0, 0))
     wp.tile_cholesky_inplace(mat_tile, fill_mode="upper", zero_opposite=False)
+    if is_deficient(mat_tile):
+      wp.tile_assign(mat_tile, wp.tile_load(h, shape=(tile_size, tile_size), offset=(row0, 0)))
+      factor_mindiag(mat_tile, -1)
     input_tile = wp.tile_load(grad, shape=tile_size, offset=offset)
     output_tile = wp.tile_cholesky_solve(mat_tile, input_tile, fill_mode="upper")
     wp.tile_store(search_out, wp.tile_map(wp.mul, output_tile, -1.0), offset=offset)
@@ -160,6 +249,7 @@ def _create_blocked_cholesky_augmented_factorize_solve_func(
   WITH_NEWTON_DECREMENT = with_newton_decrement
   POOL_TILE = pool_tile
   border_size = block_size - 1
+  is_deficient, factor_mindiag, zero_rows, _, _ = create_cholesky_mindiag_funcs(block_size)
 
   @wp.func
   def blocked_cholesky_augmented_factorize_solve_func(
@@ -203,6 +293,24 @@ def _create_blocked_cholesky_augmented_factorize_solve_func(
         wp.tile_matmul(wp.tile_transpose(U_block), U_block, A_kk_tile, alpha=-1.0)
 
       wp.tile_cholesky_inplace(A_kk_tile, fill_mode="upper", zero_opposite=False)
+      deficient_rows = wp.uint64(0)
+      if is_deficient(A_kk_tile):
+        # the same block again, from A, factored with MuJoCo's pivot floor
+        wp.tile_assign(
+          A_kk_tile,
+          wp.tile_load(
+            A, shape=(block_size, block_size), offset=(a_kk[0], a_kk[1]), storage="shared", bounds_check=False, aligned=True
+          ),
+        )
+        if end == matrix_size:
+          wp.tile_assign(A_kk_tile, input_diagonal_rhs, offset=(0, border_size))
+          A_kk_tile[border_size, border_size] = 1.0e30
+        for j in range(0, k, block_size):
+          U_block = wp.tile_load(
+            U_out, shape=(block_size, block_size), offset=(j, k), storage="shared", bounds_check=False, aligned=True
+          )
+          wp.tile_matmul(wp.tile_transpose(U_block), U_block, A_kk_tile, alpha=-1.0)
+        deficient_rows = factor_mindiag(A_kk_tile, wp.where(end == matrix_size, border_size, -1))
       diagonal_border = wp.tile_view(A_kk_tile, shape=(border_size, 1), offset=(0, border_size))
       if end == matrix_size:
         wp.tile_assign(rhs_tile, diagonal_border, offset=(k, 0))
@@ -228,6 +336,8 @@ def _create_blocked_cholesky_augmented_factorize_solve_func(
           wp.tile_matmul(wp.tile_transpose(U_jk_tile), U_ji_tile, A_ki_tile, alpha=-1.0)
 
         wp.tile_lower_solve_inplace(wp.tile_transpose(A_kk_tile), A_ki_tile)
+        if deficient_rows != wp.uint64(0):
+          zero_rows(A_ki_tile, deficient_rows, wp.where(i + block_size == matrix_size, border_size, -1))
         panel_border = wp.tile_view(A_ki_tile, shape=(block_size, 1), offset=(0, border_size))
         if i + block_size == matrix_size:
           wp.tile_assign(rhs_tile, panel_border, offset=(k, 0))
@@ -384,6 +494,7 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
   WITH_NEWTON_DECREMENT = with_newton_decrement
   block_size_pad = block_size + 1
   nwords_static = (matrix_size_static // block_size + 63) // 64
+  is_deficient, factor_mindiag, _, zero_cols, _ = create_cholesky_mindiag_funcs(block_size)
 
   @wp.func
   def blocked_cholesky_sparse_tiles_factorize_solve_func(
@@ -450,7 +561,13 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
             y_block = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(j, 0))
             wp.tile_matmul(R_kj_tile, y_block, rhs_view, alpha=-1.0)
 
+        A_kk_copy = wp.tile_empty(shape=(block_size, block_size), dtype=float, storage="shared")
+        wp.tile_assign(A_kk_copy, A_kk_tile)
         wp.tile_cholesky_inplace(A_kk_tile, fill_mode="upper", zero_opposite=False)
+        deficient = wp.uint64(0)
+        if is_deficient(A_kk_tile):
+          wp.tile_assign(A_kk_tile, A_kk_copy)
+          deficient = factor_mindiag(A_kk_tile, -1)
         wp.tile_store(U_out, A_kk_tile, offset=(k, k), bounds_check=False, aligned=True)
 
         wp.tile_lower_solve_inplace(wp.tile_transpose(A_kk_tile), rhs_view)
@@ -505,6 +622,8 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
                 )
 
             wp.tile_lower_solve_inplace(wp.tile_transpose(A_kk_tile), wp.tile_transpose(A_ik_tile))
+            if deficient != wp.uint64(0):
+              zero_cols(A_ik_tile, deficient)
             wp.tile_store(
               U_out,
               A_ik_tile,

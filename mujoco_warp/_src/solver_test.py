@@ -3255,6 +3255,230 @@ class SolverTest(parameterized.TestCase):
     for worldid, mjd_world in enumerate(mjds):
       _assert_eq(qacc[worldid], mjd_world.qacc, f"qacc{worldid}", tol=_NOSLIP_TOLERANCE)
 
+  @parameterized.product(
+    condim_friction=((3, " 0 0"), (4, " 0.1 0"), (6, " 0.1 0.1")),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    megakernel=(True, False),
+  )
+  def test_pyramidal_low_friction_qacc(self, condim_friction, jacobian, megakernel):
+    """Tests that pyramidal contacts at sliding friction 1e-4 give a finite qacc near MuJoCo's."""
+    condim, friction = condim_friction[0], "1e-4" + condim_friction[1]
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="1 1 .1" euler="0 1 0" condim="{condim}" friction="{friction}"/>
+          <body pos="0 0 .025" euler="0 1 0">
+            <freejoint/>
+            <geom type="box" size=".025 .025 .025" mass=".1" condim="{condim}" friction="{friction}"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.jacobian": jacobian},
+    )
+
+    d.qacc.fill_(wp.inf)
+    with contextlib.ExitStack() as stack:
+      if not megakernel:
+        stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
+      mjw.forward(m, d)
+
+    # a regression guard against NaN: float32 rounding of the box pose can leave its four corner
+    # depths an ulp or two apart on some devices (one on CUDA), which tilts the contact forces and
+    # moves the small rotational qacc about 1e-4 per ulp from MuJoCo's
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc", tol=2e-4)
+
+  @parameterized.product(
+    sliding=("1e-4", "3e-4", "1e-3"),
+    condim_friction=((3, " 0 0"), (4, " 0.1 0"), (6, " 0.1 0.1")),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    megakernel=(True, False),
+  )
+  def test_pyramidal_low_friction(self, sliding, condim_friction, jacobian, megakernel):
+    """Tests that pyramidal contacts with low sliding friction track MuJoCo, without NaN."""
+    condim, friction = condim_friction[0], sliding + condim_friction[1]
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="1 1 .1" euler="0 1 0" condim="{condim}" friction="{friction}"/>
+          <body pos="0 0 .025" euler="0 1 0">
+            <freejoint/>
+            <geom type="box" size=".025 .025 .025" mass=".1" condim="{condim}" friction="{friction}"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.jacobian": jacobian},
+    )
+
+    with contextlib.ExitStack() as stack:
+      if not megakernel:
+        stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
+      with wp.ScopedCapture() as capture:
+        mjw.step(m, d)
+    # At 1e-4 the box loses all contacts for one step at step 68 (float32 rounds the depth to zero a
+    # step before float64 MuJoCo does) and lands again. Float32 MuJoCo C can diverge at that
+    # landing too (3 of 90 dense runs with 1-2 ulp noise in its Hessian and gradient), so the
+    # rollout stops before it.
+    for _ in range(66 if sliding == "1e-4" else 80):
+      wp.capture_launch(capture.graph)
+      mujoco.mj_step(mjm, mjd)
+
+    # steps that floor a float32 rounding-noise pivot move the rollout off MuJoCo's (up to 7e-4 and
+    # 1.5e-2 here); without the floor they are NaN
+    _assert_eq(d.qpos.numpy()[0], mjd.qpos, "qpos", tol=1e-3)
+    _assert_eq(d.qvel.numpy()[0], mjd.qvel, "qvel", tol=2e-2)
+
+  def test_pyramidal_low_friction_flex(self):
+    """Tests that pyramidal flex contacts with low sliding friction match MuJoCo, without NaN."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="2 2 .1" euler="0 1 0" condim="4" friction="1e-3 0.1 0"/>
+          <flexcomp name="cube" type="grid" count="2 2 2" spacing=".05 .05 .05" pos="0 0 .025" euler="0 1 0" dim="3"
+                    mass=".1">
+            <contact condim="4" friction="1e-3 0.1 0" selfcollide="none"/>
+            <elasticity young="1e4" poisson="0.3" damping="0.01"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+    for _ in range(40):
+      wp.capture_launch(capture.graph)
+      mujoco.mj_step(mjm, mjd)
+
+    _assert_eq(d.qpos.numpy()[0], mjd.qpos, "qpos", tol=1e-3)
+    _assert_eq(d.qvel.numpy()[0], mjd.qvel, "qvel", tol=1e-2)
+
+  @parameterized.product(
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    megakernel=(True, False),
+  )
+  def test_elliptic_rank_deficient_hessian(self, jacobian, megakernel):
+    """Tests that a rank-deficient elliptic-cone Hessian gives a finite qacc, MuJoCo's if dense."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option cone="elliptic" impratio="10000"/>
+        <worldbody>
+          <geom type="plane" size="2 2 .1" euler="0 1 0" condim="4" friction="1e-3 0.1 0" solimp=".999 .999 .0001"/>
+          <body pos="0 0 .025" euler="0 1 0">
+            <freejoint/>
+            <geom type="box" size=".025 .025 .025" mass=".1" condim="4" friction="1e-3 0.1 0" solimp=".999 .999 .0001"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.jacobian": jacobian},
+    )
+
+    # from a cold start the solver meets a rank-deficient cone Hessian
+    d.qacc_warmstart.zero_()
+    d.qacc.fill_(wp.inf)
+    with contextlib.ExitStack() as stack:
+      if not megakernel:
+        stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
+      with wp.ScopedCapture() as capture:
+        mjw.forward(m, d)
+    wp.capture_launch(capture.graph)
+
+    qacc = d.qacc.numpy()[0]
+    self.assertTrue(np.isfinite(qacc).all())
+    if jacobian == mujoco.mjtJacobian.mjJAC_DENSE:
+      _assert_eq(qacc, mjd.qacc, "qacc", tol=1e-3)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
+  def test_pyramidal_rank_deficient_island(self):
+    """Check the on-chip pivot floor when two spheres slide along their line of contact."""
+    # Keep this two-DOF problem on the island solver. The four rows have the same two nonzero
+    # entries up to sign, so J'DJ can round away the unit masses and leave a zero second pivot.
+    self.enterContext(mock.patch.object(island, "MIN_NV", 0))
+    _, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse"/>
+        <default><geom type="sphere" size=".05" mass="1" friction="3e-4 0 0"/></default>
+        <worldbody>
+          <body>
+            <joint type="slide" axis="0 0 1"/>
+            <geom/>
+          </body>
+          <body pos="0 0 .099">
+            <joint type="slide" axis="0 0 1"/>
+            <geom/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    d.qacc_warmstart.zero_()
+    d.qacc.fill_(wp.inf)
+    with wp.ScopedCapture() as capture:
+      mjw.forward(m, d)
+    wp.capture_launch(capture.graph)
+
+    self.assertTrue(island.rows_in_island_order(d))
+    self.assertTrue(island_solver._onchip_groups(m, d))
+    self.assertEqual(island.group_buffers(m, d).group_nv.numpy()[0, 0], 2)
+    self.assertEqual(d.nefc.numpy()[0], 4)
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc", tol=1e-5)
+
+  def test_elliptic_rank_deficient_hessian_island(self):
+    """Tests that rank-deficient elliptic-cone island groups give a finite qacc."""
+    # the fixture's 36 dofs are the world solver's problem by default (island.MIN_NV)
+    self.enterContext(mock.patch.object(island, "MIN_NV", 0))
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option cone="elliptic" impratio="10000"/>
+        <worldbody>
+          <geom type="plane" size="2 2 .1" euler="0 1 0" condim="4" friction="1e-3 0.1 0" solimp=".999 .999 .0001"/>
+          <body pos="0 0 .025" euler="0 1 0">
+            <freejoint/>
+            <geom type="box" size=".025 .025 .025" mass=".1" condim="4" friction="1e-3 0.1 0" solimp=".999 .999 .0001"/>
+          </body>
+          <body pos=".15 0 .025" euler="0 1 0">
+            <freejoint/>
+            <geom type="box" size=".025 .025 .025" mass=".1" condim="4" friction="1e-3 0.1 0" solimp=".999 .999 .0001"/>
+          </body>
+          <body pos=".3 0 .025" euler="0 1 0">
+            <freejoint/>
+            <geom type="box" size=".025 .025 .025" mass=".1" condim="4" friction="1e-3 0.1 0" solimp=".999 .999 .0001"/>
+          </body>
+          <body pos=".45 0 .025" euler="0 1 0">
+            <freejoint/>
+            <geom type="box" size=".025 .025 .025" mass=".1" condim="4" friction="1e-3 0.1 0" solimp=".999 .999 .0001"/>
+          </body>
+          <body pos=".6 0 .025" euler="0 1 0">
+            <freejoint/>
+            <geom type="box" size=".025 .025 .025" mass=".1" condim="4" friction="1e-3 0.1 0" solimp=".999 .999 .0001"/>
+          </body>
+          <body pos=".75 0 .025" euler="0 1 0">
+            <freejoint/>
+            <geom type="box" size=".025 .025 .025" mass=".1" condim="4" friction="1e-3 0.1 0" solimp=".999 .999 .0001"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE},
+    )
+
+    d.qacc_warmstart.zero_()
+    d.qacc.fill_(wp.inf)
+    with wp.ScopedCapture() as capture:
+      mjw.forward(m, d)
+    wp.capture_launch(capture.graph)
+
+    self.assertTrue(island.rows_in_island_order(d))
+    self.assertTrue(np.isfinite(d.qacc.numpy()[0]).all())
+
   @parameterized.parameters(2, 3, 5)
   def test_qcqp(self, n):
     """Tests the QCQP solvers against a reference implementation of mju_QCQP."""

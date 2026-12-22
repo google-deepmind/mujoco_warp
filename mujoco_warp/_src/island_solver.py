@@ -36,6 +36,7 @@ from mujoco_warp._src import support
 from mujoco_warp._src import types
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_factorize_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_solve_newton_func
+from mujoco_warp._src.block_cholesky import create_cholesky_mindiag_funcs
 from mujoco_warp._src.block_cholesky import create_newton_tile_func
 from mujoco_warp._src.block_cholesky import solve_search_sums
 from mujoco_warp._src.solver import JTDAJ_THREADS_PER_GROUP
@@ -909,6 +910,7 @@ def _tile_newton(n: int, ntile: int):
 
   R = n - _TILE
   PAD = max(ntile * _TILE - n, 1)
+  is_deficient, factor_mindiag, _, _, _ = create_cholesky_mindiag_funcs(n, zero_lower=False)
 
   @wp.func
   def func(
@@ -926,6 +928,12 @@ def _tile_newton(n: int, ntile: int):
     wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, R), offset=(row0 + _TILE, 0)), offset=(0, _TILE))
     wp.tile_assign(U, wp.tile_load(H_in, shape=(R, R), offset=(row0 + 3 * _TILE, 0)), offset=(_TILE, _TILE))
     wp.tile_cholesky_inplace(U, fill_mode="upper", zero_opposite=False)
+    if is_deficient(U):
+      # as create_newton_tile_func
+      wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, _TILE), offset=(row0, 0)))
+      wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, R), offset=(row0 + _TILE, 0)), offset=(0, _TILE))
+      wp.tile_assign(U, wp.tile_load(H_in, shape=(R, R), offset=(row0 + 3 * _TILE, 0)), offset=(_TILE, _TILE))
+      factor_mindiag(U, -1)
     b = wp.tile_load(grad_in, shape=n, offset=vbase)
     x = wp.tile_cholesky_solve(U, b, fill_mode="upper")
     wp.tile_store(search_out, wp.tile_map(wp.neg, x), offset=vbase)
@@ -1053,6 +1061,7 @@ def _tile_newton_cone(n: int, ntile: int, max_condim: int):
   add_cone_contacts = _add_cone_contacts(max_condim, True)
   R = n - _TILE
   PAD = max(ntile * _TILE - n, 1)
+  is_deficient, factor_mindiag, _, _, _ = create_cholesky_mindiag_funcs(n, zero_lower=False)
 
   @wp.func
   def func(
@@ -1122,6 +1131,43 @@ def _tile_newton_cone(n: int, ntile: int, max_condim: int):
         U,
       )
     wp.tile_cholesky_inplace(U, fill_mode="upper", zero_opposite=False)
+    if is_deficient(U):
+      # the same matrix again, factored with MuJoCo's pivot floor (as create_newton_tile_func)
+      if wp.static(ntile == 1):
+        wp.tile_assign(U, wp.tile_load(H_in, shape=(n, n), offset=(hrow0, 0)))
+      else:
+        # the block's upper tiles (0, 0), (0, 1), (1, 1), cut to n (as _tile_newton)
+        wp.tile_assign(U, wp.tile_zeros(shape=(n, n), dtype=float))
+        wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, _TILE), offset=(hrow0, 0)))
+        wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, R), offset=(hrow0 + _TILE, 0)), offset=(0, _TILE))
+        wp.tile_assign(U, wp.tile_load(H_in, shape=(R, R), offset=(hrow0 + 3 * _TILE, 0)), offset=(_TILE, _TILE))
+      # ncone: the group's rows in the cone's middle zone
+      if ncone > 0:
+        add_cone_contacts(
+          opt_impratio_invsqrt,
+          contact_friction_in,
+          contact_dim_in,
+          contact_efc_address_in,
+          efc_id_in,
+          efc_J_rownnz_in,
+          efc_J_rowadr_in,
+          efc_J_colind_in,
+          efc_J_in,
+          efc_D_in,
+          efc_state_in,
+          dof2row_in,
+          row_jaref_in,
+          worldid,
+          row0,
+          nrow,
+          block,
+          vbase,
+          ndof,
+          lane,
+          cone_rows_out,
+          U,
+        )
+      factor_mindiag(U, -1)
     b = wp.tile_load(grad_in, shape=n, offset=vbase)
     x = wp.tile_cholesky_solve(U, b, fill_mode="upper")
     wp.tile_store(search_out, wp.tile_map(wp.neg, x), offset=vbase)
