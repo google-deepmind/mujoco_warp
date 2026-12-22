@@ -460,6 +460,7 @@ class TypesTest(parameterized.TestCase):
       "rangefinder_sensor_adr",
       "sensor_collision_start_adr",
       "collision_sensor_adr",
+      "sensor_site_collision_adr",
       "sensor_touch_adr",
       "sensor_limitfrc_adr",
       "sensor_e_potential",

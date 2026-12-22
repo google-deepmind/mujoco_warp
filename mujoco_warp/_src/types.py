@@ -1998,6 +1998,7 @@ class Model:
     sensor_collision_start_adr: address for sensor's first
                                 item in collision
     collision_sensor_adr: map sensor id to collision id      (nsensor,)
+    sensor_site_collision_adr: addresses for site collision sensors
     sensor_touch_adr: addresses for touch sensors
     sensor_limitfrc_adr: address for limit force sensors
     sensor_e_potential: evaluate energy_pos
@@ -2686,6 +2687,7 @@ class Model:
   rangefinder_sensor_adr: array("nsensor", int)
   sensor_collision_start_adr: array("nsensor_collision_start_adr", int)
   collision_sensor_adr: array("nsensor", int)
+  sensor_site_collision_adr: array("nsensor_site_collision", int)
   sensor_touch_adr: array("nsensor_touch", int)
   sensor_limitfrc_adr: array("nsensor_limitfrc", int)
   sensor_e_potential: bool
