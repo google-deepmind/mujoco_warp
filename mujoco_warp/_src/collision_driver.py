@@ -25,13 +25,16 @@ from mujoco_warp._src.collision_convex import convex_narrowphase
 from mujoco_warp._src.collision_convex import prepare_convex_context
 from mujoco_warp._src.collision_core import CollisionContext
 from mujoco_warp._src.collision_core import create_collision_context
+from mujoco_warp._src.collision_core import pair_uses_multiccd
 from mujoco_warp._src.collision_core import sap_binary_search
 from mujoco_warp._src.collision_core import sap_range
 from mujoco_warp._src.collision_core import speculative_enabled
 from mujoco_warp._src.collision_flex import flex_collision
+from mujoco_warp._src.collision_primitive import PRIMITIVE_COLLISIONS
 from mujoco_warp._src.collision_primitive import primitive_narrowphase
 from mujoco_warp._src.collision_sdf import prepare_sdf_context
 from mujoco_warp._src.collision_sdf import sdf_narrowphase
+from mujoco_warp._src.collision_sdf import sdf_pair_count
 from mujoco_warp._src.collision_speculative import geom_step_motion
 from mujoco_warp._src.collision_speculative import pair_min_size
 from mujoco_warp._src.collision_speculative import prepare_speculative_context
@@ -39,11 +42,14 @@ from mujoco_warp._src.collision_speculative import speculative_begin_pass
 from mujoco_warp._src.collision_speculative import speculative_narrowphase
 from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.math import upper_tri_index
+from mujoco_warp._src.math import upper_trid_index
+from mujoco_warp._src.types import MJ_MAXCONPAIR
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import BroadphaseFilter
 from mujoco_warp._src.types import BroadphaseType
 from mujoco_warp._src.types import CollisionType
+from mujoco_warp._src.types import Contact
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import DisableBit
@@ -1615,6 +1621,120 @@ def _narrowphase(m: Model, d: Data, ctx: CollisionContext, incremental: bool = F
 
   if use_speculative:
     speculative_narrowphase(m, d, ctx, incremental=incremental)
+
+
+@cache_kernel
+def _sensor_collision_pairs(ngeom_dataid: int):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    geom_type: wp.array[int],
+    geom_dataid: wp.array2d[int],
+    sensor_collision_pair: wp.array[wp.vec2i],
+    # Data in:
+    naconmax_in: int,
+    # Data out:
+    ncollision_out: wp.array[int],
+    # Out:
+    collision_pair_out: wp.array[wp.vec2i],
+    collision_pairid_out: wp.array[wp.vec2i],
+    collision_worldid_out: wp.array[int],
+  ):
+    worldid, pairid = wp.tid()
+    pair = sensor_collision_pair[pairid]
+    if wp.static(ngeom_dataid > 1):
+      geom1, geom2 = pair[0], pair[1]
+      dataid_id = worldid % ngeom_dataid
+      if _mesh_missing(geom_dataid, geom1, geom_type[geom1], dataid_id) or _mesh_missing(
+        geom_dataid, geom2, geom_type[geom2], dataid_id
+      ):
+        return
+
+    cid = wp.atomic_add(ncollision_out, 0, 1)  # kernel_analyzer: ignore[atomic]
+    if cid >= naconmax_in:
+      return
+    collision_pair_out[cid] = pair
+    # -2: no contact, only the collision sensor result
+    collision_pairid_out[cid] = wp.vec2i(-2, pairid)
+    collision_worldid_out[cid] = worldid
+
+  return kernel
+
+
+def prepare_sensor_collision(m: Model, d: Data) -> Optional[tuple[Model, Data, CollisionContext]]:
+  """Allocates the scratch for collision sensors evaluated while contacts are disabled.
+
+  Returns a model and data scoped to the collision sensor pairs, with their own contact buffer,
+  and a collision context for them, or None if no collision sensor pair can produce a result.
+  Call it outside of `wp.capture_if`, then run `collision_sensor` on the returned values.
+  """
+  convex_pairs, primitive_pairs = _collision_table_pairs(m)
+  multiccd = not (m.opt.disableflags & DisableBit.MULTICCD)
+
+  def _count(g1: GeomType, g2: GeomType) -> int:
+    return int(m.sensor_collision_pair_type_count[upper_trid_index(len(GeomType), g1.value, g2.value)])
+
+  max_con = sum(_count(g1, g2) * PRIMITIVE_COLLISIONS[(g1, g2)][1] for g1, g2 in primitive_pairs)
+  ccd_count = 0
+  for g1, g2 in convex_pairs:
+    count = _count(g1, g2)
+    ccd_count += count
+    # the height field collider writes up to 4 contacts; other convex pairs depend on multiccd
+    max_con += count * (4 if g1 == GeomType.HFIELD or pair_uses_multiccd(g1, g2, multiccd) else 1)
+  sdf_count = sdf_pair_count(m.sensor_collision_pair_type_count)
+  max_con += sdf_count * MJ_MAXCONPAIR
+  if max_con == 0:
+    return None
+
+  # pairs no collider handles (e.g. plane-plane) still take a ctx.collision_pair entry each
+  nsensor_con = d.nworld * max(max_con, int(m.nsensorcollision))
+  nsensor_ccd = d.nworld * ccd_count
+  m_sensor = dataclasses.replace(
+    m,
+    geom_pair_type_count=m.sensor_collision_pair_type_count,
+    has_sdf_geom=sdf_count > 0,
+  )
+  # efc_address has width 0 so write_contact_entry does not initialize constraint addresses
+  sizes = {"naconmax": nsensor_con, "nmaxpyramid": 0}
+  unused = ("flex", "elem", "vert", "surfacevel")
+  sensor_contact = Contact(
+    **{
+      f.name: wp.empty(0 if f.name in unused else tuple(sizes[s] for s in f.type.shape), dtype=f.type.dtype)
+      for f in dataclasses.fields(Contact)
+    }
+  )
+  d_sensor = dataclasses.replace(
+    d,
+    contact=sensor_contact,
+    nacon=wp.empty(1, dtype=int),
+    ncollision=wp.empty(1, dtype=int),
+    naconmax=nsensor_con,
+    naccdmax=nsensor_ccd,
+  )
+  ctx = create_collision_context(nsensor_con)
+  prepare_convex_context(m_sensor, d_sensor, ctx, convex_pairs)
+  if sdf_count > 0:
+    prepare_sdf_context(m_sensor, d_sensor, ctx)
+  return m_sensor, d_sensor, ctx
+
+
+@event_scope
+def collision_sensor(m: Model, d: Data, ctx: CollisionContext):
+  """Runs the narrowphase on the collision sensor pairs only.
+
+  Takes the model, data and context returned by `prepare_sensor_collision`. Writes only
+  `ContactType.SENSOR` entries into that data's contact buffer, skips the broadphase and does
+  not invoke `m.callback.contactfilter`. Does not allocate, so it can run inside `wp.capture_if`.
+  """
+  d.ncollision.zero_()
+  d.nacon.zero_()
+  wp.launch(
+    _sensor_collision_pairs(m.geom_dataid.shape[0]),
+    dim=(d.nworld, m.nsensorcollision),
+    inputs=[m.geom_type, m.geom_dataid, m.sensor_collision_pair, d.naconmax],
+    outputs=[d.ncollision, ctx.collision_pair, ctx.collision_pairid, ctx.collision_worldid],
+  )
+  _narrowphase(m, d, ctx)
 
 
 @event_scope

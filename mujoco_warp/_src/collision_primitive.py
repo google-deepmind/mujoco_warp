@@ -1258,21 +1258,21 @@ def box_box_wrapper(
     )
 
 
-# Map of supported primitive collision functions
-_PRIMITIVE_COLLISIONS = {
-  (GeomType.PLANE, GeomType.SPHERE): plane_sphere_wrapper,
-  (GeomType.PLANE, GeomType.CAPSULE): plane_capsule_wrapper,
-  (GeomType.PLANE, GeomType.ELLIPSOID): plane_ellipsoid_wrapper,
-  (GeomType.PLANE, GeomType.CYLINDER): plane_cylinder_wrapper,
-  (GeomType.PLANE, GeomType.BOX): plane_box_wrapper,
-  (GeomType.PLANE, GeomType.MESH): plane_convex_wrapper,
-  (GeomType.SPHERE, GeomType.SPHERE): sphere_sphere_wrapper,
-  (GeomType.SPHERE, GeomType.CAPSULE): sphere_capsule_wrapper,
-  (GeomType.SPHERE, GeomType.CYLINDER): sphere_cylinder_wrapper,
-  (GeomType.SPHERE, GeomType.BOX): sphere_box_wrapper,
-  (GeomType.CAPSULE, GeomType.CAPSULE): capsule_capsule_wrapper,
-  (GeomType.CAPSULE, GeomType.BOX): capsule_box_wrapper,
-  (GeomType.BOX, GeomType.BOX): box_box_wrapper,
+# Map of supported primitive collision functions and the most contacts each writes for a pair
+PRIMITIVE_COLLISIONS = {
+  (GeomType.PLANE, GeomType.SPHERE): (plane_sphere_wrapper, 1),
+  (GeomType.PLANE, GeomType.CAPSULE): (plane_capsule_wrapper, 2),
+  (GeomType.PLANE, GeomType.ELLIPSOID): (plane_ellipsoid_wrapper, 1),
+  (GeomType.PLANE, GeomType.CYLINDER): (plane_cylinder_wrapper, 4),
+  (GeomType.PLANE, GeomType.BOX): (plane_box_wrapper, 8),
+  (GeomType.PLANE, GeomType.MESH): (plane_convex_wrapper, 4),
+  (GeomType.SPHERE, GeomType.SPHERE): (sphere_sphere_wrapper, 1),
+  (GeomType.SPHERE, GeomType.CAPSULE): (sphere_capsule_wrapper, 1),
+  (GeomType.SPHERE, GeomType.CYLINDER): (sphere_cylinder_wrapper, 1),
+  (GeomType.SPHERE, GeomType.BOX): (sphere_box_wrapper, 1),
+  (GeomType.CAPSULE, GeomType.CAPSULE): (capsule_capsule_wrapper, 2),
+  (GeomType.CAPSULE, GeomType.BOX): (capsule_box_wrapper, 2),
+  (GeomType.BOX, GeomType.BOX): (box_box_wrapper, 8),
 }
 
 
@@ -1477,13 +1477,16 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
   # that pair types of one model do not leak into the kernels of other models
   primitive_collision_types = []
   primitive_collision_func = []
-  for types, func in _PRIMITIVE_COLLISIONS.items():
+  for types, (func, _) in PRIMITIVE_COLLISIONS.items():
     if types not in collision_table:
       continue
     idx = upper_trid_index(len(GeomType), types[0].value, types[1].value)
     if m.geom_pair_type_count[idx]:
       primitive_collision_types.append(types)
       primitive_collision_func.append(func)
+
+  if not primitive_collision_types:
+    return
 
   wp.launch(
     _primitive_narrowphase(primitive_collision_types, primitive_collision_func),

@@ -18,6 +18,7 @@ from typing import Any, Callable, Optional, Tuple
 
 import warp as wp
 
+from mujoco_warp._src import collision_driver
 from mujoco_warp._src import history
 from mujoco_warp._src import math
 from mujoco_warp._src import ray
@@ -1166,7 +1167,7 @@ def _sensor_collision(
 ):
   conid = wp.tid()
 
-  if conid >= nacon_in[0]:
+  if conid >= wp.min(nacon_in[0], contact_dist_in.shape[0]):
     return
 
   if not (contact_type_in[conid] & ContactType.SENSOR):
@@ -1283,22 +1284,33 @@ def _compute_sensor_pos(
 
   # collision sensors (distance, normal, fromto)
   collision_mask = (1 << int(SensorType.GEOMDIST)) | (1 << int(SensorType.GEOMNORMAL)) | (1 << int(SensorType.GEOMFROMTO))
+  d_col = d
   if m.nsensorcollision and (type_mask & collision_mask):
     sensor_collision = wp.empty((d.nworld, m.nsensorcollision), dtype=wp.uint64)
+    # with contacts disabled, collision() writes no contacts, so the collision sensor pairs run
+    # their own narrowphase into scratch allocated here, outside of wp.capture_if
+    contacts_disabled = bool(m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT))
+    sensor_col = collision_driver.prepare_sensor_collision(m, d) if contacts_disabled else None
+    if sensor_col is not None:
+      d_col = sensor_col[1]
 
     def _run_collision():
       sensor_collision.fill_(0xFFFFFFFFFFFFFFFF)
+      if sensor_col is not None:
+        collision_driver.collision_sensor(*sensor_col)
+      elif contacts_disabled:
+        return
       wp.launch(
         _sensor_collision,
-        dim=d.naconmax,
+        dim=d_col.naconmax,
         inputs=[
           m.ngeom,
           m.nxn_pairid,
-          d.contact.dist,
-          d.contact.geom,
-          d.contact.worldid,
-          d.contact.type,
-          d.nacon,
+          d_col.contact.dist,
+          d_col.contact.geom,
+          d_col.contact.worldid,
+          d_col.contact.type,
+          d_col.nacon,
         ],
         outputs=[sensor_collision],
       )
@@ -1353,9 +1365,9 @@ def _compute_sensor_pos(
       d.subtree_com,
       d.ten_length,
       d.actuator_length,
-      d.contact.dist,
-      d.contact.pos,
-      d.contact.frame,
+      d_col.contact.dist,
+      d_col.contact.pos,
+      d_col.contact.frame,
       sensor_collision,
       sensor_compute,
       out_adr,
