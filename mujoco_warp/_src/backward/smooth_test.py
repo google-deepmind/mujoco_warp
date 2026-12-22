@@ -83,6 +83,41 @@ class SmoothTest(parameterized.TestCase):
     np.testing.assert_allclose(bc.adj_qpos.numpy(), [[-12], [0]][:nworld])
     np.testing.assert_allclose(bc.adj_qvel.numpy(), [[-8], [0]][:nworld])
 
+  def test_joint_servo_sparse_mass_lookup(self):
+    """The implicit actuator adjoint includes the slope term without the dense mass lookup."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="implicitfast" jacobian="sparse" timestep=".01"/>
+        <worldbody>
+          <body><joint name="slide" type="slide"/><geom size=".1"/></body>
+        </worldbody>
+        <actuator>
+          <general joint="slide" gaintype="affine" gainprm="3 0 2"/>
+        </actuator>
+      </mujoco>
+      """,
+      nconmax=0,
+      njmax=0,
+    )
+    d.ctrl.requires_grad = True
+    d.ctrl.fill_(0.3)
+    d.qvel.fill_(0.4)
+    mjw.forward(m, d)
+    bc = forward_bwd._create_backward_context(m, d)
+    bc.lam.fill_(1.2)
+    bc.adj_efc_Ma.fill_(0.8)
+    qacc_step = wp.full_like(d.qacc, 0.7)
+    for use_csr in (False, True):
+      if use_csr:
+        m.M_elemid = wp.empty((0, 0), dtype=int)
+      d.ctrl.grad.zero_()
+      bc.adj_qpos.zero_()
+      bc.adj_qvel.zero_()
+      smooth_bwd._actuation_backward(m, d, d, d, qacc_step, bc)
+      np.testing.assert_allclose(d.ctrl.grad.numpy(), [[1.2 * (3 + 2 * 0.4) + 0.01 * 0.8 * 0.7 * 2]], rtol=1e-6)
+      np.testing.assert_allclose(bc.adj_qvel.numpy(), [[1.2 * 0.3 * 2]], rtol=1e-6)
+
   @parameterized.product(nworld=(1, 2), contact=(False, True), fixed_bodies=(0, 129))
   def test_pose_projection(self, nworld, contact, fixed_bodies):
     mjm, _, m, d = test_data.fixture(
