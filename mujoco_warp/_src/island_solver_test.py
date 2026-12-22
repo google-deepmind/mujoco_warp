@@ -482,6 +482,7 @@ class IslandSolverTest(parameterized.TestCase):
 
   def test_blocked_cone_leaves(self):
     """A blocked group whose cone contact leaves the cone is factored again without it."""
+    self.enterContext(mock.patch.object(island, "MAX_TREE_NV", 100))
     # a body of 50 DOFs slides slowly on the plane; gravity lifts it off
     mjm, mjd, m, _ = test_data.fixture(
       xml="""
@@ -1122,6 +1123,7 @@ class IslandSolverTest(parameterized.TestCase):
 
   def test_wide_tree(self):
     """A group with a tree over two tiles wide (blocked) matches the world solver."""
+    self.enterContext(mock.patch.object(island, "MAX_TREE_NV", 100))
     n = 65
     chain = "".join(
       f'<body pos="0 0 .05"><joint type="hinge" axis="0 1 0"/><geom type="capsule" size=".02 .025"/>' for _ in range(n)
@@ -1587,6 +1589,43 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertEqual(d.island_groups.group_nv.shape[0] > 0, islands)
     mjw.forward(m, d)
     self.assertEqual(d.island_order, islands)
+
+  @parameterized.parameters((6, False, False), (6, True, False), (7, False, True))
+  def test_max_tree_nv(self, max_tree_nv, sleep, islands):
+    """Models with a tree wider than island.MAX_TREE_NV keep the world solver, sleeping or not."""
+    self.enterContext(mock.patch.object(island, "MAX_TREE_NV", max_tree_nv))
+    option = '<option jacobian="sparse"><flag sleep="enable"/></option>' if sleep else '<option jacobian="sparse"/>'
+    _, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        {option}
+        <worldbody>
+          <geom type="plane" size="10 10 .1"/>
+          <replicate count="8" offset="1 0 0">
+            <body pos="0 0 .099">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+          </replicate>
+          <body pos="8 0 .099">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+            <body pos="0 0 .2">
+              <joint type="hinge"/>
+              <geom type="box" size=".05 .05 .05"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertEqual(m.Minv_block_dofmax, 7)
+    self.assertEqual(island.island_rows(m), islands)
+    self.assertEqual(d.island_groups.group_nv.shape[0] > 0, islands)
+    _prefill(d)
+    mjw.forward(m, d)
+    self.assertEqual(d.island_order, islands)
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-4, atol=1e-4)
 
   def test_dense_rows_budget(self):
     """Dense rows leave room for the rows staying sparse: no overflow where all-sparse rows fit."""
