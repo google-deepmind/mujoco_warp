@@ -2449,6 +2449,96 @@ class CollisionTest(parameterized.TestCase):
     wp.launch(plane_convex_test, inputs=[convex], outputs=[dist], dim=1)
     self.assertTrue((dist.numpy() > 0.05).all())
 
+  @parameterized.named_parameters(
+    ("pruned", 0.205, 4),
+    ("early_exit", 0.214, 3),
+  )
+  def test_plane_convex_tilted_prism(self, z: float, expected_ncon: int):
+    """Tests plane_convex pruning (7 -> 4) and n <= 4 early exit (3) on a 16-gon prism."""
+    _, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>
+          <mesh name="prism" builtin="cone" params="16 1" scale="1 1 0.2"/>
+        </asset>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <body pos="0 0 {z}" euler="1 0 0">
+            <freejoint/>
+            <geom type="mesh" mesh="prism"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nconmax=8,
+    )
+    nacon, dist, pos, frame = _run_collision(m, d)
+    self.assertEqual(nacon, expected_ncon)
+    self.assertTrue((dist <= 0.0).all())
+    np.testing.assert_allclose(frame, np.tile([0.0, 0.0, 1.0], (expected_ncon, 1)), atol=1e-5)
+    for i in range(expected_ncon):
+      for j in range(i + 1, expected_ncon):
+        self.assertGreater(np.linalg.norm(pos[i] - pos[j]), 0.1)
+    # TODO(team): remove version check once mujoco >= 4.2.1 is required.
+    if util_pkg.check_version("mujoco>=4.2.1"):
+      self.assertEqual(mjd.ncon, expected_ncon)
+      np.testing.assert_allclose(np.sort(dist), np.sort(mjd.contact.dist[:expected_ncon]), atol=1e-4)
+
+  def test_plane_convex_rounded_square_max_area(self):
+    """Tests plane_convex keeps a near-max-area quad on a 40-vertex rounded square."""
+    r = 0.05
+    corners = (
+      (1.0 - r, 1.0 - r, 0.0, 0.5 * np.pi),
+      (r, 1.0 - r, 0.5 * np.pi, np.pi),
+      (r, r, np.pi, 1.5 * np.pi),
+      (1.0 - r, r, 1.5 * np.pi, 2.0 * np.pi),
+    )
+    ring = [
+      (cx + r * np.cos(th) - 0.5, cy + r * np.sin(th) - 0.5) for cx, cy, a0, a1 in corners for th in np.linspace(a0, a1, 10)
+    ]
+
+    def _quad_area(pts: np.ndarray) -> float:
+      p0, p1, p2, p3 = pts.astype(np.float64)
+      return 0.5 * max(
+        float(np.linalg.norm(np.cross(p0 - p1, p2 - p3))),
+        float(np.linalg.norm(np.cross(p0 - p2, p1 - p3))),
+        float(np.linalg.norm(np.cross(p0 - p3, p1 - p2))),
+      )
+
+    for shift in (0, 3, 7, 15, 29):
+      with self.subTest(shift=shift):
+        verts = " ".join(f"{x:.6f} {y:.6f} -0.1 {x:.6f} {y:.6f} 0.1" for x, y in (ring[(i + shift) % 40] for i in range(40)))
+        _, mjd, m, d = test_data.fixture(
+          xml=f"""
+          <mujoco>
+            <asset>
+              <mesh name="rsq" vertex="{verts}"/>
+            </asset>
+            <worldbody>
+              <geom type="plane" size="5 5 0.1"/>
+              <body pos="0 0 0.09">
+                <freejoint/>
+                <geom type="mesh" mesh="rsq"/>
+              </body>
+            </worldbody>
+          </mujoco>
+          """,
+          nconmax=8,
+        )
+        nacon, dist, pos, frame = _run_collision(m, d)
+        self.assertEqual(nacon, 4)
+        np.testing.assert_allclose(dist, -0.01, atol=1e-4)
+        np.testing.assert_allclose(frame, np.tile([0.0, 0.0, 1.0], (4, 1)), atol=1e-5)
+        # Exact anchored max quad area spans [0.9320, 0.9418] across all 40 vertices.
+        area = _quad_area(pos)
+        self.assertGreater(area, 0.931)
+        self.assertLess(area, 0.9425)
+        # TODO(team): remove version check once mujoco >= 4.2.1 is required.
+        if util_pkg.check_version("mujoco>=4.2.1"):
+          self.assertEqual(mjd.ncon, 4)
+          np.testing.assert_allclose(dist, mjd.contact.dist[:4], atol=1e-4)
+          self.assertGreater(_quad_area(mjd.contact.pos[:4]), 0.931)
+
   @parameterized.product(
     margin_type=["geom", "pair"],
     multiccd=["enable", "disable"],
