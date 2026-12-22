@@ -18,6 +18,7 @@ Meshes and heightfields share triangle GASes across worlds. Analytic geoms insta
 unit cube and reuse the ray intersections in ray.py. Worlds occupy separate grid cells;
 bounded geometry must remain within each cell's extent. Planes are intersected separately.
 The surfaces of 2D and 3D flexes are moved into their world's cell and refit every frame.
+A scene of only static geoms is not refit every frame.
 
 1D flexes and splats are unsupported.
 """
@@ -355,6 +356,12 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
       outputs=[records],
     )
 
+  # kinematics computes the poses of static geoms only in make_data, so a scene of only static
+  # geoms need not be refit every frame.
+  enabled = rc.enabled_geom_ids.numpy()
+  bodyid = mjm.geom_bodyid[enabled]
+  all_static = not flexes and bool(np.all((mjm.body_weldid[bodyid] == 0) & (mjm.body_mocapid[mjm.body_rootid[bodyid]] == -1)))
+
   scene = OptixScene(
     mesh_traversable=mesh_traversable,
     hfield_traversable=hfield_traversable,
@@ -368,6 +375,7 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
     flexes=flexes,
     flex_accels=tuple(flex_accels),
     flexvert_norm=flexvert_norm,
+    all_static=all_static,
   )
   wp.launch(
     write_instances,
@@ -399,9 +407,31 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
   rc.optix = scene
 
 
+# Model fields that place static geoms, shape their instances or set their visibility.
+_STATIC_GEOM_FIELDS = (
+  "body_pos",
+  "body_quat",
+  "geom_dataid",
+  "geom_matid",
+  "geom_size",
+  "geom_pos",
+  "geom_quat",
+  "geom_rgba",
+  "mat_rgba",
+)
+
+
 def refit_scene_bvh(m: Model, d: Data, rc: RenderContext):
-  """Move every instance to its geom's current pose and refit the scene in place."""
+  """Move every instance to its geom's current pose and refit the scene in place.
+
+  A scene of only static geoms is refit on the first call, after `OptixScene.static_dirty` is
+  set, and on every call while a field in `_STATIC_GEOM_FIELDS` varies per world.
+  """
   scene = rc.optix
+  if scene.all_static:
+    if not scene.static_dirty and all(getattr(m, f).shape[0] == 1 for f in _STATIC_GEOM_FIELDS):
+      return
+    scene.static_dirty = False
   wp.launch(
     scene.write_instances,
     dim=scene.instances.shape,
