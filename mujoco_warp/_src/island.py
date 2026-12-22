@@ -137,7 +137,7 @@ def _world_can_sleep(
   for t in range(ntree):
     if tree_awake_in[worldid, t] == 1:
       policy = tree_sleep_policy[policy_id, t]
-      if policy == SleepPolicy.AUTO or policy == SleepPolicy.AUTO_ALLOWED:
+      if policy == SleepPolicy.AUTO or policy == SleepPolicy.AUTO_ALLOWED or policy == SleepPolicy.ALLOWED:
         can_sleep = 1
         break
   world_can_sleep_out[worldid] = can_sleep

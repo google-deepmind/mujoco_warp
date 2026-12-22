@@ -436,12 +436,16 @@ class SleepPolicy(enum.IntEnum):
     AUTO: compiler chooses sleep policy
     AUTO_NEVER: compiler sleep policy: never
     AUTO_ALLOWED: compiler sleep policy: allowed
+    NEVER: user sleep policy: never
+    ALLOWED: user sleep policy: allowed
   """
 
   AUTO = mujoco.mjtSleepPolicy.mjSLEEP_AUTO
   AUTO_NEVER = mujoco.mjtSleepPolicy.mjSLEEP_AUTO_NEVER
   AUTO_ALLOWED = mujoco.mjtSleepPolicy.mjSLEEP_AUTO_ALLOWED
-  # unsupported: NEVER, ALLOWED, INIT
+  NEVER = mujoco.mjtSleepPolicy.mjSLEEP_NEVER
+  ALLOWED = mujoco.mjtSleepPolicy.mjSLEEP_ALLOWED
+  # unsupported: INIT
 
 
 class SleepState(enum.IntEnum):

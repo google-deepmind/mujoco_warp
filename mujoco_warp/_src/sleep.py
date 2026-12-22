@@ -400,7 +400,7 @@ def _tree_can_sleep(
   sleep_tolerance: float,
 ) -> bool:
   policy = tree_sleep_policy[worldid % tree_sleep_policy.shape[0], treeid]
-  if policy == SleepPolicy.AUTO_NEVER:
+  if policy == SleepPolicy.AUTO_NEVER or policy == SleepPolicy.NEVER:
     return False
 
   # check xfrc_applied
