@@ -1723,17 +1723,16 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     m.plugin.append(mjm.plugin[p])
     start = mjm.plugin_attradr[p]
     end = mjm.plugin_attradr[p + 1] if p + 1 < mjm.nplugin else len(mjm.plugin_attr)
-    values = mjm.plugin_attr[start:end]
-    attr_values = []
-    current = []
-    for v in values:
-      if v == 0:
-        if current:
-          s = "".join(chr(int(x)) for x in current)
-          attr_values.append(float(s))
-          current = []
-      else:
-        current.append(v)
+    # null-terminated strings, empty for attributes that the model does not set
+    values = mjm.plugin_attr[start:end].tobytes().split(b"\0")[:-1]
+    attr_values = [float(v) if v else 0.0 for v in values]
+    unset = [k for k, v in enumerate(values) if not v]
+    if unset:
+      name = mujoco.mj_id2name(mjm, mujoco.mjtObj.mjOBJ_PLUGIN, p)
+      warnings.warn(
+        f"Plugin instance '{name}' does not set the attributes at positions {unset}. MuJoCo Warp reads them as 0, not as the "
+        "plugin's defaults."
+      )
     if len(attr_values) > types._NPLUGINATTR:
       raise ValueError(f"Plugin has {len(attr_values)} attributes, which exceeds the maximum of {types._NPLUGINATTR}. ")
     # pad with zeros to _NPLUGINATTR
