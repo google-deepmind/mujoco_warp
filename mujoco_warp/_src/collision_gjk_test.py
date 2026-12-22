@@ -13,6 +13,8 @@
 # limitations under the License.
 # ==============================================================================
 
+import itertools
+
 import numpy as np
 import warp as wp
 from absl.testing import absltest
@@ -30,7 +32,12 @@ from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import make_gjk_geom
 from mujoco_warp._src.collision_core import mesh_extrema_index
 from mujoco_warp._src.collision_gjk import FLOAT_MAX
+from mujoco_warp._src.collision_gjk import _S1D
+from mujoco_warp._src.collision_gjk import _S2D
 from mujoco_warp._src.collision_gjk import _polygon_quad
+from mujoco_warp._src.collision_gjk import _project_origin_line
+from mujoco_warp._src.collision_gjk import _project_origin_plane
+from mujoco_warp._src.collision_gjk import _tri_affine_coord
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import gjk
 from mujoco_warp._src.collision_gjk import gjk_phase
@@ -3025,6 +3032,260 @@ class GJKTest(parameterized.TestCase):
       self.assertEqual(int(dim_out.numpy()[0]), 0)
       self.assertEqual(int(needs_epa_out.numpy()[0]), 0)
       self.assertEqual(int(ncon_out.numpy()[0]), 0)
+
+  def test_s1d(self):
+    """Test _S1D endpoint, interior, near-origin tilted, and duplicate segments."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _kernel(
+      # In:
+      s1: wp.array[wp.vec3],
+      s2: wp.array[wp.vec3],
+      # Out:
+      out: wp.array[wp.vec2],
+    ):
+      i = wp.tid()
+      out[i] = _S1D(s1[i], s2[i])
+
+    # (s1, s2, expected_lambda or None to assert closest point norm < 2e-4)
+    cases = [
+      ([0.0, 1.0, 0.0], [10.0, 1.0, 0.0], [1.0, 0.0]),
+      ([1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 0.0]),
+      ([2.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0]),
+      ([-1.0, 2.0, 0.0], [3.0, 2.0, 0.0], [0.75, 0.25]),
+      # tilted segment crosses near s1=(0, 1e-4, 0), must not jump to s2=(10, -1e-4, 0)
+      ([0.0, 1e-4, 0.0], [10.0, -1e-4, 0.0], None),
+      ([2.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0]),
+    ]
+    s1_in, s2_in, _ = zip(*cases)
+    out = wp.full(len(cases), wp.vec2(wp.nan, wp.nan), dtype=wp.vec2)
+    wp.launch(
+      _kernel,
+      dim=len(cases),
+      inputs=[
+        wp.array(np.array(s1_in, dtype=np.float32), dtype=wp.vec3),
+        wp.array(np.array(s2_in, dtype=np.float32), dtype=wp.vec3),
+      ],
+      outputs=[out],
+    )
+    res = out.numpy()
+    self.assertTrue(np.all(np.isfinite(res)))
+    for (s1, s2, expected), lam in zip(cases, res):
+      if expected is None:
+        pt = lam[0] * np.array(s1, dtype=np.float32) + lam[1] * np.array(s2, dtype=np.float32)
+        self.assertLess(np.linalg.norm(pt), 2e-4)
+      else:
+        np.testing.assert_allclose(lam, expected, atol=1e-6)
+
+  def test_project_origin_line(self):
+    """Test _project_origin_line on duplicate and tilted segments."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _kernel(
+      # In:
+      v1: wp.array[wp.vec3],
+      v2: wp.array[wp.vec3],
+      # Out:
+      pts_out: wp.array[wp.vec3],
+      ret_out: wp.array[int],
+    ):
+      i = wp.tid()
+      p, ret = _project_origin_line(v1[i], v2[i])
+      pts_out[i] = p
+      ret_out[i] = ret
+
+    # (v1, v2, expected_ret, expected_pt)
+    cases = [
+      ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1, None),
+      ([0.0, 1e-4, 0.0], [10.0, -1e-4, 0.0], 0, [2e-9, 1e-4, 0.0]),
+    ]
+    v1_in, v2_in, _, _ = zip(*cases)
+    pts_out = wp.full(len(cases), wp.vec3(wp.nan, wp.nan, wp.nan), dtype=wp.vec3)
+    ret_out = wp.full(len(cases), -1, dtype=int)
+    wp.launch(
+      _kernel,
+      dim=len(cases),
+      inputs=[
+        wp.array(np.array(v1_in, dtype=np.float32), dtype=wp.vec3),
+        wp.array(np.array(v2_in, dtype=np.float32), dtype=wp.vec3),
+      ],
+      outputs=[pts_out, ret_out],
+    )
+    pts = pts_out.numpy()
+    rets = ret_out.numpy()
+    self.assertTrue(np.all(np.isfinite(pts)))
+    for (_, _, expected_ret, expected_pt), pt, ret in zip(cases, pts, rets):
+      self.assertEqual(ret, expected_ret)
+      if expected_pt is not None:
+        np.testing.assert_allclose(pt, expected_pt, atol=1e-7)
+
+  def test_s2d(self):
+    """Test _S2D collinear fallback across all permutations and vertex cases."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _kernel(
+      # In:
+      s1: wp.array[wp.vec3],
+      s2: wp.array[wp.vec3],
+      s3: wp.array[wp.vec3],
+      # Out:
+      out: wp.array[wp.vec3],
+    ):
+      i = wp.tid()
+      out[i] = _S2D(s1[i], s2[i], s3[i])
+
+    # (s1, s2, s3, expected_closest)
+    col_pts = ([2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.5, 0.0, 0.0])
+    cases = [(*perm, [0.5, 0.0, 0.0]) for perm in itertools.permutations(col_pts)]
+    cases.append(([2.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.5, 0.0, 0.0]))
+    cases.append(([0.0, 1.0, 0.0], [10.0, 1.0, 0.0], [0.0, 10.0, 0.0], [0.0, 1.0, 0.0]))
+    s1_in, s2_in, s3_in, _ = zip(*cases)
+    out = wp.full(len(cases), wp.vec3(wp.nan, wp.nan, wp.nan), dtype=wp.vec3)
+    wp.launch(
+      _kernel,
+      dim=len(cases),
+      inputs=[
+        wp.array(np.array(s1_in, dtype=np.float32), dtype=wp.vec3),
+        wp.array(np.array(s2_in, dtype=np.float32), dtype=wp.vec3),
+        wp.array(np.array(s3_in, dtype=np.float32), dtype=wp.vec3),
+      ],
+      outputs=[out],
+    )
+    res = out.numpy()
+    self.assertTrue(np.all(np.isfinite(res)))
+    for (s1, s2, s3, expected_pt), lam in zip(cases, res):
+      closest = (
+        lam[0] * np.array(s1, dtype=np.float32)
+        + lam[1] * np.array(s2, dtype=np.float32)
+        + lam[2] * np.array(s3, dtype=np.float32)
+      )
+      np.testing.assert_allclose(closest, expected_pt, atol=1e-6)
+    np.testing.assert_allclose(res[-1], [1.0, 0.0, 0.0], atol=1e-6)
+
+  def test_project_origin_plane(self):
+    """Test _project_origin_plane on needle triangles, scales, and degenerate inputs."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _kernel(
+      # In:
+      v1: wp.array[wp.vec3],
+      v2: wp.array[wp.vec3],
+      v3: wp.array[wp.vec3],
+      # Out:
+      pts_out: wp.array[wp.vec3],
+      ret_out: wp.array[int],
+    ):
+      i = wp.tid()
+      p, ret = _project_origin_plane(v1[i], v2[i], v3[i])
+      pts_out[i] = p
+      ret_out[i] = ret
+
+    # deterministic orthonormal rotation for 20,000:1 needle triangle
+    angle1, angle2 = 0.7, -0.45
+    rx = np.array([[1, 0, 0], [0, np.cos(angle1), -np.sin(angle1)], [0, np.sin(angle1), np.cos(angle1)]])
+    ry = np.array([[np.cos(angle2), 0, np.sin(angle2)], [0, 1, 0], [-np.sin(angle2), 0, np.cos(angle2)]])
+    rot = rx @ ry
+    needle_base = [
+      rot @ np.array([0.0, 0.0, 0.3]),
+      rot @ np.array([5e-5, 0.0, 0.3]),
+      rot @ np.array([0.7, 1.0, 0.3]),
+    ]
+    needle_exact = rot @ np.array([0.0, 0.0, 0.3])
+
+    # (v1, v2, v3, expected_ret, expected_pt, rtol, atol)
+    tri_cancel = ([0.0, 0.0, 1e-4], [1e-8, 0.0, 1e-4], [1.0, 1.0, 1e-4])
+    cases = [(*p, 0, [0.0, 0.0, 1e-4], 1e-7, 1e-7) for p in itertools.permutations(tri_cancel)]
+    cases += [(*p, 0, needle_exact, 1e-7, 2e-4) for p in itertools.permutations(needle_base)]
+    for s in (1e-10, 1e-6, 1.0, 1e6, 5e9):
+      cases.append(([s, 0.0, s], [0.0, s, s], [0.0, 0.0, s], 0, [0.0, 0.0, s], 1e-5, 0.0))
+    cases += [
+      ([0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [2.0, 0.0, 1.0], 1, None, 0.0, 0.0),
+      ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1, None, 0.0, 0.0),
+      (rot @ [0.0, 0.0, 1.0], rot @ [0.3, 0.0, 1.0], rot @ [1.0, 0.0, 1.0], 1, None, 0.0, 0.0),
+    ]
+    v1_in, v2_in, v3_in, *_ = zip(*cases)
+    pts_out = wp.full(len(cases), wp.vec3(wp.nan, wp.nan, wp.nan), dtype=wp.vec3)
+    ret_out = wp.full(len(cases), -1, dtype=int)
+    wp.launch(
+      _kernel,
+      dim=len(cases),
+      inputs=[
+        wp.array(np.array(v1_in, dtype=np.float32), dtype=wp.vec3),
+        wp.array(np.array(v2_in, dtype=np.float32), dtype=wp.vec3),
+        wp.array(np.array(v3_in, dtype=np.float32), dtype=wp.vec3),
+      ],
+      outputs=[pts_out, ret_out],
+    )
+    pts = pts_out.numpy()
+    rets = ret_out.numpy()
+    self.assertTrue(np.all(np.isfinite(pts)))
+    for (_, _, _, expected_ret, expected_pt, rtol, atol), pt, ret in zip(cases, pts, rets):
+      self.assertEqual(ret, expected_ret)
+      if expected_pt is not None:
+        np.testing.assert_allclose(pt, expected_pt, rtol=rtol, atol=atol)
+
+  def test_tri_affine_coord(self):
+    """Test _tri_affine_coord far from the origin, exterior, and on degenerate triangles."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _kernel(
+      # In:
+      v1: wp.array[wp.vec3],
+      v2: wp.array[wp.vec3],
+      v3: wp.array[wp.vec3],
+      p: wp.array[wp.vec3],
+      # Out:
+      out: wp.array[wp.vec3],
+    ):
+      i = wp.tid()
+      out[i] = _tri_affine_coord(v1[i], v2[i], v3[i], p[i])
+
+    d, h = np.float32(100.0), np.float32(0.01)
+    v1_off = np.array([d, d, 0.0], dtype=np.float32)
+    v2_off = np.array([d + h, d, 0.0], dtype=np.float32)
+    v3_off = np.array([d, d + h, 0.0], dtype=np.float32)
+    p_mid = (v1_off + v2_off + v3_off) / np.float32(3.0)
+
+    # (v1, v2, v3, p, expected, rtol, atol)
+    cases = [
+      # D=100, h=0.01 centroid gives [1/3, 1/3, 1/3] summing to 1
+      (v1_off, v2_off, v3_off, p_mid, [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], 0.0, 1e-3),
+      # far-exterior p avoids cancellation
+      (
+        [0.0, 0.0, 0.0],
+        [0.01, 0.0, 0.0],
+        [0.0, 0.01, 0.0],
+        [100.0, 100.0, 0.0],
+        [-19999.0, 10000.0, 10000.0],
+        1e-4,
+        0.0,
+      ),
+      # degenerate collinear and coincident triangles return (1, 0, 0) instead of NaN
+      ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.5, 0.0, 0.0], [1.0, 0.0, 0.0], 0.0, 0.0),
+      ([1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 0.0, 0.0], 0.0, 0.0),
+      # needle with apex first: exact vertex v2 -> (0, 1, 0)
+      ([1.0, 1.0, 1e-4], [0.0, 0.0, 1e-4], [1e-8, 0.0, 1e-4], [0.0, 0.0, 1e-4], [0.0, 1.0, 0.0], 0.0, 1e-6),
+      # exact vertex on off-origin triangle
+      (v1_off, v2_off, v3_off, v2_off, [0.0, 1.0, 0.0], 0.0, 0.0),
+    ]
+    v1_in, v2_in, v3_in, p_in, *_ = zip(*cases)
+    out = wp.full(len(cases), wp.vec3(wp.nan, wp.nan, wp.nan), dtype=wp.vec3)
+    wp.launch(
+      _kernel,
+      dim=len(cases),
+      inputs=[
+        wp.array(np.array(v1_in, dtype=np.float32), dtype=wp.vec3),
+        wp.array(np.array(v2_in, dtype=np.float32), dtype=wp.vec3),
+        wp.array(np.array(v3_in, dtype=np.float32), dtype=wp.vec3),
+        wp.array(np.array(p_in, dtype=np.float32), dtype=wp.vec3),
+      ],
+      outputs=[out],
+    )
+    res = out.numpy()
+    self.assertTrue(np.all(np.isfinite(res)))
+    for (_, _, _, _, expected, rtol, atol), actual in zip(cases, res):
+      np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
+    self.assertAlmostEqual(float(np.sum(res[0])), 1.0, places=5)
 
 
 if __name__ == "__main__":
