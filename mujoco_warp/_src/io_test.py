@@ -2321,6 +2321,61 @@ class IOTest(parameterized.TestCase):
       """
       )
 
+  def test_shared_geom_plugin_instance(self):
+    """Tests geoms that share a plugin instance, next to an instance that no geom uses."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <extension>
+          <plugin plugin="mujoco.sdf.torus">
+            <instance name="unused">
+              <config key="radius1" value="0.5"/>
+              <config key="radius2" value="0.25"/>
+            </instance>
+            <instance name="shared">
+              <config key="radius1" value="0.35"/>
+              <config key="radius2" value="0.15"/>
+            </instance>
+            <instance name="single">
+              <config key="radius1" value="0.4"/>
+              <config key="radius2" value="0.1"/>
+            </instance>
+          </plugin>
+        </extension>
+        <asset>
+          <mesh name="shared"><plugin instance="shared"/></mesh>
+          <mesh name="single"><plugin instance="single"/></mesh>
+        </asset>
+        <worldbody>
+          <geom type="plane" size="10 10 .001"/>
+          <body pos="0 0 1">
+            <freejoint/>
+            <geom type="sdf" mesh="single"><plugin instance="single"/></geom>
+          </body>
+          <body pos="2 0 1">
+            <freejoint/>
+            <geom type="sdf" mesh="shared"><plugin instance="shared"/></geom>
+          </body>
+          <body pos="4 0 1">
+            <freejoint/>
+            <geom type="sdf" mesh="shared"><plugin instance="shared"/></geom>
+          </body>
+          <body pos="6 0 1">
+            <freejoint/>
+            <geom type="sdf" mesh="shared"><plugin instance="shared"/></geom>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    self.assertEqual(m.nplugin, 2)
+    index = m.geom_plugin_index.numpy()
+    self.assertEqual(index[0], -1)
+    np.testing.assert_array_equal(index[2:], np.full(3, index[2]))
+    np.testing.assert_array_equal(m.plugin.numpy()[index[1:]], mjm.plugin[mjm.geom_plugin[1:]])
+    np.testing.assert_allclose(m.plugin_attr.numpy()[index[1:], :2], [[0.4, 0.1]] + 3 * [[0.35, 0.15]])
+
   def test_contact_sensor_maxmatch(self):
     _, _, m, _ = test_data.fixture(
       xml="""
