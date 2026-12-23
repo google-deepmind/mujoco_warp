@@ -11617,11 +11617,14 @@ def solve_megakernel_onchip(
                 for c4 in range(4):
                   rb = rows + c4 * wp.static(TSP)
                   a = dact4[c4] * wp.tile_extract(sf, rb + tid)
-                  for j4 in range(wp.static(TSP4)):
-                    v4 = fget4(sf, rb + 4 * j4)
-                    for c in range(4):
-                      if 4 * j4 + c < wp.static(TS):
-                        hm[4 * j4 + c] += a * v4[c]
+                  # (with two warps a sparse row often leaves a whole warp nothing to add, which
+                  # then skips it; in one warp a row nearly always has a thread to add)
+                  if wp.static(ONE_WARP) or a != 0.0:
+                    for j4 in range(wp.static(TSP4)):
+                      v4 = fget4(sf, rb + 4 * j4)
+                      for c in range(4):
+                        if 4 * j4 + c < wp.static(TS):
+                          hm[4 * j4 + c] += a * v4[c]
             if g >= nr4:
               # the buffer of this group is the one that the next request but one fills
               tile_sync()
