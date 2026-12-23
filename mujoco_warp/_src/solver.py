@@ -10482,7 +10482,7 @@ asm volatile("cp.async.wait_group 0;\\n" ::: "memory");
 def _copies_wait(): ...
 
 
-# The on-chip tier of the megakernel: worlds of at most a Hessian tile of dofs. A block solves a
+# The on-chip tier of the megakernel: worlds of at most _ONCHIP_MAX_NV dofs. A block solves a
 # world from the warmstart to the result, with thread t owning dof t: its entries of the vectors
 # and its rows of M and of the Hessian's factor stay in registers, and the Jacobian rows and the
 # row values in shared memory. Rows past the shared budget stay in global memory and pass
@@ -10506,11 +10506,14 @@ _ONCHIP_BOUND_MAX_DOFS = 10
 # in turn: a group is requested while the group before it is used.
 _ONCHIP_STAGE_ROWS = 4
 _ONCHIP_STAGE_BUFFERS = 2
+# The largest model the tier takes (measured: models of 49 to 51 DOFs gain on most GPUs; of 54 to
+# 60 DOFs only on workstation GPUs, of 66 on none). At most 63: nv_pad must fit a block.
+_ONCHIP_MAX_NV = 52
 
 
 def _megakernel_onchip(m: types.Model, d: types.Data) -> bool:
   """Whether the megakernel of a model is the on-chip tier."""
-  if not d.qacc.device.is_cuda or m.nv > types.H_ONE_TILE_MAX:
+  if not d.qacc.device.is_cuda or m.nv > _ONCHIP_MAX_NV:
     return False
   # elliptic cones: one warp and a dense Jacobian (measured: a block of two warps does not beat
   # the megakernel there; sparse elliptic models keep the megakernel's incremental Hessian)
@@ -10604,10 +10607,10 @@ def solve_megakernel_onchip(
   elif nv > 32:
     # two warps: 4 blocks per SM, which leaves a thread all 255 registers
     threads_per_sm = 256
-    if arch >= 100 and not groups:
+    if arch >= 100 and not groups and nv <= 48:
       # 5 blocks: sm_100 and newer fit a world's kernel into the registers that leaves with 56
       # bytes per thread spilled (measured; sm_90 and older spill 300 and more, against 48 to
-      # 192 at 4 blocks)
+      # 192 at 4 blocks; above 48 dofs 4 blocks are faster on sm_100 and newer too)
       threads_per_sm = 320
   NR = nr_shared  # rows whose Jacobian row is held in shared memory
   NRV = nr_values  # rows whose values are, NR or more
@@ -11614,11 +11617,15 @@ def solve_megakernel_onchip(
                 for c4 in range(4):
                   rb = rows + c4 * wp.static(TSP)
                   a = dact4[c4] * wp.tile_extract(sf, rb + tid)
-                  for j4 in range(wp.static(TSP4)):
-                    v4 = fget4(sf, rb + 4 * j4)
-                    for c in range(4):
-                      if 4 * j4 + c < wp.static(TS):
-                        hm[4 * j4 + c] += a * v4[c]
+                  # (with two warps a sparse row often leaves a whole warp nothing to add, which
+                  # then skips it; in one warp a row nearly always has a thread to add; island
+                  # groups are not measured with it)
+                  if wp.static(ONE_WARP or ISLAND) or a != 0.0:
+                    for j4 in range(wp.static(TSP4)):
+                      v4 = fget4(sf, rb + 4 * j4)
+                      for c in range(4):
+                        if 4 * j4 + c < wp.static(TS):
+                          hm[4 * j4 + c] += a * v4[c]
             if g >= nr4:
               # the buffer of this group is the one that the next request but one fills
               tile_sync()

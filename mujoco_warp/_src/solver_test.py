@@ -380,8 +380,11 @@ def _world_solver(m):
   m.opt.disableflags |= int(types.DisableBit.ISLAND)
 
 
-def _megakernel_fixture(cone, jacobian, nbox, condim=3):
-  """Boxes on a plane, in four worlds that need different numbers of iterations."""
+def _megakernel_fixture(cone, jacobian, nbox, condim=3, slider=False):
+  """Boxes on a plane, in four worlds that need different numbers of iterations.
+
+  slider: one more box, on a slide joint (a model of 6 nbox + 1 dofs).
+  """
   nworld = 4
   # (torsional and rolling friction large enough for their rows to matter)
   default = ""
@@ -390,6 +393,13 @@ def _megakernel_fixture(cone, jacobian, nbox, condim=3):
       <default>
         <geom condim="{condim}" friction="1 .3 .3"/>
       </default>"""
+  slider_body = ""
+  if slider:
+    slider_body = """
+        <body pos="0 1 .095">
+          <joint type="slide" axis="1 0 0"/>
+          <geom type="box" size=".1 .1 .1"/>
+        </body>"""
   _, _, m, d = test_data.fixture(
     xml=f"""
     <mujoco>
@@ -402,6 +412,7 @@ def _megakernel_fixture(cone, jacobian, nbox, condim=3):
             <geom type="box" size=".1 .1 .1"/>
           </body>
         </replicate>
+        {slider_body}
       </worldbody>
     </mujoco>
     """,
@@ -917,6 +928,9 @@ class SolverTest(parameterized.TestCase):
     (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3),
     # more dofs than a warp has threads
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 6),
+    # more dofs than a Hessian of one tile has, whose padded rows fill a block of two warps
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 8, None, 3, True),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 8, None, 3, True),
     # more rows than the block holds in shared memory, and values of more rows than Jacobian rows
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3, 2560),
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 6, 4096),
@@ -924,9 +938,9 @@ class SolverTest(parameterized.TestCase):
     (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3, None, 6),
     (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3, 2560, 6),
   )
-  def test_megakernel_onchip(self, cone, jacobian, nbox, shared_bytes=None, condim=3):
+  def test_megakernel_onchip(self, cone, jacobian, nbox, shared_bytes=None, condim=3, slider=False):
     """The solve of a world in one block gives the same solve as the launch per phase."""
-    m, d = _megakernel_fixture(cone, jacobian, nbox, condim)
+    m, d = _megakernel_fixture(cone, jacobian, nbox, condim, slider)
     if shared_bytes is not None:
       self.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", shared_bytes))
       # (so few rows held would leave the model to the megakernel)
