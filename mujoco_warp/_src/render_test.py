@@ -2674,7 +2674,7 @@ class RenderTest(parameterized.TestCase):
   def test_optix_aabb_range(self):
     """Tests render_optix.aabb_range hit, miss, interior, subnormal, empty, and max_dist cases."""
 
-    @wp.kernel
+    @wp.kernel(module="unique", enable_backward=False)
     def _eval_aabb_range(
       pnts: wp.array[wp.vec3],
       vecs: wp.array[wp.vec3],

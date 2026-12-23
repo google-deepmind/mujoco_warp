@@ -349,7 +349,7 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
       sbt_offset = _TRIANGLE_SBT_OFFSET
       if wp.static(track_world_bounds):
         if dataid >= 0:
-          center = pos + wp.vec3(rot[0, 2], rot[1, 2], rot[2, 2]) * hfield_bounds_zcenter[dataid]
+          center = pos + rot[:, 2] * hfield_bounds_zcenter[dataid]
           ext = _obb_half_extent(rot, hfield_bounds_size[dataid])
     elif gtype == GeomType.MESH or gtype == GeomType.SDF:
       dataid = geom_dataid[worldid % geom_dataid.shape[0], gi]
