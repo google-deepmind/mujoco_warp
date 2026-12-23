@@ -1711,15 +1711,15 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     vert_globalid = mjm.mesh_graph[graphadr + 2 + numvert : graphadr + 2 + 2 * numvert]
     m.mesh_graphvert[vertadr : vertadr + numvert] = mjm.mesh_vert[vertadr + vert_globalid]
 
-  # filter plugins for only geom plugins, drop the rest
+  # filter plugins for only geom plugins, drop the rest; geoms may share a plugin instance
+  has_plugin = mjm.geom_plugin != -1
+  instances, instance_index = np.unique(mjm.geom_plugin[has_plugin], return_inverse=True)
+  m.nplugin = len(instances)
   m.plugin, m.plugin_attr = [], []
   m.geom_plugin_index = np.full_like(mjm.geom_type, -1)
+  m.geom_plugin_index[has_plugin] = instance_index
 
-  for i in range(len(mjm.geom_plugin)):
-    if mjm.geom_plugin[i] == -1:
-      continue
-    p = mjm.geom_plugin[i]
-    m.geom_plugin_index[i] = len(m.plugin)
+  for p in instances:
     m.plugin.append(mjm.plugin[p])
     start = mjm.plugin_attradr[p]
     end = mjm.plugin_attradr[p + 1] if p + 1 < mjm.nplugin else len(mjm.plugin_attr)
