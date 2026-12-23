@@ -2278,6 +2278,48 @@ class SensorTest(parameterized.TestCase):
       self.assertLess(sensordata[1, 2], 300.0)
       self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
 
+  @parameterized.product(nworld=(1, 2), cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC))
+  def test_touch_sensor_adhesion(self, nworld, cone):
+    """Tests touch sensor subtracts contact adhesion force."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom name="floor" type="plane" size="5 5 0.1"/>
+          <body pos="0 0 0.095">
+            <freejoint/>
+            <geom type="sphere" size="0.1" mass="1" adhesion="5.0"/>
+            <site name="s" type="sphere" size="0.11"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <touch site="s"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.cone": cone},
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2] = 0.0999
+      d.qpos.assign(qpos)
+      mjd1 = mujoco.MjData(mjm)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    sensordata = d.sensordata.numpy()
+    for w in range(nworld):
+      _assert_eq(sensordata[w], mjds[w].sensordata, f"sensordata_world_{w}")
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+
   @parameterized.product(
     nworld=(1, 2),
     case=(
