@@ -3103,6 +3103,99 @@ class WakeTest(parameterized.TestCase):
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
   @parameterized.parameters(1, 2)
+  def test_mocap_coupling_prevents_sleep(self, nworld):
+    """Trees coupled to a mocap body stay awake, and fall once released."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sleep_tolerance="0.01">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <body name="platform" mocap="true" pos="0 0 -0.05">
+            <geom type="box" size="1 1 0.05"/>
+          </body>
+          <body name="gripper" mocap="true" pos="3 0 0">
+            <site name="gripper" pos="1 0 0"/>
+          </body>
+          <body name="box" pos="0 0 0.05">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05"/>
+          </body>
+          <body name="welded" pos="3 0 0">
+            <freejoint/>
+            <geom size="0.05"/>
+          </body>
+          <body name="connected" pos="4 0 0">
+            <freejoint/>
+            <geom size="0.05"/>
+            <site name="connected"/>
+          </body>
+        </worldbody>
+        <equality>
+          <weld body1="gripper" body2="welded"/>
+          <connect site1="connected" site2="gripper"/>
+        </equality>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    with wp.ScopedCapture() as capture:
+      mjwarp.step(m, d)
+
+    # settle, then check every phase of the sleep countdown
+    for i in range(10 * types.MJ_MINAWAKE):
+      wp.capture_launch(capture.graph)
+      if i >= 8 * types.MJ_MINAWAKE:
+        np.testing.assert_array_equal(d.tree_awake.numpy(), 1, err_msg=f"step {i}")
+    self.assertLess(np.abs(d.qvel.numpy()).max(), 0.01)
+    z_rest = d.xpos.numpy()[:, m.body_treeid.numpy() >= 0, 2]
+
+    # release the trees of the last world only: move the platform away and deactivate the equalities
+    mocap_pos = d.mocap_pos.numpy()
+    mocap_pos[-1, 0, 0] = 10.0
+    d.mocap_pos.assign(mocap_pos)
+    eq_active = d.eq_active.numpy()
+    eq_active[-1, :2] = False
+    d.eq_active.assign(eq_active)
+    for _ in range(50):
+      wp.capture_launch(capture.graph)
+    drop = z_rest - d.xpos.numpy()[:, m.body_treeid.numpy() >= 0, 2]
+    self.assertGreater(drop[-1].min(), 0.02)
+    if nworld == 2:
+      np.testing.assert_allclose(drop[0], 0.0, atol=1e-3)
+
+  def test_mocap_flex_contact_resets_countdown(self):
+    """Contact with flex vertices pinned to a mocap body resets the sleep countdown."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <body name="tray" mocap="true">
+            <flexcomp name="tray" type="grid" dim="2" count="5 2 1" spacing="0.1 0.1 0.1" radius="0.01">
+              <contact selfcollide="none"/>
+              <pin gridrange="0 0 3 1"/>
+            </flexcomp>
+          </body>
+          <body name="box" pos="-0.1 0 0.055">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    tree = mjm.body_treeid[mjm.body("box").id]
+    d.tree_asleep.fill_(-1)
+    d.nacon.fill_(-1)
+    mjwarp.fwd_position(m, d)
+    self.assertGreater(d.nacon.numpy()[0], 0)
+    self.assertEqual(d.tree_asleep.numpy()[0, tree], sleep.K_AWAKE_VAL)
+
+  @parameterized.parameters(1, 2)
   def test_batched_tree_sleep_policy(self, nworld):
     """Verify batched tree_sleep_policy applies AUTO vs AUTO_NEVER per world."""
     _, _, m, d = test_data.fixture(

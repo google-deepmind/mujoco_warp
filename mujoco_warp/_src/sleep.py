@@ -590,9 +590,10 @@ def _wake_body_tree(
   # Data out:
   tree_asleep_out: wp.array2d[int],
 ) -> bool:
-  """Wakes bodyid's dynamic tree if currently asleep."""
+  """Wakes bodyid's dynamic tree, or resets its countdown if wakeval is K_AWAKE_VAL."""
   t = body_treeid[bodyid]
-  if t >= 0 and tree_awake_in[worldid, t] == 0:
+  # an awake tree resting on a mocap body (always fully awake) must not fall asleep
+  if t >= 0 and (tree_awake_in[worldid, t] == 0 or wakeval == K_AWAKE_VAL):
     return _wake_tree(ntree, worldid, t, wakeval, tree_asleep_out) > 0
   return False
 
@@ -746,7 +747,8 @@ def _wake_collision_kernel(
     if tree1 < 0 or tree2 < 0:
       tree = tree2 if tree1 < 0 else tree1
       b = b1 if tree1 < 0 else b2
-      if tree >= 0 and tree_awake_in[worldid, tree] == 0 and body_awake_in[worldid, b] == SleepState.AWAKE:
+      # mocap contact: wake a sleeping tree, reset the countdown of an awake one
+      if tree >= 0 and body_awake_in[worldid, b] == SleepState.AWAKE:
         if _wake_tree(ntree, worldid, tree, K_AWAKE_VAL, tree_asleep_out) > 0:
           woke_out[0] = 1
       return
@@ -1122,9 +1124,12 @@ def _wake_equality_kernel(
     s1 = tree_awake_in[worldid, tree1] if tree1 >= 0 else (body_awake_in[worldid, body1] if body1 >= 0 else SleepState.STATIC)
     s2 = tree_awake_in[worldid, tree2] if tree2 >= 0 else (body_awake_in[worldid, body2] if body2 >= 0 else SleepState.STATIC)
 
-    if s1 != SleepState.ASLEEP and s2 != SleepState.ASLEEP:
-      return
     if s1 == SleepState.STATIC or s2 == SleepState.STATIC:
+      return
+    if s1 != SleepState.ASLEEP and s2 != SleepState.ASLEEP:
+      # equality with a mocap body: reset the countdown of the awake tree so it never sleeps
+      if (tree1 < 0) != (tree2 < 0):
+        _wake_tree(ntree, worldid, wp.max(tree1, tree2), K_AWAKE_VAL, tree_asleep_out)
       return
     if tree1 == tree2:
       return
