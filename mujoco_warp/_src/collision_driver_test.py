@@ -4608,6 +4608,39 @@ class CollisionTest(parameterized.TestCase):
       pairs = {tuple(row) for row in nopoly_contacts[2][nopoly_contacts[1] == w]}
       self.assertEqual(pairs, {(0, 1), (2, 1), (0, 3)})
 
+  @parameterized.product(margin=(0.0, 0.002), nconmax=(16, 128))
+  def test_convex_ccd_gap_multicontact(self, margin, nconmax):
+    """Faces separated by less than margin + gap give the same contact points as in MuJoCo C."""
+    mjm, _, m, d = test_data.fixture(
+      xml=self._ccd_xml(
+        f"""
+          <geom type="box" size=".4 .4 .1" margin="{margin}" gap=".01"/>
+          <body pos="-.2 0 .3">
+            <freejoint/>
+            <geom type="box" size=".1 .15 .2"/>
+          </body>
+          <body pos=".2 0 .3" euler="1 0 0">
+            <freejoint/>
+            <geom type="mesh" mesh="hull" mass="1"/>
+          </body>
+        """,
+        include_hull=True,
+      ),
+      nworld=2,
+      nconmax=nconmax,
+    )
+    qpos = np.tile(mjm.qpos0, (2, 1)).astype(np.float32)
+    # world 0: separated within the gap, world 1: penetrating
+    qpos[:, 2] += (0.006, -0.002)
+    qpos[:, 9] += (0.008, 0.001)
+
+    ctx = prepare_collision_context(m, d)
+    self._assert_ccd_ctx(ctx, packed=True, split=nconmax == 128)
+    contacts = self._run_warp_collision(m, d, ctx, qpos)
+    self.assertFalse(np.any(d.overflow.numpy()))
+    np.testing.assert_array_equal(np.bincount(contacts[1][contacts[2][:, 1] == 1]), (4, 4))
+    self._assert_contacts_match_cpu(mjm, qpos, contacts)
+
   @parameterized.parameters("average", "series")
   def test_solmix(self, solmix):
     """Tests option.solmix across primitive, convex CCD, hfield, and SDF collision paths."""
