@@ -667,6 +667,34 @@ class IOTest(parameterized.TestCase):
     with self.assertWarns(DeprecationWarning):
       mjwarp.put_data(mjm, mujoco.MjData(mjm), nvmax=4)
 
+  @parameterized.parameters(False, True)
+  def test_contact_filter_runs(self, explicit):
+    """Preserve geom order and apply explicit pairs after body and mask filtering."""
+    pair = '<pair geom1="second" geom2="other"/>' if explicit else ""
+    mjm = mujoco.MjModel.from_xml_string(
+      f"""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="0 0 .1"/>
+          <body name="a">
+            <freejoint/>
+            <geom size=".1"/>
+            <geom name="second" size=".1"/>
+            <geom size=".1" contype="0" conaffinity="0"/>
+          </body>
+          <body name="b"><freejoint/><geom name="other" size=".1"/></body>
+        </worldbody>
+        <contact><exclude body1="a" body2="b"/>{pair}</contact>
+      </mujoco>
+      """
+    )
+    geom1, geom2, ids = io._nxn_pairid_contact(mjm)
+    expected = [(0, 1, -1), (0, 2, -1), (0, 4, -1)]
+    if explicit:
+      expected.append((2, 4, 0))
+    np.testing.assert_array_equal(np.column_stack((geom1, geom2, ids))[ids != -2], expected)
+    self.assertEqual(io._calculate_max_contact_nnz(mjm), 12 if explicit else 6)
+
   def test_max_efc_J_rownnz(self):
     """Bound constraint rows by the widest contact, equality, friction or limit row."""
     mjm = mujoco.MjModel.from_xml_string(
