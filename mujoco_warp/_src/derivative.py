@@ -1861,14 +1861,21 @@ def _free_body_block(enable_sleep: bool = False):
   def kernel(
     # Model:
     opt_timestep: wp.array[float],
+    opt_disableflags: int,
     body_dofadr: wp.array[int],
     body_treeid: wp.array[int],
+    dof_parentid: wp.array[int],
+    tendon_type: wp.array[int],
     tendon_actuatorid: wp.array[int],
+    tendon_plasticadr: wp.array[int],
     ten_J_rownnz: wp.array[int],
     ten_J_rowadr: wp.array[int],
     ten_J_colind: wp.array[int],
+    tendon_stiffness: wp.array2d[float],
+    tendon_stiffnesspoly: wp.array2d[wp.vec2],
     tendon_damping: wp.array2d[float],
     tendon_dampingpoly: wp.array2d[wp.vec2],
+    tendon_lengthspring: wp.array2d[wp.vec2],
     actuator_trntype: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_damping: wp.array2d[float],
@@ -1879,7 +1886,9 @@ def _free_body_block(enable_sleep: bool = False):
     M_colind: wp.array[int],
     body_freeadr: wp.array[int],
     # Data in:
+    plastic_in: wp.array2d[float],
     ten_J_in: wp.array2d[float],
+    ten_length_in: wp.array2d[float],
     moment_rownnz_in: wp.array2d[int],
     moment_rowadr_in: wp.array2d[int],
     moment_colind_in: wp.array2d[int],
@@ -1919,16 +1928,25 @@ def _free_body_block(enable_sleep: bool = False):
     for r in range(6):
       A[r, r] = qDeriv_in[worldid, M_rowadr[dof_adr + r]]
     timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+    dsbl_spring = bool(opt_disableflags & DisableBit.SPRING)
 
     # Restore actuator off-diagonal pairs dropped by diagonal-only M.
     for actid in range(actuator_vel_in.shape[1]):
       vel = actuator_vel_in[worldid, actid]
       if vel == 0.0:
         continue
+      rownnz = moment_rownnz_in[worldid, actid]
       rowadr = moment_rowadr_in[worldid, actid]
+      trntype = actuator_trntype[actid]
+      if trntype == TrnType.BODY:
+        if not _is_single_chain_nz(dof_parentid, moment_colind_in[worldid], actuator_moment_in[worldid], rowadr, rownnz):
+          continue
+      elif trntype != TrnType.JOINT and trntype != TrnType.JOINTINPARENT:
+        if not _is_single_chain(dof_parentid, moment_colind_in[worldid], rowadr, rownnz):
+          continue
       local = vec6(0.0)
       nnz = int(0)
-      for i in range(moment_rownnz_in[worldid, actid]):
+      for i in range(rownnz):
         dofi = moment_colind_in[worldid, rowadr + i]
         if dofi >= dof_end:
           break
@@ -1954,10 +1972,13 @@ def _free_body_block(enable_sleep: bool = False):
 
     # Restore tendon off-diagonal pairs dropped by diagonal-only M.
     for tenid in range(ntendon_damped):
+      rownnz = ten_J_rownnz[tenid]
       rowadr = ten_J_rowadr[tenid]
+      if not _is_single_chain(dof_parentid, ten_J_colind, rowadr, rownnz):
+        continue
       local = vec6(0.0)
       nnz = int(0)
-      for i in range(ten_J_rownnz[tenid]):
+      for i in range(rownnz):
         dofi = ten_J_colind[rowadr + i]
         if dofi >= dof_end:
           break
@@ -1983,7 +2004,40 @@ def _free_body_block(enable_sleep: bool = False):
       )
       if damping == 0.0 and dpoly[0] == 0.0 and dpoly[1] == 0.0:
         continue
-      deriv = timestep * util_misc._poly_force_deriv(damping, dpoly, ten_velocity_in[worldid, tenid], 1)
+      v = ten_velocity_in[worldid, tenid]
+      ttype = tendon_type[tenid]
+      lower = float(0.0)
+      upper = float(0.0)
+      if ttype == TendonType.SPATIAL:
+        padr = tendon_plasticadr[tenid]
+        if padr >= 0:
+          lower = plastic_in[worldid, padr + 0]
+          upper = plastic_in[worldid, padr + 1]
+        else:
+          lengthspring = tendon_lengthspring[worldid % tendon_lengthspring.shape[0], tenid]
+          lower = lengthspring[0]
+          upper = lengthspring[1]
+      dfdv = float(0.0)
+      if lower == 0.0 and upper > 0.0:
+        stiffness = tendon_stiffness[worldid % tendon_stiffness.shape[0], tenid]
+        spoly = tendon_stiffnesspoly[worldid % tendon_stiffnesspoly.shape[0], tenid]
+        _is_cable, _, _, _, _, dTdv = util_misc.tendon_cable(
+          ttype,
+          lower,
+          upper,
+          ten_length_in[worldid, tenid],
+          v,
+          stiffness,
+          spoly,
+          damping,
+          dpoly,
+          dsbl_spring,
+          False,
+        )
+        dfdv = dTdv
+      else:
+        dfdv = util_misc._poly_force_deriv(damping, dpoly, v, 1)
+      deriv = timestep * dfdv
       if deriv == 0.0:
         continue
       for r in range(6):
@@ -2164,14 +2218,21 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
       dim=(d.nworld, m.body_freeadr.size),
       inputs=[
         m.opt.timestep,
+        m.opt.disableflags,
         m.body_dofadr,
         m.body_treeid,
+        m.dof_parentid,
+        m.tendon_type,
         m.tendon_actuatorid,
+        m.tendon_plasticadr,
         m.ten_J_rownnz,
         m.ten_J_rowadr,
         m.ten_J_colind,
+        m.tendon_stiffness,
+        m.tendon_stiffnesspoly,
         m.tendon_damping,
         m.tendon_dampingpoly,
+        m.tendon_lengthspring,
         m.actuator_trntype,
         m.actuator_trnid,
         m.actuator_damping,
@@ -2181,7 +2242,9 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
         m.M_rowadr,
         m.M_colind,
         m.body_freeadr,
+        d.plastic,
         d.ten_J,
+        d.ten_length,
         d.moment_rownnz,
         d.moment_rowadr,
         d.moment_colind,
