@@ -3341,34 +3341,41 @@ def _body_isdofancestor(mjm: mujoco.MjModel) -> np.ndarray:
   return body_isdofancestor
 
 
-def _nxn_pairid_contact(mjm: mujoco.MjModel) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-  """Returns the geom pairs and their contact pair id: -1 without a pair, -2 if filtered."""
-  filterparent = not (mjm.opt.disableflags & types.DisableBit.FILTERPARENT)
+def _nxn_pairid_contact(mjm: mujoco.MjModel, *, body_pairs_only: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+  """Returns geom pairs and their contact pair id: -1 without a pair, -2 if filtered.
 
+  For constraint row sizing, one representative of each eligible body pair suffices.
+  """
+  # Adjacent geoms with the same body and masks share all filters except explicit pairs.
+  body, contype, affinity = mjm.geom_bodyid, mjm.geom_contype, mjm.geom_conaffinity
+  start = np.ones(mjm.ngeom, dtype=bool)
+  start[1:] = (body[1:] != body[:-1]) | (contype[1:] != contype[:-1]) | (affinity[1:] != affinity[:-1])
+  first = np.flatnonzero(start)
+  body = body[first]
+  weld = mjm.body_weldid[body]
+  static = mjm.body_dofnum[weld] == 0
+
+  # Filter the runs before expanding to geom pairs. Geoms in one run are welded together.
+  collide = (contype[first, None] & affinity[first]) != 0
+  collide |= collide.T
+  collide &= weld[:, None] != weld
+  collide &= ~(static[:, None] & static)
+  if not (mjm.opt.disableflags & types.DisableBit.FILTERPARENT):
+    parent = mjm.body_weldid[mjm.body_parentid[weld]]
+    parent_child = (weld[:, None] == parent) & (weld[:, None] != 0) & (weld != 0)
+    collide &= ~(parent_child | parent_child.T)
+  if mjm.nexclude:
+    collide &= ~np.isin((body[:, None] << 16) + body, mjm.exclude_signature)
+
+  if body_pairs_only and not mjm.npair:
+    i, j = np.triu_indices(first.size, k=1)
+    return first[i], first[j], np.where(collide[i, j], -1, -2)
+
+  if first.size < mjm.ngeom:
+    lengths = np.diff(np.append(first, mjm.ngeom))
+    collide = np.repeat(np.repeat(collide, lengths, axis=1), lengths, axis=0)
   geom1, geom2 = np.triu_indices(mjm.ngeom, k=1)
-
-  bodyid1 = mjm.geom_bodyid[geom1]
-  bodyid2 = mjm.geom_bodyid[geom2]
-  contype1 = mjm.geom_contype[geom1]
-  contype2 = mjm.geom_contype[geom2]
-  conaffinity1 = mjm.geom_conaffinity[geom1]
-  conaffinity2 = mjm.geom_conaffinity[geom2]
-  weldid1 = mjm.body_weldid[bodyid1]
-  weldid2 = mjm.body_weldid[bodyid2]
-  weld_parentid1 = mjm.body_weldid[mjm.body_parentid[weldid1]]
-  weld_parentid2 = mjm.body_weldid[mjm.body_parentid[weldid2]]
-
-  self_collision = weldid1 == weldid2
-  # both weld bodies dof-less: no forces can act, skip (matches filterBodyPair)
-  no_dofs = (mjm.body_dofnum[weldid1] == 0) & (mjm.body_dofnum[weldid2] == 0)
-  parent_child_collision = (
-    filterparent & (weldid1 != 0) & (weldid2 != 0) & ((weldid1 == weld_parentid2) | (weldid2 == weld_parentid1))
-  )
-  mask = np.array((contype1 & conaffinity2) | (contype2 & conaffinity1), dtype=bool)
-  exclude = np.isin((bodyid1 << 16) + bodyid2, mjm.exclude_signature)
-
-  nxn_pairid_contact = -1 * np.ones(len(geom1), dtype=int)
-  nxn_pairid_contact[~(mask & ~self_collision & ~no_dofs & ~parent_child_collision & ~exclude)] = -2
+  nxn_pairid_contact = np.where(collide[geom1, geom2], -1, -2)
 
   # contact pairs
   for i in range(mjm.npair):
@@ -3420,7 +3427,7 @@ def _calculate_max_contact_nnz(
     body_isdofancestor: The result of `_body_isdofancestor`, if the caller already has it.
   """
   # a rigid contact row spans the dofs that move either body of a geom pair that can collide
-  geom1, geom2, nxn_pairid_contact = nxn_pair or _nxn_pairid_contact(mjm)
+  geom1, geom2, nxn_pairid_contact = nxn_pair or _nxn_pairid_contact(mjm, body_pairs_only=True)
   contact = nxn_pairid_contact > -2
   weld = np.unique(mjm.body_weldid)
   index = np.zeros(mjm.nbody, dtype=int)
