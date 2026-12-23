@@ -709,7 +709,7 @@ class DiffApiTest(parameterized.TestCase):
 
     # API functions whose kernels read promoted fields (here qvel and qacc) their rule does not
     # list raise, even when a runtime flag leaves the kernel argument unused:
-    for name, in_f, missing in (("com_vel", (), "qvel"), ("fwd_velocity", ("qpos", "qvel"), "qacc")):
+    for name, in_f, missing in (("com_vel", (), "qvel"), ("rne", ("qvel",), "qacc")):
       diff.register_adjoint(name, lambda *args: None, in_fields=in_f)
       self._assert_not_supported(f"it accesses Data field '{missing}'", vars(mjw)[name], self.m, self.d)
 

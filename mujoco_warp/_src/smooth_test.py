@@ -2369,6 +2369,86 @@ class SmoothTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(d.M.numpy()[0], d.M.numpy()[1]))
 
+  @parameterized.parameters((1, 256, True, True), (2, 16, False, False), (2, 16, True, True))
+  def test_com_vel_rne_fused(self, nworld, block_dim, skip_com_vel, gravity):
+    """Fused com_vel_rne matches MuJoCo across joint types and tree groups."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <replicate count="16" offset="0 1 0">
+            <body pos="0.2 -0.1 0.5">
+              <freejoint/>
+              <geom size="0.1" mass="2.0"/>
+              <body pos="0.3 0 0">
+                <joint type="ball"/>
+                <geom size="0.08" mass="1.5"/>
+                <body pos="0 0.2 0">
+                  <joint/>
+                  <geom size="0.05" mass="0.8"/>
+                  <body pos="0.1 0 0">
+                    <inertial pos="0 0 0" mass="0" diaginertia="0 0 0"/>
+                  </body>
+                  <body pos="0 0.1 0">
+                    <joint axis="1 0 0"/>
+                    <geom size="0.04" mass="0.5"/>
+                    <body pos="0 0.1 0">
+                      <joint axis="0 1 0"/>
+                      <geom size="0.03" mass="0.3"/>
+                    </body>
+                  </body>
+                </body>
+                <body pos="0 -0.2 0">
+                  <joint/>
+                  <geom size="0.05" mass="0.8"/>
+                </body>
+              </body>
+            </body>
+            <body pos="-0.5 0.3 0.2">
+              <joint type="slide" axis="1 0 0"/>
+              <geom size="0.06" mass="1.2"/>
+            </body>
+            <body pos="0.5 0.3 0.2">
+              <freejoint/>
+              <geom type="box" size="0.05 0.06 0.07"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      qpos_noise=0.2,
+      qvel_noise=1.0,
+      overrides=[] if gravity else ["opt.disableflags=GRAVITY"],
+    )
+    m.block_dim.com_vel_rne_fused = block_dim  # several groups share a block
+    self.assertGreater(m.com_vel_rne_groups.shape[0] - 1, 1)
+    self.assertTrue(smooth.can_fuse_com_pos_crb(m))
+    if nworld == 2:
+      qvel = d.qvel.numpy()
+      qvel[1] += 0.3
+      d.qvel.assign(qvel)
+    mjw.kinematics(m, d)
+    mjw.com_pos(m, d)
+    if skip_com_vel:
+      mjw.com_vel(m, d)
+    else:
+      d.cvel.fill_(wp.inf)
+      d.cdof_dot.fill_(wp.inf)
+    d.qfrc_bias.fill_(wp.inf)
+
+    self.assertGreater(smooth._com_vel_rne_lanes(m, d)[0], 0)
+    smooth.com_vel_rne(m, d, skip_com_vel=skip_com_vel)
+    qvel, cvel, cdof_dot, qfrc_bias = d.qvel.numpy(), d.cvel.numpy(), d.cdof_dot.numpy(), d.qfrc_bias.numpy()
+    for worldid in range(nworld):
+      mjd.qvel[:] = qvel[worldid]
+      mujoco.mj_forward(mjm, mjd)
+      _assert_eq(cvel[worldid], mjd.cvel, "cvel")
+      _assert_eq(cdof_dot[worldid], mjd.cdof_dot, "cdof_dot")
+      _assert_eq(qfrc_bias[worldid], mjd.qfrc_bias, "qfrc_bias")
+    if nworld == 2:
+      self.assertFalse(np.allclose(qfrc_bias[0], qfrc_bias[1]))
+
   @parameterized.parameters(1, 2)
   def test_factor_solve_i_sparse_store_factor(self, nworld):
     """Shared-memory sparse factor_solve_i matches CPU reference and respects store_factor."""

@@ -4093,6 +4093,8 @@ def fwd_velocity(
 
   ``skip_com_vel`` reuses velocity kinematics prepared for connect/weld targets by
   ``fwd_position``. Keep it false when equality waking may have changed the active trees.
+
+  As in MuJoCo C, ``cacc`` and ``cfrc_int`` are left unspecified; rne_postconstraint writes them.
   """
   if m.opt.disableflags & DisableBit.ACTUATION:
     d.actuator_velocity.zero_()
@@ -4111,10 +4113,9 @@ def fwd_velocity(
     outputs=[d.ten_velocity],
   )
 
-  if not skip_com_vel:
-    smooth.com_vel(m, d)
+  # passive reads cvel; rne reads nothing passive writes
+  smooth.com_vel_rne(m, d, skip_com_vel=skip_com_vel, cfrc_int_in=cfrc_int_in)
   passive.passive(m, d)
-  smooth.rne(m, d, cfrc_int_in=cfrc_int_in)
   smooth.tendon_bias(m, d, d.qfrc_bias)
   if m.opt.integrator == IntegratorType.DISCRETE:
     derivative.eff_shift(m, d)

@@ -2425,6 +2425,14 @@ def _rne_cacc_forward(m: Model, d: Data, flg_acc: bool = False, enable_sleep: bo
   )
 
 
+@wp.func
+def _cfrc_body(inert: vec10, vel: wp.spatial_vector, acc: wp.spatial_vector) -> wp.spatial_vector:
+  """Returns a body's force, without external forces."""
+  frc = math.inert_vec(inert, acc)
+  frc += math.motion_cross_force(vel, math.inert_vec(inert, vel))
+  return frc
+
+
 @cache_kernel
 def _cfrc(enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
@@ -2449,11 +2457,7 @@ def _cfrc(enable_sleep: bool = False):
     if wp.static(enable_sleep):
       if _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
         return
-    cacc = cacc_in[worldid, bodyid]
-    cinert = cinert_in[worldid, bodyid]
-    cvel = cvel_in[worldid, bodyid]
-    frc = math.inert_vec(cinert, cacc)
-    frc += math.motion_cross_force(cvel, math.inert_vec(cinert, cvel))
+    frc = _cfrc_body(cinert_in[worldid, bodyid], cvel_in[worldid, bodyid], cacc_in[worldid, bodyid])
     if flg_cfrc_ext:
       frc -= cfrc_ext_in[worldid, bodyid]
 
@@ -2602,6 +2606,262 @@ def rne(m: Model, d: Data, flg_acc: bool = False, cfrc_int_in: Optional[wp.array
     dim=[d.nworld, m.nv],
     inputs=[m.dof_bodyid, m.dof_treeid, d.cdof, d.tree_awake, d.cfrc_int],
     outputs=[d.qfrc_bias],
+  )
+
+
+# shared memory per group slot: two spatial vectors, which hold the scanned sums and then the body
+# forces; static shared memory per block is at most 48 KB
+_COM_VEL_RNE_BYTES = 2 * 24
+_COM_VEL_RNE_SHARED = 48 * 1024
+
+
+@cache_kernel
+def _com_vel_rne_fused(lanes: int, nblockitem: int, nslot: int, nround: int, com_vel: bool, gravity: bool):
+  """com_vel and rne without joint accelerations, a block per subtree group with its values on chip.
+
+  cvel and cacc are sums over each dof's ancestors, which a parallel prefix computes in nround
+  rounds: a dof adds the partial sum of the dof 2^r above it. As mj_comVel and mj_rne, the kernel
+  writes cvel, cdof_dot and qfrc_bias; cacc and the body forces stay on chip. Only the sums, which
+  threads read across slots, take shared memory; the fewer bytes per slot, the more blocks per SM.
+
+  A shared tile element assignment synchronizes the block, so every thread runs the same number
+  of assignments: slot k of an item is lane + k * lanes, and slots past a group's count are padding.
+  """
+  NSLOT = nslot
+  NPAD = nslot * lanes
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_gravity: wp.array[wp.vec3],
+    body_weldid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    jnt_type: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    dof_bodyid: wp.array[int],
+    dof_jntid: wp.array[int],
+    dof_parentid: wp.array[int],
+    body_subtreenum: wp.array[int],
+    com_vel_rne_groups: wp.array[wp.vec2i],
+    com_vel_rne_ancestorid: wp.array2d[int],
+    # Data in:
+    qvel_in: wp.array2d[float],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    cinert_in: wp.array2d[vec10],
+    cvel_in: wp.array2d[wp.spatial_vector],
+    cdof_dot_in: wp.array2d[wp.spatial_vector],
+    nworld_in: int,
+    # Data out:
+    cvel_out: wp.array2d[wp.spatial_vector],
+    cdof_dot_out: wp.array2d[wp.spatial_vector],
+    qfrc_bias_out: wp.array2d[float],
+  ):
+    blockid, tid = wp.tid()
+    LANES = wp.static(lanes)
+    lane = tid % LANES
+    base = (tid // LANES) * wp.static(NPAD)
+    itemid = blockid * wp.static(nblockitem) + tid // LANES
+    ngroup = com_vel_rne_groups.shape[0] - 1
+    worldid = int(0)
+    groupid = int(-1)
+    b0 = int(0)
+    b1 = int(0)
+    d0 = int(0)
+    d1 = int(0)
+    if itemid < nworld_in * ngroup:
+      worldid = itemid // ngroup
+      groupid = itemid % ngroup
+      g0 = com_vel_rne_groups[groupid]
+      g1 = com_vel_rne_groups[groupid + 1]
+      b0, d0 = g0[0], g0[1]
+      b1, d1 = g1[0], g1[1]
+
+    n = wp.static(nblockitem * NPAD)
+    s_sum = wp.tile_empty(shape=n, dtype=wp.spatial_vector, storage="shared")
+    s_sum2 = wp.tile_empty(shape=n, dtype=wp.spatial_vector, storage="shared")
+    zero = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+    cacc_world = zero
+    if wp.static(gravity):
+      cacc_world = wp.spatial_vector(wp.vec3(0.0), -opt_gravity[worldid % opt_gravity.shape[0]])
+    if wp.static(com_vel):
+      if groupid == 0 and lane == 0:
+        cvel_out[worldid, 0] = zero
+
+    # each dof's term cdof * qvel (cdof_dot * qvel without com_vel)
+    for slot in range(wp.static(NSLOT)):
+      k = lane + slot * LANES
+      dofid = d0 + k
+      term = zero
+      if dofid < d1:
+        if wp.static(com_vel):
+          term = cdof_in[worldid, dofid] * qvel_in[worldid, dofid]
+        else:
+          term = cdof_dot_in[worldid, dofid] * qvel_in[worldid, dofid]
+      if wp.static(com_vel):
+        s_sum[base + k] = term
+      else:
+        s_sum2[base + k] = term
+
+    for scan in range(wp.static(2 if com_vel else 1)):
+      # parallel prefix over the ancestors: after round r, a dof sums its 2^(r+1) nearest; the
+      # rounds alternate between the two buffers, the velocity scan from and to the first and the
+      # acceleration scan from and to the second
+      for r in range(wp.static(nround)):
+        for slot in range(wp.static(NSLOT)):
+          k = lane + slot * LANES
+          up = int(-1)
+          if d0 + k < d1:
+            up = com_vel_rne_ancestorid[r, d0 + k]
+          if (r + scan + wp.static(0 if com_vel else 1)) % 2 == 0:
+            total = s_sum[base + k]
+            if up >= 0:
+              total = s_sum[base + up - d0] + total
+            s_sum2[base + k] = total
+          else:
+            total = s_sum2[base + k]
+            if up >= 0:
+              total = s_sum2[base + up - d0] + total
+            s_sum[base + k] = total
+
+      if scan == 0 and wp.static(com_vel):
+        # cvel from the velocity sums; cdof_dot from the velocity before the dof's joint (a free
+        # joint's rotations: after its translations); the next scan sums cdof_dot * qvel
+        for slot in range(wp.static(NSLOT)):
+          k = lane + slot * LANES
+          dofid = d0 + k
+          cdof_dot = zero
+          if dofid < d1:
+            jntid = dof_jntid[dofid]
+            first = jnt_dofadr[jntid]
+            if jnt_type[jntid] == JointType.FREE:
+              if dofid >= first + 3:
+                cdof_dot = math.motion_cross(s_sum[base + first + 2 - d0], cdof_in[worldid, dofid])
+            else:
+              before = dof_parentid[first]
+              vel = zero
+              if before >= 0:
+                vel = s_sum[base + before - d0]
+              cdof_dot = math.motion_cross(vel, cdof_in[worldid, dofid])
+            cdof_dot_out[worldid, dofid] = cdof_dot
+          bodyid = b0 + k
+          vel = zero
+          if bodyid < b1:
+            weldid = body_weldid[bodyid]
+            if body_dofnum[weldid] > 0:
+              vel = s_sum[base + body_dofadr[weldid] + body_dofnum[weldid] - 1 - d0]
+            cvel_out[worldid, bodyid] = vel
+          term = zero
+          if dofid < d1:
+            term = cdof_dot * qvel_in[worldid, dofid]
+          s_sum2[base + k] = term
+
+    # body forces from cacc, the acceleration sums, into the first buffer, and their sums over
+    # subtrees into the second; cvel and cdof are reread from global memory, where each thread
+    # reads only its own
+    for slot in range(wp.static(NSLOT)):
+      k = lane + slot * LANES
+      bodyid = b0 + k
+      frc = zero
+      if bodyid < b1:
+        acc = cacc_world
+        weldid = body_weldid[bodyid]
+        if body_dofnum[weldid] > 0:
+          acc = cacc_world + s_sum2[base + body_dofadr[weldid] + body_dofnum[weldid] - 1 - d0]
+        if wp.static(com_vel):
+          vel = cvel_out[worldid, bodyid]
+        else:
+          vel = cvel_in[worldid, bodyid]
+        frc = _cfrc_body(cinert_in[worldid, bodyid], vel, acc)
+      s_sum[base + k] = frc
+
+    for slot in range(wp.static(NSLOT)):
+      k = lane + slot * LANES
+      bodyid = b0 + k
+      frc = zero
+      if bodyid < b1:
+        frc = s_sum[base + k]
+        for j in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
+          frc += s_sum[base + j - b0]
+      s_sum2[base + k] = frc
+
+    for dofid in range(d0 + lane, d1, LANES):
+      qfrc_bias_out[worldid, dofid] = wp.dot(cdof_in[worldid, dofid], s_sum2[base + dof_bodyid[dofid] - b0])
+
+  return kernel
+
+
+def _com_vel_rne_lanes(m: Model, d: Data) -> tuple[int, int]:
+  """Returns the threads per group and groups per block; no threads if the kernel doesn't apply."""
+  if not can_fuse_com_pos_crb(m):
+    return 0, 0
+  width = m.com_vel_rne_width
+  lanes = 1
+  nblockitem = 1
+  if d.qvel.device.is_cuda:
+    # a thread per slot: groups narrower than a warp share one, wider ones fill whole warps
+    if width <= 32:
+      while lanes < width:
+        lanes <<= 1
+    else:
+      lanes = (width + 31) // 32 * 32
+    nblockitem = max(m.block_dim.com_vel_rne_fused // lanes, 1)
+  npad = (width + lanes - 1) // lanes * lanes
+  nblockitem = min(nblockitem, _COM_VEL_RNE_SHARED // (_COM_VEL_RNE_BYTES * npad))
+  if nblockitem < 1 or lanes * nblockitem > 1024:  # CUDA's most threads per block
+    return 0, 0
+  return lanes, nblockitem
+
+
+@event_scope
+def com_vel_rne(m: Model, d: Data, skip_com_vel: bool = False, cfrc_int_in: Optional[wp.array] = None):
+  """Computes com_vel, unless skip_com_vel, and qfrc_bias by rne without joint accelerations.
+
+  As MuJoCo C's mj_rne, it leaves cacc and cfrc_int unspecified: the fused kernel keeps them on chip
+  and the separate kernels use them as scratch. rne_postconstraint writes them.
+  """
+  lanes, nblockitem = _com_vel_rne_lanes(m, d)
+  if not lanes:
+    if not skip_com_vel:
+      com_vel(m, d)
+    rne(m, d, cfrc_int_in=cfrc_int_in)
+    return
+
+  nitem = d.nworld * (m.com_vel_rne_groups.shape[0] - 1)
+  gravity = not (m.opt.disableflags & DisableBit.GRAVITY)
+  wp.launch_tiled(
+    _com_vel_rne_fused(
+      lanes,
+      nblockitem,
+      (m.com_vel_rne_width + lanes - 1) // lanes,
+      m.com_vel_rne_ancestorid.shape[0],
+      not skip_com_vel,
+      gravity,
+    ),
+    dim=(nitem + nblockitem - 1) // nblockitem,
+    inputs=[
+      m.opt.gravity,
+      m.body_weldid,
+      m.body_dofnum,
+      m.body_dofadr,
+      m.jnt_type,
+      m.jnt_dofadr,
+      m.dof_bodyid,
+      m.dof_jntid,
+      m.dof_parentid,
+      m.body_subtreenum,
+      m.com_vel_rne_groups,
+      m.com_vel_rne_ancestorid,
+      d.qvel,
+      d.cdof,
+      d.cinert,
+      d.cvel,
+      d.cdof_dot,
+      d.nworld,
+    ],
+    outputs=[d.cvel, d.cdof_dot, d.qfrc_bias],
+    block_dim=lanes * nblockitem,
   )
 
 
