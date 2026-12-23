@@ -872,6 +872,35 @@ class IOTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       mjwarp.put_data(mjm, mjd, njmax_nnz=1)
 
+  def test_flex_edge_without_dofs(self):
+    """Only the edge from the mocap body to the slider contributes a row."""
+    _, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="anchor" mocap="true" pos=".1 0 0"/>
+          <body name="tip" pos=".2 0 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size=".01" mass="2"/>
+          </body>
+        </worldbody>
+        <deformable>
+          <flex name="f" dim="1" body="world anchor tip" element="0 1 1 2">
+            <contact contype="0" conaffinity="0"/>
+          </flex>
+        </deformable>
+        <equality>
+          <flex flex="f"/>
+        </equality>
+      </mujoco>
+      """,
+    )
+    self.assertEqual(mjd.ne, 1)
+    d.ne.fill_(-1)
+    mjwarp.forward(m, d)
+    self.assertEqual(d.ne.numpy()[0], mjd.ne)
+    np.testing.assert_array_equal(m.flexedge_efcadr.numpy(), [-1, 0])
+
   @parameterized.parameters("auto", "sparse")
   def test_put_data_flex_equality_blocks(self, jacobian):
     """Each edge row of a flex equality loads as its own JTDAJ block."""
