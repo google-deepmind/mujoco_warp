@@ -52,8 +52,6 @@ from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import SensorType
 from mujoco_warp._src.types import SleepState
-from mujoco_warp._src.types import mat23
-from mujoco_warp._src.types import mat63
 from mujoco_warp._src.types import vec6
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
@@ -174,83 +172,45 @@ def _aabb_filter(
   references: see Ericson, Real-time Collision Detection section 4.2.
               filterBox: filter contact based on global AABBs.
   """
-  center1 = xmat1 @ center1 + xpos1
-  center2 = xmat2 @ center2 + xpos2
-
+  c1 = xmat1 @ center1 + xpos1
+  c2 = xmat2 @ center2 + xpos2
   margin = margin1 + margin2
 
-  max_x1 = -MJ_MAXVAL
-  max_y1 = -MJ_MAXVAL
-  max_z1 = -MJ_MAXVAL
-  min_x1 = MJ_MAXVAL
-  min_y1 = MJ_MAXVAL
-  min_z1 = MJ_MAXVAL
-
-  max_x2 = -MJ_MAXVAL
-  max_y2 = -MJ_MAXVAL
-  max_z2 = -MJ_MAXVAL
-  min_x2 = MJ_MAXVAL
-  min_y2 = MJ_MAXVAL
-  min_z2 = MJ_MAXVAL
-
-  sign = wp.vec2(-1.0, 1.0)
-
-  for i in range(2):
-    for j in range(2):
-      for k in range(2):
-        corner1 = wp.vec3(sign[i] * size1[0], sign[j] * size1[1], sign[k] * size1[2])
-        pos1 = xmat1 @ corner1
-
-        corner2 = wp.vec3(sign[i] * size2[0], sign[j] * size2[1], sign[k] * size2[2])
-        pos2 = xmat2 @ corner2
-
-        if pos1[0] > max_x1:
-          max_x1 = pos1[0]
-
-        if pos1[1] > max_y1:
-          max_y1 = pos1[1]
-
-        if pos1[2] > max_z1:
-          max_z1 = pos1[2]
-
-        if pos1[0] < min_x1:
-          min_x1 = pos1[0]
-
-        if pos1[1] < min_y1:
-          min_y1 = pos1[1]
-
-        if pos1[2] < min_z1:
-          min_z1 = pos1[2]
-
-        if pos2[0] > max_x2:
-          max_x2 = pos2[0]
-
-        if pos2[1] > max_y2:
-          max_y2 = pos2[1]
-
-        if pos2[2] > max_z2:
-          max_z2 = pos2[2]
-
-        if pos2[0] < min_x2:
-          min_x2 = pos2[0]
-
-        if pos2[1] < min_y2:
-          min_y2 = pos2[1]
-
-        if pos2[2] < min_z2:
-          min_z2 = pos2[2]
-
-  if center1[0] + max_x1 + margin < center2[0] + min_x2:
+  # World-space AABB half-extents of a rotated box equal |R| @ size.
+  e0 = (
+    wp.abs(xmat1[0, 0]) * size1[0]
+    + wp.abs(xmat1[0, 1]) * size1[1]
+    + wp.abs(xmat1[0, 2]) * size1[2]
+    + wp.abs(xmat2[0, 0]) * size2[0]
+    + wp.abs(xmat2[0, 1]) * size2[1]
+    + wp.abs(xmat2[0, 2]) * size2[2]
+    + margin
+  )
+  if wp.abs(c2[0] - c1[0]) > e0:
     return False
-  if center1[1] + max_y1 + margin < center2[1] + min_y2:
+
+  e1 = (
+    wp.abs(xmat1[1, 0]) * size1[0]
+    + wp.abs(xmat1[1, 1]) * size1[1]
+    + wp.abs(xmat1[1, 2]) * size1[2]
+    + wp.abs(xmat2[1, 0]) * size2[0]
+    + wp.abs(xmat2[1, 1]) * size2[1]
+    + wp.abs(xmat2[1, 2]) * size2[2]
+    + margin
+  )
+  if wp.abs(c2[1] - c1[1]) > e1:
     return False
-  if center1[2] + max_z1 + margin < center2[2] + min_z2:
-    return False
-  if center2[0] + max_x2 + margin < center1[0] + min_x1:
-    return False
-  if center2[1] + max_y2 + margin < center1[1] + min_y1:
-    return False
-  if center2[2] + max_z2 + margin < center1[2] + min_z1:
+
+  e2 = (
+    wp.abs(xmat1[2, 0]) * size1[0]
+    + wp.abs(xmat1[2, 1]) * size1[1]
+    + wp.abs(xmat1[2, 2]) * size1[2]
+    + wp.abs(xmat2[2, 0]) * size2[0]
+    + wp.abs(xmat2[2, 1]) * size2[1]
+    + wp.abs(xmat2[2, 2]) * size2[2]
+    + margin
+  )
+  if wp.abs(c2[2] - c1[2]) > e2:
     return False
 
   return True
@@ -273,43 +233,40 @@ def _obb_filter(
 ) -> bool:
   """Oriented bounding boxes collision (see Gottschalk et al.), see mj_collideOBB."""
   margin = margin1 + margin2
+  d = (xmat2 @ center2 + xpos2) - (xmat1 @ center1 + xpos1)
 
-  xcenter = mat23()
-  normal = mat63()
-  proj = wp.vec2()
-  radius = wp.vec2()
+  # Compute box 1 axes and project box 2 axes lazily for early rejection (self-dots are unit/zero).
+  u0 = wp.vec3(xmat1[0, 0], xmat1[1, 0], xmat1[2, 0])
+  v0 = wp.vec3(xmat2[0, 0], xmat2[1, 0], xmat2[2, 0])
+  v1 = wp.vec3(xmat2[0, 1], xmat2[1, 1], xmat2[2, 1])
+  v2 = wp.vec3(xmat2[0, 2], xmat2[1, 2], xmat2[2, 2])
+  a00 = wp.abs(wp.dot(u0, v0))
+  a01 = wp.abs(wp.dot(u0, v1))
+  a02 = wp.abs(wp.dot(u0, v2))
+  if size1[0] + (a00 * size2[0] + a01 * size2[1] + a02 * size2[2]) + margin < wp.abs(wp.dot(u0, d)):
+    return False
 
-  # compute centers in local coordinates
-  xcenter[0] = xmat1 @ center1 + xpos1
-  xcenter[1] = xmat2 @ center2 + xpos2
+  u1 = wp.vec3(xmat1[0, 1], xmat1[1, 1], xmat1[2, 1])
+  a10 = wp.abs(wp.dot(u1, v0))
+  a11 = wp.abs(wp.dot(u1, v1))
+  a12 = wp.abs(wp.dot(u1, v2))
+  if size1[1] + (a10 * size2[0] + a11 * size2[1] + a12 * size2[2]) + margin < wp.abs(wp.dot(u1, d)):
+    return False
 
-  # compute normals in global coordinates
-  normal[0] = wp.vec3(xmat1[0, 0], xmat1[1, 0], xmat1[2, 0])
-  normal[1] = wp.vec3(xmat1[0, 1], xmat1[1, 1], xmat1[2, 1])
-  normal[2] = wp.vec3(xmat1[0, 2], xmat1[1, 2], xmat1[2, 2])
-  normal[3] = wp.vec3(xmat2[0, 0], xmat2[1, 0], xmat2[2, 0])
-  normal[4] = wp.vec3(xmat2[0, 1], xmat2[1, 1], xmat2[2, 1])
-  normal[5] = wp.vec3(xmat2[0, 2], xmat2[1, 2], xmat2[2, 2])
+  u2 = wp.vec3(xmat1[0, 2], xmat1[1, 2], xmat1[2, 2])
+  a20 = wp.abs(wp.dot(u2, v0))
+  a21 = wp.abs(wp.dot(u2, v1))
+  a22 = wp.abs(wp.dot(u2, v2))
+  if size1[2] + (a20 * size2[0] + a21 * size2[1] + a22 * size2[2]) + margin < wp.abs(wp.dot(u2, d)):
+    return False
 
-  # check intersections
-  for j in range(2):
-    for k in range(3):
-      for i in range(2):
-        proj[i] = wp.dot(xcenter[i], normal[3 * j + k])
-        if i == 0:
-          size = size1
-        else:
-          size = size2
-
-        # fmt: off
-        radius[i] = (
-            wp.abs(size[0] * wp.dot(normal[3 * i + 0], normal[3 * j + k]))
-          + wp.abs(size[1] * wp.dot(normal[3 * i + 1], normal[3 * j + k]))
-          + wp.abs(size[2] * wp.dot(normal[3 * i + 2], normal[3 * j + k]))
-        )
-        # fmt: on
-      if radius[0] + radius[1] + margin < wp.abs(proj[1] - proj[0]):
-        return False
+  # Test box 2's three axes reusing |R| computed above.
+  if size2[0] + (a00 * size1[0] + a10 * size1[1] + a20 * size1[2]) + margin < wp.abs(wp.dot(v0, d)):
+    return False
+  if size2[1] + (a01 * size1[0] + a11 * size1[1] + a21 * size1[2]) + margin < wp.abs(wp.dot(v1, d)):
+    return False
+  if size2[2] + (a02 * size1[0] + a12 * size1[1] + a22 * size1[2]) + margin < wp.abs(wp.dot(v2, d)):
+    return False
 
   return True
 
