@@ -551,7 +551,8 @@ class SolverTest(parameterized.TestCase):
     mjd.qacc_warmstart[:] = qacc_warmstart
     mjd.qfrc_applied[:] = d.qfrc_applied.numpy()[0]
     mujoco.mj_forward(mjm, mjd)
-    np.testing.assert_allclose(d.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, atol=3e-3)
+    # 1e-7 m in the closure of these stiff loops changes the forces by 1e-2
+    np.testing.assert_allclose(d.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, atol=1e-2)
 
   def test_solve_done_iterations_overflow(self):
     """Newton records overflow when iteration limit reached without convergence."""

@@ -328,7 +328,9 @@ def _kinematics_lanes(group: int, nblockgroup: int, nround: int, enable_sleep: b
         srcid = groupadr + ancestorid
       pos_ancestor, quat_ancestor = _lane_pose(pos, quat, srcid)
       if ancestorid >= 0:
-        pos = math.rot_vec_quat(pos, quat_ancestor) + pos_ancestor
+        # rot_vec_quat scales by |q|^2, which drifts from 1 along a chain, and 2 - |q|^2 ~ 1 / |q|^2
+        inv_norm2 = 2.0 - wp.dot(quat_ancestor, quat_ancestor)
+        pos = inv_norm2 * math.rot_vec_quat(pos, quat_ancestor) + pos_ancestor
         quat = math.mul_quat(quat_ancestor, quat)
 
     if wp.static(nround > 0):

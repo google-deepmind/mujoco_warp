@@ -520,6 +520,39 @@ class SmoothTest(parameterized.TestCase):
       if nworld == 2:
         self.assertFalse(np.allclose(xquat[0][body_awake], xquat[1][body_awake]))
 
+  @absltest.skipIf(not util_pkg.check_version("warp-lang>=1.18"), "Requires warp-lang >= 1.18")
+  def test_kinematics_lanes_long_chain(self):
+    """Tests that lanes keep the length of the links of a long chain."""
+    links = "".join(
+      f'<body pos=".05 0 0"><joint axis="{axis}"/><geom size=".01" contype="0" conaffinity="0"/>'
+      for axis in ("1 0 0", "0 1 0", "0 0 1", "1 1 1") * 50
+    )
+    with mock.patch.object(wp.config, "enable_cpu_blocks", True):
+      mjm, _, m, d = test_data.fixture(
+        xml=f"""
+        <mujoco>
+          <worldbody>
+            {links}{"</body>" * 200}
+          </worldbody>
+        </mujoco>
+        """,
+        nworld=2,
+      )
+      rng = np.random.default_rng(0)
+      qpos = (0.3 * rng.standard_normal((2, mjm.nq))).astype(np.float32)
+      d.qpos.assign(qpos)
+      d.xpos[:, 1:].fill_(wp.inf)
+
+      smooth._kinematics_lanes_launch(m, d)
+
+      xpos = d.xpos.numpy()
+      for world in range(2):
+        ref = mujoco.MjData(mjm)
+        ref.qpos[:] = qpos[world]
+        mujoco.mj_kinematics(mjm, ref)
+        np.testing.assert_allclose(xpos[world], ref.xpos, rtol=1e-5, atol=1e-5)
+      self.assertFalse(np.allclose(xpos[0], xpos[1]))
+
   @parameterized.named_parameters(_tree_cases())
   def test_com_pos(self, model):
     """Tests com_pos."""
