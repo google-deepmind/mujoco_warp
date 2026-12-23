@@ -594,12 +594,16 @@ def _make_cast_ray(
   first_hit: bool = False,
   has_reframed_meshes: bool = False,
   optix: OptixScene | None = None,
+  planes: Tuple[int, ...] = (),
+  has_bvh: bool = True,
 ) -> wp.Function:
   """Build closest-hit or shadow-ray traversal specialized to the scene and backend."""
-  ray_primitive = make_ray_primitive(geom_ray_types)
+  ray_primitive = make_ray_primitive(tuple(t for t in geom_ray_types if t != int(GeomType.PLANE)))
+  has_hfield = int(GeomType.HFIELD) in geom_ray_types
+  has_mesh = int(GeomType.MESH) in geom_ray_types or int(GeomType.SDF) in geom_ray_types
   # Extract scalar fields so cast_ray's closure does not retain OptixScene.
-  optix_extent, optix_grid, optix_planes, has_optix_flexes = (
-    (optix.extent, optix.grid, optix.planes, len(optix.flexes) > 0) if optix is not None else (0.0, 0, (), False)
+  optix_extent, optix_grid, has_optix_flexes = (
+    (optix.extent, optix.grid, len(optix.flexes) > 0) if optix is not None else (0.0, 0, False)
   )
   wo = render_optix.get_wo() if optix is not None else None
 
@@ -647,93 +651,120 @@ def _make_cast_ray(
     face_idx = int(-1)
     geom_mesh_id = int(-1)
 
-    if wp.static(wo is not None):
+    # Planes are unbounded and stored outside the scene BVH/IAS; intersect them first so plane
+    # hits tighten the ray range before bounded traversal. ray_plane only reports front-face hits,
+    # so planes need no separate backface cull.
+    for i in range(wp.static(len(planes))):
+      plane_id = wp.static(planes[i])
+      rgba, _ = geom_color(geom_matid, geom_rgba, mat_rgba, worldid, plane_id)
+      if rgba[3] != 0.0:
+        d, n = ray_plane(
+          geom_xpos_in[worldid, plane_id],
+          math.quat_to_mat(geom_xquat_in[worldid, plane_id]),
+          geom_size[worldid % geom_size.shape[0], plane_id],
+          ray_origin_world,
+          ray_dir_world,
+        )
+        if wp.static(first_hit):
+          if d >= 0.0 and d < dist:
+            return plane_id, d, n, 0.0, 0.0, -1, -1
+        else:
+          tol = RAY_TOL_REL * wp.max(dist, 1.0)
+          closer = (d < dist - tol) or (wp.abs(d - dist) <= tol and (geom_id < 0 or plane_id > geom_id))
+          if d >= 0.0 and closer:
+            geom_id, dist, normal, bary_u, bary_v, face_idx, geom_mesh_id = plane_id, d, n, 0.0, 0.0, -1, -1
+
+    if wp.static(not has_bvh):
+      return geom_id, dist, normal, bary_u, bary_v, face_idx, geom_mesh_id
+    elif wp.static(wo is not None and first_hit):
+      # Shadow rays only test for an occluder, so they stop at the first hit and skip surface
+      # data. Mesh shadows are two-sided, like the BVH any-hit cast.
+      intersects_cell, tmin, tmax = render_optix.cell_range(ray_origin_world, ray_dir_world, dist, wp.static(optix_extent))
+      if not intersects_cell:
+        return geom_id, dist, normal, bary_u, bary_v, face_idx, geom_mesh_id
+      origin = ray_origin_world + world_offset(worldid, wp.static(optix_grid), wp.static(3.0 * optix_extent))
+      if wo.accel_query_ray_anyhit(bvh_id, origin, ray_dir_world, tmax, tmin, 0xFF):
+        return 0, 0.0, normal, bary_u, bary_v, face_idx, geom_mesh_id
+      return geom_id, dist, normal, bary_u, bary_v, face_idx, geom_mesh_id
+    elif wp.static(wo is not None):
+      # Widen the query upper bound when a plane was already hit so coincident bounded geoms
+      # still reach the tie-break below.
+      query_max = dist
+      if wp.static(len(planes) > 0):
+        if geom_id >= 0:
+          query_max = wp.min(max_dist, dist + RAY_TOL_REL * wp.max(dist, 1.0) + RAY_TOL_ABS)
+
       # Intersect the world's cell before traversing, including rays from cameras outside it.
-      intersects_cell, tmin, tmax = render_optix.cell_range(ray_origin_world, ray_dir_world, max_dist, wp.static(optix_extent))
+      intersects_cell, tmin, tmax = render_optix.cell_range(ray_origin_world, ray_dir_world, query_max, wp.static(optix_extent))
+      if not intersects_cell:
+        return geom_id, dist, normal, bary_u, bary_v, face_idx, geom_mesh_id
 
       origin = ray_origin_world + world_offset(worldid, wp.static(optix_grid), wp.static(3.0 * optix_extent))
+      ray_flags = wp.uint32(0)
+      if cull_backfaces:
+        ray_flags = wp.uint32(wp.static(int(wo.RayFlags.CULL_BACK_FACING_TRIANGLES)))
+      query = wo.accel_query_ray(bvh_id, origin, ray_dir_world, tmax, tmin, 0xFF, ray_flags)
+      if not query.result:
+        return geom_id, dist, normal, bary_u, bary_v, face_idx, geom_mesh_id
 
-      if intersects_cell:
-        if wp.static(first_hit):
-          # Shadow rays only test for an occluder, so they stop at the first hit and skip surface
-          # data. Mesh shadows are two-sided, like the BVH any-hit cast.
-          if wo.accel_query_ray_anyhit(bvh_id, origin, ray_dir_world, tmax, tmin, 0xFF):
-            return 0, 0.0, normal, bary_u, bary_v, face_idx, geom_mesh_id
-        else:
-          ray_flags = wp.uint32(0)
-          if cull_backfaces:
-            ray_flags = wp.uint32(wp.static(int(wo.RayFlags.CULL_BACK_FACING_TRIANGLES)))
-          query = wo.accel_query_ray(bvh_id, origin, ray_dir_world, tmax, tmin, 0xFF, ray_flags)
-          if query.result:
-            geom_id = int(query.instance_id) - worldid * geom_type.shape[0]
-            dist = query.t
-            # Custom normals use three attributes; the query holds the first two.
-            is_triangle = False
-            if wp.static(has_optix_flexes):
-              # Flex instances follow every world's geoms; their faces are in world space.
-              flexid = int(query.instance_id) - geom_xpos_in.shape[0] * geom_type.shape[0]
-              if flexid >= 0:
-                is_triangle = True
-                geom_id = -2
-                geom_mesh_id = flexid
-                face_idx = int(query.primitive_index)
-                normal = wp.mesh_eval_face_normal(flex_bvh_id[flexid], face_idx)
-            if wp.static(any(t in geom_ray_types for t in (GeomType.MESH, GeomType.SDF, GeomType.HFIELD))):
-              if geom_id >= 0:
-                gtype = geom_type[geom_id]
-                is_triangle = gtype == GeomType.MESH or gtype == GeomType.SDF or gtype == GeomType.HFIELD
-                if is_triangle:
-                  face_idx = int(query.primitive_index)
-                  dataid = geom_dataid[worldid % geom_dataid.shape[0], geom_id]
-                  mesh = wp.uint64(0)
-                  mat = math.quat_to_mat(geom_xquat_in[worldid, geom_id])
-                  if wp.static(int(GeomType.HFIELD) in geom_ray_types):
-                    if gtype == GeomType.HFIELD:
-                      mesh = hfield_bvh_id[dataid]
-                  if wp.static(int(GeomType.MESH) in geom_ray_types or int(GeomType.SDF) in geom_ray_types):
-                    if gtype != GeomType.HFIELD:
-                      mesh = mesh_bvh_id[dataid]
-                      geom_mesh_id = dataid
-                      if wp.static(has_reframed_meshes):
-                        mat = mat @ mesh_bvh_rot[dataid]
-                  normal = wp.normalize(mat @ wp.mesh_eval_face_normal(mesh, face_idx))
-                  bary_u = 1.0 - query.u - query.v
-                  bary_v = query.u
-            if not is_triangle:
-              normal = wp.vec3(query.u, query.v, wp.optix_uint32_as_float(wp.optix_hit_object_get_attribute(2)))
+      hit_geom_id = int(query.instance_id) - worldid * geom_type.shape[0]
+      hit_flex_id = int(-1)
+      if wp.static(has_optix_flexes):
+        # Flex instances follow every world's geoms; their faces are in world space.
+        flexid = int(query.instance_id) - geom_xpos_in.shape[0] * geom_type.shape[0]
+        if flexid >= 0:
+          hit_geom_id = -2
+          hit_flex_id = flexid
 
-      # Planes are unbounded, so they cannot live in a world cell; intersect them directly.
-      # ray_plane only reports front-face hits, so planes need no separate backface cull.
-      for i in range(wp.static(len(optix_planes))):
-        gi = wp.static(optix_planes[i])
-        rgba, _ = geom_color(geom_matid, geom_rgba, mat_rgba, worldid, gi)
-        if rgba[3] != 0.0:
-          d, n = ray_plane(
-            geom_xpos_in[worldid, gi],
-            math.quat_to_mat(geom_xquat_in[worldid, gi]),
-            geom_size[worldid % geom_size.shape[0], gi],
-            ray_origin_world,
-            ray_dir_world,
-          )
-          if wp.static(first_hit):
-            if d >= 0.0 and d < dist:
-              return gi, d, n, 0.0, 0.0, -1, -1
+      if wp.static(len(planes) > 0):
+        tol = RAY_TOL_REL * wp.max(dist, 1.0)
+        closer = (query.t < dist - tol) or (wp.abs(query.t - dist) <= tol and (geom_id < 0 or hit_geom_id > geom_id))
+        if not closer:
+          return geom_id, dist, normal, bary_u, bary_v, face_idx, geom_mesh_id
+
+      if wp.static(has_optix_flexes):
+        if hit_flex_id >= 0:
+          face_idx = int(query.primitive_index)
+          normal = wp.mesh_eval_face_normal(flex_bvh_id[hit_flex_id], face_idx)
+          return -2, query.t, normal, 0.0, 0.0, face_idx, hit_flex_id
+
+      if wp.static(has_hfield or has_mesh):
+        gtype = geom_type[hit_geom_id]
+        if gtype == GeomType.MESH or gtype == GeomType.SDF or gtype == GeomType.HFIELD:
+          face_idx = int(query.primitive_index)
+          dataid = geom_dataid[worldid % geom_dataid.shape[0], hit_geom_id]
+          mat = math.quat_to_mat(geom_xquat_in[worldid, hit_geom_id])
+          if wp.static(not has_mesh):
+            mesh = hfield_bvh_id[dataid]
+          elif wp.static(not has_hfield):
+            mesh = mesh_bvh_id[dataid]
+            geom_mesh_id = dataid
+            if wp.static(has_reframed_meshes):
+              mat = mat @ mesh_bvh_rot[dataid]
+          elif gtype == GeomType.HFIELD:
+            mesh = hfield_bvh_id[dataid]
           else:
-            tol = RAY_TOL_REL * wp.max(dist, 1.0)
-            closer = (d < dist - tol) or (wp.abs(d - dist) <= tol and (geom_id < 0 or gi > geom_id))
-            if d >= 0.0 and closer:
-              geom_id, dist, normal, bary_u, bary_v, face_idx, geom_mesh_id = gi, d, n, 0.0, 0.0, -1, -1
+            mesh = mesh_bvh_id[dataid]
+            geom_mesh_id = dataid
+            if wp.static(has_reframed_meshes):
+              mat = mat @ mesh_bvh_rot[dataid]
+          normal = wp.normalize(mat @ wp.mesh_eval_face_normal(mesh, face_idx))
+          return hit_geom_id, query.t, normal, 1.0 - query.u - query.v, query.u, face_idx, geom_mesh_id
+
+      # Custom normals use three attributes; the query holds the first two.
+      normal = wp.vec3(query.u, query.v, wp.optix_uint32_as_float(wp.optix_hit_object_get_attribute(2)))
+      return hit_geom_id, query.t, normal, 0.0, 0.0, -1, -1
     else:
       query = wp.bvh_query_ray(bvh_id, ray_origin_world, ray_dir_world, group_root)
       bounds_nr = int(0)
       ngeom = bvh_ngeom + flex_bvh_ngeom
 
       # max_t is exclusive: widen so coincident hits reach the tie-break below.
-      while wp.bvh_query_next(query, bounds_nr, dist * (1.0 + RAY_TOL_REL) + RAY_TOL_ABS):
+      while wp.bvh_query_next(query, bounds_nr, dist + RAY_TOL_REL * wp.max(dist, 1.0) + RAY_TOL_ABS):
         gi_global = bounds_nr
         local_id = gi_global - (worldid * ngeom)
 
-        query_dist = dist * (1.0 + RAY_TOL_REL) + RAY_TOL_ABS
+        query_dist = dist + RAY_TOL_REL * wp.max(dist, 1.0) + RAY_TOL_ABS
 
         d = float(-1.0)
         hit_mesh_id = int(-1)
@@ -763,10 +794,10 @@ def _make_cast_ray(
 
         hit_geom_id = gi
 
-        if wp.static(any(t in geom_ray_types for t in (GeomType.HFIELD, GeomType.MESH, GeomType.SDF))):
+        if wp.static(has_hfield or has_mesh):
           if gtype == GeomType.HFIELD or gtype == GeomType.MESH or gtype == GeomType.SDF:
             meshes = mesh_bvh_id
-            if wp.static(int(GeomType.HFIELD) in geom_ray_types):
+            if wp.static(has_hfield):
               if gtype == GeomType.HFIELD:
                 meshes = hfield_bvh_id
             dataid = geom_dataid[worldid % geom_dataid.shape[0], gi]
@@ -1020,8 +1051,9 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
   # Specialize the ray-cast helpers to the geom types present in the scene so the
   # compiler eliminates intersection branches for absent types.
   geom_ray_types = rc.geom_ray_types
-  cast_ray = _make_cast_ray(geom_ray_types, False, rc.has_reframed_meshes, rc.optix)
-  cast_ray_first_hit = _make_cast_ray(geom_ray_types, True, rc.has_reframed_meshes, rc.optix)
+  has_bvh = (rc.bvh_ngeom + rc.bvh_nflexgeom) > 0
+  cast_ray = _make_cast_ray(geom_ray_types, False, rc.has_reframed_meshes, rc.optix, rc.planes, has_bvh)
+  cast_ray_first_hit = _make_cast_ray(geom_ray_types, True, rc.has_reframed_meshes, rc.optix, rc.planes, has_bvh)
   compute_lighting = _make_compute_lighting(cast_ray_first_hit, rc.use_shadows)
   compute_headlight = _make_compute_lighting(cast_ray_first_hit, False)
   sample_texture = _make_sample_texture(geom_ray_types)

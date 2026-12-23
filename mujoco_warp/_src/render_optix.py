@@ -206,7 +206,7 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
   # Analytic geoms share a padded unit cube, scaled per instance to the current geom size.
   enabled_types = mjm.geom_type[rc.enabled_geom_ids.numpy()]
   primitive_traversable = 0
-  if any(t not in (GeomType.PLANE, GeomType.HFIELD, GeomType.MESH, GeomType.SDF) for t in enabled_types):
+  if any(t not in (GeomType.HFIELD, GeomType.MESH, GeomType.SDF) for t in enabled_types):
     bounds = wp.array([[-1.001] * 3 + [1.001] * 3], dtype=float)
     accels.append(wo.Accel([wo.aabbs(bounds=bounds)], compact=True))
     primitive_traversable = accels[-1].id
@@ -279,9 +279,7 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
     linear = math.quat_to_mat(geom_xquat_in[worldid, gi])
     traversable = primitive_traversable
     sbt_offset = _PRIMITIVE_SBT_OFFSET
-    if gtype == GeomType.PLANE:
-      traversable = wp.uint64(0)
-    elif gtype == GeomType.HFIELD:
+    if gtype == GeomType.HFIELD:
       traversable = hfield_traversable[geom_dataid[worldid % geom_dataid.shape[0], gi]]
       sbt_offset = _TRIANGLE_SBT_OFFSET
     elif gtype == GeomType.MESH or gtype == GeomType.SDF:
@@ -302,10 +300,9 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
         half = size
       linear = linear @ wp.diag(half)
 
-    # Fully transparent geoms are invisible to rays, as in the BVH renderer. Planes are
-    # intersected analytically by cast_ray and have no acceleration structure.
+    # Fully transparent geoms are invisible to rays, as in the BVH renderer.
     rgba, _ = geom_color(geom_matid, geom_rgba, mat_rgba, worldid, gi)
-    mask = wp.where(rgba[3] == 0.0 or gtype == GeomType.PLANE, wp.uint32(0), wp.uint32(_GEOM_MASK))
+    mask = wp.where(rgba[3] == 0.0, wp.uint32(0), wp.uint32(_GEOM_MASK))
 
     instances_out[worldid, i] = wo.make_instance(
       linear,
@@ -355,14 +352,19 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
       outputs=[records],
     )
 
+  instances = (
+    records[: nworld * rc.bvh_ngeom].reshape((nworld, rc.bvh_ngeom))
+    if rc.bvh_ngeom > 0
+    else wp.empty((nworld, 0), dtype=wo.Instance)
+  )
   scene = OptixScene(
     mesh_traversable=mesh_traversable,
     hfield_traversable=hfield_traversable,
     primitive_traversable=primitive_traversable,
-    instances=records[: nworld * rc.bvh_ngeom].reshape((nworld, rc.bvh_ngeom)),
+    instances=instances,
     ias=None,
     extent=extent,
-    planes=tuple(int(gi) for gi in rc.enabled_geom_ids.numpy() if mjm.geom_type[gi] == GeomType.PLANE),
+    planes=rc.planes,
     grid=grid,
     write_instances=write_instances,
     flexes=flexes,
@@ -389,7 +391,7 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
     ],
     outputs=[scene.instances],
   )
-  rc.bvh_id = 0
+  rc.bvh_id = wp.uint64(0)
   if records.size:
     scene.ias = wo.Accel(
       [wo.instances(records, accels + flex_accels)],
@@ -448,7 +450,7 @@ def refit_scene_bvh(m: Model, d: Data, rc: RenderContext):
 def create_pipeline(scene: OptixScene, megakernel: wp.Kernel, geom_ray_types: Tuple[int, ...], cull_backfaces: bool):
   """Compile the render megakernel into an OptiX pipeline over `scene`."""
   wo = get_wo()
-  ray_primitive = make_ray_primitive(geom_ray_types)
+  ray_primitive = make_ray_primitive(tuple(t for t in geom_ray_types if t != int(GeomType.PLANE)))
   grid, spacing = scene.grid, 3.0 * scene.extent
 
   # Binds the megakernel's arguments of the same names.
@@ -498,6 +500,7 @@ def create_ray_pipeline(scene: OptixScene, geom_ray_types: Tuple[int, ...]):
   """Compile ray casts with mj_ray semantics over `scene` into an OptiX pipeline."""
   wo = get_wo()
   grid, extent, planes = scene.grid, scene.extent, scene.planes
+  has_ias = scene.ias is not None
 
   @wp.kernel(module="unique", enable_backward=False)
   def ray_kernel(
@@ -576,40 +579,41 @@ def create_ray_pipeline(scene: OptixScene, geom_ray_types: Tuple[int, ...]):
           min_geomid = planeid
           min_normal = n
 
-    # clip the ray to its world's cell so it cannot hit geoms of other worlds
-    intersects_cell, tmin, tmax = cell_range(ray_origin, ray_dir, min_dist, wp.static(extent))
-    origin = ray_origin + world_offset(worldid, wp.static(grid), wp.static(3.0 * extent))
+    if wp.static(has_ias):
+      # clip the ray to its world's cell so it cannot hit geoms of other worlds
+      intersects_cell, tmin, tmax = cell_range(ray_origin, ray_dir, min_dist, wp.static(extent))
+      origin = ray_origin + world_offset(worldid, wp.static(grid), wp.static(3.0 * extent))
 
-    # the closest hit may be on a geom the ray excludes: continue past it
-    while intersects_cell and tmin <= tmax:
-      query = wo.accel_query_ray(
-        ias, origin, ray_dir, tmax, tmin, _GEOM_MASK, wp.uint32(wp.static(int(wo.RayFlags.CULL_BACK_FACING_TRIANGLES)))
-      )
-      if not query.result:
-        break
-      gi = int(query.instance_id) - worldid * ngeom
-      gtype = geom_type[gi]
-      # like mj_ray, rays do not intersect SDF geoms
-      if gtype == GeomType.SDF or ray_eliminate(
-        body_weldid, geom_bodyid, geom_matid_w, geom_group, geom_rgba_w, mat_rgba_w, gi, geomgroup, flg_static, body_exclude
-      ):
-        tmin = query.t * (1.0 + RAY_TOL_REL) + RAY_TOL_ABS
-        continue
+      # the closest hit may be on a geom the ray excludes: continue past it
+      while intersects_cell and tmin <= tmax:
+        query = wo.accel_query_ray(
+          ias, origin, ray_dir, tmax, tmin, _GEOM_MASK, wp.uint32(wp.static(int(wo.RayFlags.CULL_BACK_FACING_TRIANGLES)))
+        )
+        if not query.result:
+          break
+        gi = int(query.instance_id) - worldid * ngeom
+        gtype = geom_type[gi]
+        # like mj_ray, rays do not intersect SDF geoms
+        if gtype == GeomType.SDF or ray_eliminate(
+          body_weldid, geom_bodyid, geom_matid_w, geom_group, geom_rgba_w, mat_rgba_w, gi, geomgroup, flg_static, body_exclude
+        ):
+          tmin = query.t * (1.0 + RAY_TOL_REL) + RAY_TOL_ABS
+          continue
 
-      if gtype == GeomType.MESH or gtype == GeomType.HFIELD:
-        dataid = geom_dataid[worldid % geom_dataid.shape[0], gi]
-        mat = math.quat_to_mat(geom_xquat_in[worldid, gi])
-        if gtype == GeomType.MESH:
-          mesh = mesh_bvh_id[dataid]
-          mat = mat @ mesh_bvh_rot[dataid]
+        if gtype == GeomType.MESH or gtype == GeomType.HFIELD:
+          dataid = geom_dataid[worldid % geom_dataid.shape[0], gi]
+          mat = math.quat_to_mat(geom_xquat_in[worldid, gi])
+          if gtype == GeomType.MESH:
+            mesh = mesh_bvh_id[dataid]
+            mat = mat @ mesh_bvh_rot[dataid]
+          else:
+            mesh = hfield_bvh_id[dataid]
+          min_normal = wp.normalize(mat @ wp.mesh_eval_face_normal(mesh, int(query.primitive_index)))
         else:
-          mesh = hfield_bvh_id[dataid]
-        min_normal = wp.normalize(mat @ wp.mesh_eval_face_normal(mesh, int(query.primitive_index)))
-      else:
-        min_normal = wp.vec3(query.u, query.v, wp.optix_uint32_as_float(wp.optix_hit_object_get_attribute(2)))
-      min_dist = query.t
-      min_geomid = gi
-      break
+          min_normal = wp.vec3(query.u, query.v, wp.optix_uint32_as_float(wp.optix_hit_object_get_attribute(2)))
+        min_dist = query.t
+        min_geomid = gi
+        break
 
     if min_geomid < 0:
       dist_out[worldid, rayid] = -1.0

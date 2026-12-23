@@ -1162,6 +1162,7 @@ def _ray_bvh(
   bvh_id: wp.uint64,
   group_root: wp.array[int],
   enabled_geom_ids: wp.array[int],
+  plane_geom_ids: wp.array[int],
   has_reframed_meshes: bool,
   mesh_bvh_id: wp.array[wp.uint64],
   mesh_bvh_rot: wp.array[wp.mat33],
@@ -1188,43 +1189,75 @@ def _ray_bvh(
   min_geomid = int(-1)
   min_normal = wp.vec3()
 
-  query = wp.bvh_query_ray(bvh_id, ray_origin, ray_dir, group_root[worldid])
-  bounds_nr = int(0)
-
-  while wp.bvh_query_next(query, bounds_nr, min_dist):
-    bvh_local = bounds_nr - (worldid * ngeom)
-    geomid = enabled_geom_ids[bvh_local]
-
-    dist, normal = _ray_geom_mesh_bvh(
+  # Planes are unbounded and stored outside the BVH; intersect them first so any plane hit
+  # tightens the ray range before the bounded BVH traversal.
+  geom_matid_w = geom_matid[worldid % geom_matid.shape[0]]
+  geom_rgba_w = geom_rgba[worldid % geom_rgba.shape[0]]
+  mat_rgba_w = mat_rgba[worldid % mat_rgba.shape[0]]
+  for i in range(plane_geom_ids.shape[0]):
+    planeid = plane_geom_ids[i]
+    if not ray_eliminate(
       body_weldid,
-      geom_type,
       geom_bodyid,
-      geom_dataid,
-      geom_matid,
+      geom_matid_w,
       geom_group,
-      geom_size,
-      geom_rgba,
-      mat_rgba,
-      geom_xpos_in,
-      geom_xquat_in,
-      worldid,
-      ray_origin,
-      ray_dir,
+      geom_rgba_w,
+      mat_rgba_w,
+      planeid,
       geomgroup,
       flg_static,
       body_exclude,
-      geomid,
-      has_reframed_meshes,
-      mesh_bvh_id,
-      mesh_bvh_rot,
-      hfield_bvh_id,
-      min_dist,
-    )
+    ):
+      dist, normal = ray_plane(
+        geom_xpos_in[worldid, planeid],
+        quat_to_mat(geom_xquat_in[worldid, planeid]),
+        geom_size[worldid % geom_size.shape[0], planeid],
+        ray_origin,
+        ray_dir,
+      )
+      if dist >= 0.0 and dist < min_dist:
+        min_dist = dist
+        min_geomid = planeid
+        min_normal = normal
 
-    if dist >= 0.0 and dist < min_dist:
-      min_dist = dist
-      min_geomid = geomid
-      min_normal = normal
+  if bvh_id != wp.uint64(0) and ngeom > 0:
+    query = wp.bvh_query_ray(bvh_id, ray_origin, ray_dir, group_root[worldid])
+    bounds_nr = int(0)
+
+    while wp.bvh_query_next(query, bounds_nr, min_dist):
+      bvh_local = bounds_nr - (worldid * ngeom)
+      geomid = enabled_geom_ids[bvh_local]
+
+      dist, normal = _ray_geom_mesh_bvh(
+        body_weldid,
+        geom_type,
+        geom_bodyid,
+        geom_dataid,
+        geom_matid,
+        geom_group,
+        geom_size,
+        geom_rgba,
+        mat_rgba,
+        geom_xpos_in,
+        geom_xquat_in,
+        worldid,
+        ray_origin,
+        ray_dir,
+        geomgroup,
+        flg_static,
+        body_exclude,
+        geomid,
+        has_reframed_meshes,
+        mesh_bvh_id,
+        mesh_bvh_rot,
+        hfield_bvh_id,
+        min_dist,
+      )
+
+      if dist >= 0.0 and dist < min_dist:
+        min_dist = dist
+        min_geomid = geomid
+        min_normal = normal
 
   if min_dist >= MJ_MAXVAL:
     dist_out[worldid, rayid] = -1.0
@@ -1435,6 +1468,7 @@ def rays(
         rc.bvh_id,
         rc.group_root,
         rc.enabled_geom_ids,
+        rc.plane_geom_ids,
         rc.has_reframed_meshes,
         rc.mesh_bvh_id,
         rc.mesh_bvh_rot,
