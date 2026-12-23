@@ -2530,6 +2530,7 @@ def _sensor_touch(deterministic: bool = False):
     contact_geom_in: wp.array[wp.vec2i],
     contact_efc_address_in: wp.array2d[int],
     contact_worldid_in: wp.array[int],
+    contact_adhesion_in: wp.array[float],
     efc_force_in: wp.array2d[float],
     nacon_in: wp.array[int],
     # In:
@@ -2568,6 +2569,8 @@ def _sensor_touch(deterministic: bool = False):
         dim = contact_dim_in[conid]
         for i in range(1, 2 * (dim - 1)):
           normalforce += efc_force_in[worldid, contact_efc_address_in[conid, i]]
+
+      normalforce -= contact_adhesion_in[conid]
 
       if normalforce <= 0.0:
         return
@@ -3455,6 +3458,7 @@ def _compute_sensor_acc(
           d.contact.geom,
           d.contact.efc_address,
           d.contact.worldid,
+          d.contact.adhesion,
           d.efc.force,
           d.nacon,
           sensor_compute,
