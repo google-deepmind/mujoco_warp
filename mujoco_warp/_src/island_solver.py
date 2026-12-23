@@ -2209,7 +2209,7 @@ def _launch_onchip_kind(
       None,
       g.group_nefc.reshape(flat),
       d.M,
-      # the smooth force and the start point by the groups' dof rows (_dofs)
+      # the smooth force by the groups' dof rows (_dofs)
       ctx.qfrc_smooth,
       None,
       d.contact.friction,
@@ -2226,6 +2226,7 @@ def _launch_onchip_kind(
       d.efc.frictionloss,
       d.njmax,
       d.nacon,
+      # the start point by the groups' dof rows
       ctx.qacc,
       ctx.group_count,
       ctx.group_list,

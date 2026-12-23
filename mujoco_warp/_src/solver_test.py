@@ -922,6 +922,7 @@ class SolverTest(parameterized.TestCase):
     # more rows than the block holds in shared memory, and values of more rows than Jacobian rows
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3, 2560),
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 6, 4096),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 8, 4096),
     # contacts with six rows, whose cone rows fill a second group
     (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3, None, 6),
     (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3, 2560, 6),
@@ -1124,10 +1125,11 @@ class SolverTest(parameterized.TestCase):
     np.testing.assert_allclose(d.qacc.numpy(), expected, rtol=1e-4, atol=1e-4)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
-  def test_megakernel_onchip_no_rows(self):
-    """A world without rows is solved without qacc_smooth, and gets no constraint force."""
-    m, d = _megakernel_fixture(ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3)
-    m.opt.run_qacc_smooth = False
+  @parameterized.parameters((3, False), (6, False), (6, True))
+  def test_megakernel_onchip_no_rows(self, nbox, run_qacc_smooth):
+    """A world without rows gets qacc_smooth, computed or not, and no constraint force."""
+    m, d = _megakernel_fixture(ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, nbox)
+    m.opt.run_qacc_smooth = run_qacc_smooth
     nefc = d.nefc.numpy()
     nefc[0] = 0
     d.nefc.assign(nefc)

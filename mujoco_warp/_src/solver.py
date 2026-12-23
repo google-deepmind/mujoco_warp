@@ -10643,7 +10643,8 @@ def solve_megakernel_onchip(
   if nv <= _ONCHIP_BOUND_MAX_DOFS and not elliptic:
     threads_per_sm = 512
   elif TAIL:
-    # 12 blocks: unbound, the kernel takes up to 255 registers and 8 fit an SM (measured slower)
+    # the registers of 12 blocks, though a long tail's shared memory fits fewer: unbound, the
+    # kernel takes up to 255 registers and 8 blocks fit an SM (measured slower)
     threads_per_sm = 384
   elif nv > 32:
     # two warps: 4 blocks per SM, which leaves a thread all 255 registers
