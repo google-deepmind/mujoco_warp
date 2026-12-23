@@ -6297,6 +6297,92 @@ class DerivativeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(out_np[0], out_np[1]))
 
+  @parameterized.parameters(1, 2)
+  def test_free_body_block_multi_tree_and_cable(self, nworld):
+    """Free-body implicit block skips multi-tree tendons/actuators and slack cables."""
+    # Multi-tree spatial tendon and actuator coupling two standalone free bodies.
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <option integrator="implicitfast" timestep="0.05"/>
+          <worldbody>
+            <body name="b1" pos="0 0 1">
+              <freejoint/>
+              <geom type="sphere" size="0.1" mass="1"/>
+              <site name="s1" pos="0.1 0.1 0"/>
+            </body>
+            <body name="b2" pos="1 0 1">
+              <freejoint/>
+              <geom type="sphere" size="0.1" mass="1"/>
+              <site name="s2" pos="-0.1 0.1 0"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <spatial name="t" damping="50">
+              <site site="s1"/>
+              <site site="s2"/>
+            </spatial>
+          </tendon>
+          <actuator>
+            <general tendon="t" biastype="affine" biasprm="0 0 -20"/>
+          </actuator>
+        </mujoco>
+      """,
+      nworld=nworld,
+    )
+    qvel_w = np.array(
+      [
+        [1, 2, 3, 4, 5, 6, -1, -2, -3, -4, -5, -6],
+        [-2, 1, 0.5, -3, 2, -4, 3, -1, 2, 1, -5, 2],
+      ],
+      dtype=np.float32,
+    )[:nworld]
+    d.qvel.assign(qvel_w)
+    mjw.step(m, d)
+    qvel_out = d.qvel.numpy()
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qvel[:] = qvel_w[w]
+      mujoco.mj_step(mjm, mjd_w)
+      _assert_eq(qvel_out[w], mjd_w.qvel, f"multi-tree free body qvel world {w}")
+    if nworld == 2:
+      self.assertFalse(np.allclose(qvel_out[0], qvel_out[1]))
+
+    # Slack spatial cable on a standalone free body must contribute zero damping derivative.
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <option integrator="implicitfast" timestep="0.05"/>
+          <worldbody>
+            <site name="w" pos="0 0 2"/>
+            <body name="b1" pos="0 0 1">
+              <freejoint/>
+              <geom type="sphere" size="0.1" mass="1"/>
+              <site name="s1" pos="0.2 0.2 0.2"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <spatial name="cable" springlength="0 5.0" stiffness="100" damping="50">
+              <site site="w"/>
+              <site site="s1"/>
+            </spatial>
+          </tendon>
+        </mujoco>
+      """,
+      nworld=nworld,
+    )
+    qvel_w = np.array([[1, 2, 3, 4, 5, 6], [-1, 3, 2, -2, 1, -3]], dtype=np.float32)[:nworld]
+    d.qvel.assign(qvel_w)
+    mjw.step(m, d)
+    qvel_out = d.qvel.numpy()
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qvel[:] = qvel_w[w]
+      mujoco.mj_step(mjm, mjd_w)
+      _assert_eq(qvel_out[w], mjd_w.qvel, f"slack cable free body qvel world {w}")
+    if nworld == 2:
+      self.assertFalse(np.allclose(qvel_out[0], qvel_out[1]))
+
 
 if __name__ == "__main__":
   wp.init()
