@@ -2644,7 +2644,12 @@ class CollisionTest(parameterized.TestCase):
     mjw.collision(m, d)
 
     np.testing.assert_equal(d.nacon.numpy()[0], 4)
-    self.assertTrue(d.overflow.numpy()[0] & types.OverflowType.HFIELD)
+    self.assertFalse(d.overflow.numpy()[0] & types.OverflowType.HFIELD)
+    pos = d.contact.pos.numpy()[:4]
+    self.assertLess(pos[:, 0].min(), -0.05)
+    self.assertGreater(pos[:, 0].max(), 0.05)
+    self.assertLess(pos[:, 1].min(), -0.05)
+    self.assertGreater(pos[:, 1].max(), 0.05)
 
   @parameterized.parameters(1, 2)
   def test_hfield_sparse_subgrid_contacts(self, nworld):
@@ -2684,7 +2689,12 @@ class CollisionTest(parameterized.TestCase):
     nacon = d.nacon.numpy()[0]
     np.testing.assert_equal(nacon, 4)
     np.testing.assert_equal(d.contact.worldid.numpy()[:nacon], 0)
-    self.assertTrue(d.overflow.numpy()[0] & types.OverflowType.HFIELD)
+    self.assertFalse(d.overflow.numpy()[0] & types.OverflowType.HFIELD)
+    pos = d.contact.pos.numpy()[:nacon]
+    self.assertLess(pos[:, 0].min(), -0.5)
+    self.assertGreater(pos[:, 0].max(), 0.5)
+    self.assertLess(pos[:, 1].min(), -0.5)
+    self.assertGreater(pos[:, 1].max(), 0.5)
 
     if nworld == 2:
       self.assertFalse(d.overflow.numpy()[1] & types.OverflowType.HFIELD)
@@ -2730,6 +2740,42 @@ class CollisionTest(parameterized.TestCase):
 
     if nworld == 2:
       self.assertFalse(d.overflow.numpy()[1] & types.OverflowType.HFIELD)
+
+  def test_hfield_many_prisms_contact_spread(self):
+    """Tests that >MJ_MAXCONPAIR hfield contacts span the full footprint without overflow."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <hfield name="ground" nrow="101" ncol="101" size="1 1 0.1 0.1"/>
+        </asset>
+        <worldbody>
+          <geom type="hfield" hfield="ground"/>
+          <body pos="0 0 0.2995">
+            <freejoint/>
+            <geom type="box" size="0.3 0.3 0.3"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    m.opt.warn_overflow = 0
+    d.overflow.zero_()
+    mjw.forward(m, d)
+
+    nacon = d.nacon.numpy()[0]
+    pos = d.contact.pos.numpy()[:nacon]
+    self.assertEqual(nacon, 4)
+    self.assertFalse(d.overflow.numpy()[0] & types.OverflowType.HFIELD)
+    self.assertLess(pos[:, 0].min(), -0.25)
+    self.assertGreater(pos[:, 0].max(), 0.25)
+    self.assertLess(pos[:, 1].min(), -0.25)
+    self.assertGreater(pos[:, 1].max(), 0.25)
+
+    for _ in range(100):
+      mjw.step(m, d)
+    self.assertGreater(d.qpos.numpy()[0, 2], 0.29)
 
   def test_min_friction(self):
     with self.assertWarns(UserWarning):
