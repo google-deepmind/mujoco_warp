@@ -37,6 +37,7 @@ from mujoco_warp._src.ray import make_ray_primitive
 from mujoco_warp._src.ray import ray_eliminate
 from mujoco_warp._src.ray import ray_plane
 from mujoco_warp._src.types import MJ_MAXVAL
+from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import GeomType
@@ -66,6 +67,8 @@ _GEOM_MASK = 0x01
 _FLEX_MASK = 0x02
 # Capping raygen registers raises occupancy, which outweighs the extra spills.
 _MAX_REGISTERS = 72
+# Pad per-world AABBs to prevent grazing-ray misses under fast_math rounding.
+_WORLD_AABB_PAD = 1.0e-3
 
 
 @wp.func
@@ -91,6 +94,53 @@ def cell_range(pnt: wp.vec3, vec: wp.vec3, max_dist: float, extent: float) -> Tu
     elif wp.abs(pnt[axis]) > extent:
       intersects_cell = False
   return intersects_cell and tmax >= tmin, tmin, wp.max(0.0, tmax)
+
+
+@wp.func
+def aabb_range(
+  # In:
+  pnt: wp.vec3,
+  vec: wp.vec3,
+  max_dist: float,
+  lower: wp.vec3,
+  upper: wp.vec3,
+) -> Tuple[bool, float, float]:
+  """Returns whether a ray intersects [lower, upper] within [0, max_dist], and its [tmin, tmax]."""
+  tmin = float(0.0)
+  tmax = max_dist
+  intersects = True
+  for axis in range(3):
+    lo = lower[axis]
+    hi = upper[axis]
+    if lo > hi:
+      intersects = False
+    elif wp.abs(vec[axis]) > MJ_MINVAL:
+      inv_d = 1.0 / vec[axis]
+      a = (lo - pnt[axis]) * inv_d
+      b = (hi - pnt[axis]) * inv_d
+      tmin = wp.max(tmin, wp.min(a, b))
+      tmax = wp.min(tmax, wp.max(a, b))
+    elif pnt[axis] < lo or pnt[axis] > hi:
+      intersects = False
+  return intersects and tmax >= tmin, tmin, wp.max(0.0, tmax)
+
+
+@wp.func
+def _obb_half_extent(mat: wp.mat33, half: wp.vec3) -> wp.vec3:
+  """Returns world-axis half-extents of an oriented box with rotation `mat` and half-sizes."""
+  return wp.vec3(
+    wp.abs(mat[0, 0]) * half[0] + wp.abs(mat[0, 1]) * half[1] + wp.abs(mat[0, 2]) * half[2],
+    wp.abs(mat[1, 0]) * half[0] + wp.abs(mat[1, 1]) * half[1] + wp.abs(mat[1, 2]) * half[2],
+    wp.abs(mat[2, 0]) * half[0] + wp.abs(mat[2, 1]) * half[1] + wp.abs(mat[2, 2]) * half[2],
+  )
+
+
+def _reset_world_bounds(world_bounds: wp.array):
+  """Initialize interleaved (lower, upper) per-world AABBs to empty bounds."""
+  if world_bounds.size:
+    wb = world_bounds.reshape((-1, 2))
+    wb[:, 0].fill_(wp.vec3(MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL))
+    wb[:, 1].fill_(wp.vec3(-MJ_MAXVAL, -MJ_MAXVAL, -MJ_MAXVAL))
 
 
 @wp.kernel
@@ -252,6 +302,10 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
     )
   rc.flex_bvh_id = wp.array([rc.flex_mesh_registry[f].id for f in range(mjm.nflex)], dtype=wp.uint64)
 
+  planes = tuple(int(gi) for gi in rc.enabled_geom_ids.numpy() if mjm.geom_type[gi] == GeomType.PLANE)
+  has_bounded = any(t != GeomType.PLANE for t in enabled_types)
+  track_world_bounds = bool(planes) and has_bounded and not flexes
+
   @wp.kernel(module="unique", enable_backward=False)
   def write_instances(
     # Model:
@@ -267,29 +321,45 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
     # In:
     enabled_geom_ids: wp.array[int],
     mesh_bvh_rot: wp.array[wp.mat33],
+    mesh_bounds_size: wp.array[wp.vec3],
+    hfield_bounds_size: wp.array[wp.vec3],
+    hfield_bounds_zcenter: wp.array[float],
     mesh_traversable: wp.array[wp.uint64],
     hfield_traversable: wp.array[wp.uint64],
     primitive_traversable: wp.uint64,
     # Out:
     instances_out: wp.array2d[wo.Instance],
+    world_bounds_out: wp.array[wp.vec3],
   ):
     worldid, i = wp.tid()
     gi = enabled_geom_ids[i]
     gtype = geom_type[gi]
-    linear = math.quat_to_mat(geom_xquat_in[worldid, gi])
+    pos = geom_xpos_in[worldid, gi]
+    rot = math.quat_to_mat(geom_xquat_in[worldid, gi])
+    linear = rot
+    center = pos
+    ext = wp.vec3(0.0)
     traversable = primitive_traversable
     sbt_offset = _PRIMITIVE_SBT_OFFSET
     if gtype == GeomType.PLANE:
       traversable = wp.uint64(0)
     elif gtype == GeomType.HFIELD:
-      traversable = hfield_traversable[geom_dataid[worldid % geom_dataid.shape[0], gi]]
+      dataid = geom_dataid[worldid % geom_dataid.shape[0], gi]
+      traversable = hfield_traversable[dataid]
       sbt_offset = _TRIANGLE_SBT_OFFSET
+      if wp.static(track_world_bounds):
+        if dataid >= 0:
+          center = pos + rot[:, 2] * hfield_bounds_zcenter[dataid]
+          ext = _obb_half_extent(rot, hfield_bounds_size[dataid])
     elif gtype == GeomType.MESH or gtype == GeomType.SDF:
       dataid = geom_dataid[worldid % geom_dataid.shape[0], gi]
       traversable = mesh_traversable[dataid]
       sbt_offset = _TRIANGLE_SBT_OFFSET
       # The triangles share the mesh BVH's points, which may be rotated to the authored frame.
-      linear = linear @ mesh_bvh_rot[dataid]
+      linear = rot @ mesh_bvh_rot[dataid]
+      if wp.static(track_world_bounds):
+        if dataid >= 0:
+          ext = _obb_half_extent(rot, mesh_bounds_size[dataid])
     else:
       size = geom_size[worldid % geom_size.shape[0], gi]
       if gtype == GeomType.SPHERE:
@@ -300,7 +370,12 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
         half = wp.vec3(size[0], size[0], size[1])
       else:
         half = size
-      linear = linear @ wp.diag(half)
+      linear = rot @ wp.diag(half)
+      if wp.static(track_world_bounds):
+        if gtype == GeomType.SPHERE:
+          ext = half
+        else:
+          ext = _obb_half_extent(rot, half)
 
     # Fully transparent geoms are invisible to rays, as in the BVH renderer. Planes are
     # intersected analytically by cast_ray and have no acceleration structure.
@@ -309,13 +384,22 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
 
     instances_out[worldid, i] = wo.make_instance(
       linear,
-      geom_xpos_in[worldid, gi] + world_offset(worldid, wp.static(grid), wp.static(spacing)),
+      pos + world_offset(worldid, wp.static(grid), wp.static(spacing)),
       traversable,
       wp.uint32(worldid * geom_type.shape[0] + gi),
       wp.uint32(sbt_offset),
       mask,
       wp.uint32(wp.static(int(wo.InstanceFlags.DISABLE_ANYHIT))),
     )
+    if wp.static(track_world_bounds):
+      if mask != wp.uint32(0):
+        pad = wp.vec3(_WORLD_AABB_PAD, _WORLD_AABB_PAD, _WORLD_AABB_PAD)
+        lim = wp.vec3(wp.static(extent), wp.static(extent), wp.static(extent))
+        lo = wp.max(center - ext - pad, -lim)
+        hi = wp.min(center + ext + pad, lim)
+        if lo[0] <= hi[0] and lo[1] <= hi[1] and lo[2] <= hi[2]:
+          wp.atomic_min(world_bounds_out, 2 * worldid, lo)  # kernel_analyzer: ignore[atomic]
+          wp.atomic_max(world_bounds_out, 2 * worldid + 1, hi)  # kernel_analyzer: ignore[atomic]
 
   # Flex instances follow the geom instances, with ids after every world's geoms.
   flex_offset = nworld * rc.bvh_ngeom
@@ -355,6 +439,8 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
       outputs=[records],
     )
 
+  world_bounds = wp.empty(2 * nworld if track_world_bounds else 0, dtype=wp.vec3)
+  _reset_world_bounds(world_bounds)
   scene = OptixScene(
     mesh_traversable=mesh_traversable,
     hfield_traversable=hfield_traversable,
@@ -362,12 +448,13 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
     instances=records[: nworld * rc.bvh_ngeom].reshape((nworld, rc.bvh_ngeom)),
     ias=None,
     extent=extent,
-    planes=tuple(int(gi) for gi in rc.enabled_geom_ids.numpy() if mjm.geom_type[gi] == GeomType.PLANE),
+    planes=planes,
     grid=grid,
     write_instances=write_instances,
     flexes=flexes,
     flex_accels=tuple(flex_accels),
     flexvert_norm=flexvert_norm,
+    world_bounds=world_bounds,
   )
   wp.launch(
     write_instances,
@@ -383,11 +470,14 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
       wp.array(np.tile(mjd.geom_xquat[None], (nworld, 1, 1)), dtype=wp.quat),
       rc.enabled_geom_ids,
       rc.mesh_bvh_rot,
+      rc.mesh_bounds_size,
+      rc.hfield_bounds_size,
+      rc.hfield_bounds_zcenter,
       mesh_traversable,
       hfield_traversable,
       wp.uint64(primitive_traversable),
     ],
-    outputs=[scene.instances],
+    outputs=[scene.instances, scene.world_bounds],
   )
   rc.bvh_id = 0
   if records.size:
@@ -402,6 +492,7 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
 def refit_scene_bvh(m: Model, d: Data, rc: RenderContext):
   """Move every instance to its geom's current pose and refit the scene in place."""
   scene = rc.optix
+  _reset_world_bounds(scene.world_bounds)
   wp.launch(
     scene.write_instances,
     dim=scene.instances.shape,
@@ -416,11 +507,14 @@ def refit_scene_bvh(m: Model, d: Data, rc: RenderContext):
       d.geom_xquat,
       rc.enabled_geom_ids,
       rc.mesh_bvh_rot,
+      rc.mesh_bounds_size,
+      rc.hfield_bounds_size,
+      rc.hfield_bounds_zcenter,
       scene.mesh_traversable,
       scene.hfield_traversable,
       wp.uint64(scene.primitive_traversable),
     ],
-    outputs=[scene.instances],
+    outputs=[scene.instances, scene.world_bounds],
   )
   if scene.flexes:
     _update_flexes(

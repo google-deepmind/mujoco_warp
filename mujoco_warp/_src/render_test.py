@@ -2671,6 +2671,157 @@ class RenderTest(parameterized.TestCase):
       # Wider sensor size widens the FOV, so the box occupies fewer pixels in world 1.
       self.assertGreater(np.count_nonzero(seg[0] == 0), np.count_nonzero(seg[1] == 0))
 
+  def test_optix_aabb_range(self):
+    """Tests render_optix.aabb_range hit, miss, interior, subnormal, empty, and max_dist cases."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _eval_aabb_range(
+      pnts: wp.array[wp.vec3],
+      vecs: wp.array[wp.vec3],
+      max_dists: wp.array[float],
+      lowers: wp.array[wp.vec3],
+      uppers: wp.array[wp.vec3],
+      hit_out: wp.array[int],
+      tmin_out: wp.array[float],
+      tmax_out: wp.array[float],
+    ):
+      i = wp.tid()
+      hit, tmin, tmax = render_optix.aabb_range(pnts[i], vecs[i], max_dists[i], lowers[i], uppers[i])
+      hit_out[i] = 1 if hit else 0
+      tmin_out[i] = tmin
+      tmax_out[i] = tmax
+
+    pnts = wp.array(
+      [
+        [0.0, 0.0, 3.0],  # 0: hit along -Z
+        [2.0, 0.0, 3.0],  # 1: parallel miss outside X slab
+        [0.0, 0.0, 0.0],  # 2: origin inside box
+        [0.0, 0.0, 3.0],  # 3: subnormal axis component (no inf/NaN)
+        [0.0, 0.0, 3.0],  # 4: inverted/empty box
+        [0.0, 0.0, 3.0],  # 5: negative max_dist
+        [0.0, 0.0, 3.0],  # 6: max_dist clamps tmax
+        [0.0, 0.0, 3.0],  # 7: max_dist stops before box entry
+      ],
+      dtype=wp.vec3,
+    )
+    vecs = wp.array(
+      [
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        [1.0, 0.0, 0.0],
+        [1.0e-30, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+      ],
+      dtype=wp.vec3,
+    )
+    max_dists = wp.array([10.0, 10.0, 10.0, 10.0, 10.0, -1.0, 2.5, 1.5], dtype=float)
+    lowers = wp.array(
+      [
+        [-1.0, -1.0, -1.0],
+        [-1.0, -1.0, -1.0],
+        [-1.0, -1.0, -1.0],
+        [-1.0, -1.0, -1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, -1.0, -1.0],
+        [-1.0, -1.0, -1.0],
+        [-1.0, -1.0, -1.0],
+      ],
+      dtype=wp.vec3,
+    )
+    uppers = wp.array(
+      [
+        [1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, -1.0, -1.0],
+        [1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+      ],
+      dtype=wp.vec3,
+    )
+    hit_out = wp.full(8, -1, dtype=int)
+    tmin_out = wp.full(8, wp.inf, dtype=float)
+    tmax_out = wp.full(8, wp.inf, dtype=float)
+
+    wp.launch(
+      _eval_aabb_range,
+      dim=8,
+      inputs=[pnts, vecs, max_dists, lowers, uppers],
+      outputs=[hit_out, tmin_out, tmax_out],
+    )
+
+    np.testing.assert_array_equal(hit_out.numpy(), [1, 0, 1, 1, 0, 0, 1, 0])
+    tmin_np = tmin_out.numpy()
+    tmax_np = tmax_out.numpy()
+    self.assertTrue(np.all(np.isfinite(tmin_np)) and np.all(np.isfinite(tmax_np)))
+    _assert_eq(tmin_np[[0, 2, 3, 6]], [2.0, 0.0, 2.0, 2.0], "tmin")
+    _assert_eq(tmax_np[[0, 2, 3, 6]], [4.0, 1.0, 4.0, 2.5], "tmax")
+
+  @parameterized.parameters(1, 2)
+  @absltest.skipIf("optix" not in _BACKENDS, "warp-optix is not installed")
+  def test_optix_world_aabb_culling(self, nworld: int):
+    """Per-world OptiX AABB bounds track refits and match Warp rendering on plane scenes."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <visual>
+          <headlight active="0"/>
+        </visual>
+        <worldbody>
+          <light pos="-1.5 -0.5 2.5" dir="0.6 0.2 -0.8" directional="true" diffuse="1 1 1"/>
+          <camera pos="0 -2.4 1.0" xyaxes="1 0 0 0 0.35 0.9367" fovy="55"/>
+          <geom name="floor" type="plane" size="5 5 0.1" rgba="0.8 0.8 0.8 1"/>
+          <body name="box" pos="-0.25 0 0.25">
+            <freejoint/>
+            <geom name="box_geom" type="box" size="0.25 0.25 0.25" rgba="0.2 0.3 0.9 1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    kwargs = dict(
+      nworld=nworld,
+      cam_res=(48, 48),
+      render_rgb=True,
+      render_depth=True,
+      render_seg=True,
+      use_shadows=True,
+      use_ambient_lighting=False,
+      enable_specular=False,
+      shadow_light_fraction=0.0,
+    )
+    rc_warp = mjw.create_render_context(mjm, backend="warp", **kwargs)
+    rc_optix = mjw.create_render_context(mjm, backend="optix", **kwargs)
+
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 0] = 0.55
+      d.qpos.assign(qpos)
+      mjw.kinematics(m, d)
+      mjw.refit_bvh(m, d, rc_warp)
+      mjw.refit_bvh(m, d, rc_optix)
+
+    wb = rc_optix.optix.world_bounds.numpy().reshape(nworld, 2, 3)
+    pad = render_optix._WORLD_AABB_PAD
+    _assert_eq(wb[0, 0], [-0.5 - pad, -0.25 - pad, -pad], "world 0 lower")
+    _assert_eq(wb[0, 1], [pad, 0.25 + pad, 0.5 + pad], "world 0 upper")
+    if nworld == 2:
+      _assert_eq(wb[1, 0], [0.3 - pad, -0.25 - pad, -pad], "world 1 lower")
+      _assert_eq(wb[1, 1], [0.8 + pad, 0.25 + pad, 0.5 + pad], "world 1 upper")
+
+    mjw.render(m, d, rc_warp)
+    mjw.render(m, d, rc_optix)
+
+    np.testing.assert_array_equal(rc_optix.seg_data.numpy(), rc_warp.seg_data.numpy())
+    _assert_eq(rc_optix.depth_data.numpy(), rc_warp.depth_data.numpy(), "depth")
+    np.testing.assert_allclose(_unpack_rgb(rc_optix.rgb_data.numpy()), _unpack_rgb(rc_warp.rgb_data.numpy()), atol=1)
+
 
 if __name__ == "__main__":
   wp.init()
