@@ -54,6 +54,7 @@ from mujoco_warp._src.solver import linesearch_iterative_kernel_func
 from mujoco_warp._src.solver import newton_converged
 from mujoco_warp._src.solver import onchip_block_dim
 from mujoco_warp._src.solver import onchip_row_budget
+from mujoco_warp._src.solver import qacc_start
 from mujoco_warp._src.solver import solve_megakernel_onchip
 from mujoco_warp._src.support import mul_m_indices
 from mujoco_warp._src.types import OverflowType
@@ -2189,7 +2190,6 @@ def _launch_onchip_kind(
       elliptic,
       m.opt.ls_iterations,
       int(m.opt.warn_overflow),
-      True,
       False,
       True,
       # (only sparse rows can hold a sleeping tree's DOFs)
@@ -2208,9 +2208,8 @@ def _launch_onchip_kind(
       None,
       None,
       g.group_nefc.reshape(flat),
-      # the start point and the smooth force by the groups' dof rows (_dofs)
-      ctx.qacc,
       d.M,
+      # the smooth force and the start point by the groups' dof rows (_dofs)
       ctx.qfrc_smooth,
       None,
       d.contact.friction,
@@ -2227,6 +2226,7 @@ def _launch_onchip_kind(
       d.efc.frictionloss,
       d.njmax,
       d.nacon,
+      ctx.qacc,
       ctx.group_count,
       ctx.group_list,
       _nblock(d),
@@ -2523,8 +2523,8 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
   g = island.group_buffers(m, d)
   onchip = _onchip_groups(m, d)
   _layout(m, d, ctx, g, onchip)
-  # the start point (as the world solver: the warmstart, without it qacc_smooth) and M qacc there
-  qacc0 = d.qacc_smooth if m.opt.disableflags & types.DisableBit.WARMSTART else d.qacc_warmstart
+  # the start point and M qacc there
+  qacc0 = qacc_start(m, d)
   support.mul_m(m, d, d.efc.Ma, qacc0)
   wp.launch(
     _dofs,

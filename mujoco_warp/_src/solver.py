@@ -3550,15 +3550,38 @@ def _linesearch(m: types.Model, d: types.Data, ctx: SolverContext, tolerance: wp
     _linesearch_iterative(m, d, ctx, fuse_jv, tolerance=tolerance)
 
 
+def qacc_start(m: types.Model, d: types.Data) -> wp.array2d[float]:
+  """The accelerations that a solve with constraint rows starts from."""
+  return d.qacc_smooth if m.opt.disableflags & types.DisableBit.WARMSTART else d.qacc_warmstart
+
+
+@wp.func
+def _start_dof(
+  # Data in:
+  qacc_smooth_in: wp.array2d[float],
+  # In:
+  qacc_start_in: wp.array2d[float],
+  has_rows: bool,
+  run_qacc_smooth: bool,
+  worldid: int,
+  dofid: int,
+) -> float:
+  """Start point of a dof: qacc_start, or without constraint rows the solution qacc_smooth.
+
+  Where qacc_smooth is not computed, Newton reaches it in one step from qacc_start.
+  """
+  if run_qacc_smooth and not has_rows:
+    return qacc_smooth_in[worldid, dofid]
+  return qacc_start_in[worldid, dofid]
+
+
 @cache_kernel
 def _solve_init_dof(
-  warmstart: bool,
   sparse: bool,
   run_qacc_smooth: bool,
   zero_efc_J_pad: bool = False,
   tile_size: int = types.TILE_SIZE_JTDAJ_DENSE,
 ):
-  WARMSTART = warmstart
   SPARSE = sparse
   RUN_QACC_SMOOTH = run_qacc_smooth
   ZERO_EFC_J_PAD = zero_efc_J_pad
@@ -3568,9 +3591,10 @@ def _solve_init_dof(
   def kernel(
     # Data in:
     nefc_in: wp.array[int],
-    qacc_warmstart_in: wp.array2d[float],
     qacc_smooth_in: wp.array2d[float],
     njmax_in: int,
+    # In:
+    qacc_start_in: wp.array2d[float],
     # Data out:
     qacc_out: wp.array2d[float],
     qfrc_constraint_out: wp.array2d[float],
@@ -3579,16 +3603,9 @@ def _solve_init_dof(
     worldid, dofid = wp.tid()
 
     if wp.static(not ZERO_EFC_J_PAD) or dofid < qacc_out.shape[1]:
-      if wp.static(not RUN_QACC_SMOOTH):
-        # without constraint rows, Newton reaches qacc_smooth in one step from the warmstart
-        qacc_out[worldid, dofid] = qacc_warmstart_in[worldid, dofid]
-      elif wp.static(WARMSTART):
-        if nefc_in[worldid] > 0:
-          qacc_out[worldid, dofid] = qacc_warmstart_in[worldid, dofid]
-        else:
-          qacc_out[worldid, dofid] = qacc_smooth_in[worldid, dofid]
-      else:
-        qacc_out[worldid, dofid] = qacc_smooth_in[worldid, dofid]
+      qacc_out[worldid, dofid] = _start_dof(
+        qacc_smooth_in, qacc_start_in, nefc_in[worldid] > 0, wp.static(RUN_QACC_SMOOTH), worldid, dofid
+      )
 
       if wp.static(SPARSE):
         if nefc_in[worldid] == 0:
@@ -3607,8 +3624,7 @@ def _solve_init_dof(
 
 
 @cache_kernel
-def _solve_init_dof_skip(warmstart: bool, sparse: bool, run_qacc_smooth: bool):
-  WARMSTART = warmstart
+def _solve_init_dof_skip(sparse: bool, run_qacc_smooth: bool):
   SPARSE = sparse
   RUN_QACC_SMOOTH = run_qacc_smooth
 
@@ -3616,9 +3632,9 @@ def _solve_init_dof_skip(warmstart: bool, sparse: bool, run_qacc_smooth: bool):
   def kernel(
     # Data in:
     nefc_in: wp.array[int],
-    qacc_warmstart_in: wp.array2d[float],
     qacc_smooth_in: wp.array2d[float],
     # In:
+    qacc_start_in: wp.array2d[float],
     skip_in: wp.array[int],
     # Data out:
     qacc_out: wp.array2d[float],
@@ -3628,15 +3644,9 @@ def _solve_init_dof_skip(warmstart: bool, sparse: bool, run_qacc_smooth: bool):
     if skip_in[worldid] != 0:
       return
 
-    if wp.static(not RUN_QACC_SMOOTH):
-      qacc_out[worldid, dofid] = qacc_warmstart_in[worldid, dofid]
-    elif wp.static(WARMSTART):
-      if nefc_in[worldid] > 0:
-        qacc_out[worldid, dofid] = qacc_warmstart_in[worldid, dofid]
-      else:
-        qacc_out[worldid, dofid] = qacc_smooth_in[worldid, dofid]
-    else:
-      qacc_out[worldid, dofid] = qacc_smooth_in[worldid, dofid]
+    qacc_out[worldid, dofid] = _start_dof(
+      qacc_smooth_in, qacc_start_in, nefc_in[worldid] > 0, wp.static(RUN_QACC_SMOOTH), worldid, dofid
+    )
 
     if wp.static(SPARSE):
       if nefc_in[worldid] == 0:
@@ -10585,7 +10595,6 @@ def solve_megakernel_onchip(
   elliptic: bool,
   ls_iterations: int,
   warn_overflow: int,
-  warmstart: bool,
   run_qacc_smooth: bool,
   groups: bool = False,
   sleep: bool = False,
@@ -10649,7 +10658,6 @@ def solve_megakernel_onchip(
   IS_SPARSE = is_sparse
   ELLIPTIC = elliptic
   LS_ITERATIONS = ls_iterations
-  WARMSTART = warmstart
   RUN_QACC_SMOOTH = run_qacc_smooth
   STAGE = _ONCHIP_STAGE_ROWS
   NBUF = _ONCHIP_STAGE_BUFFERS
@@ -11106,6 +11114,33 @@ def solve_megakernel_onchip(
     return acc
 
   @wp.func
+  def load_m_row(
+    # Model:
+    M_mulm_rowadr: wp.array[int],
+    M_mulm_entry: wp.array[wp.uint64],
+    # Data in:
+    M_in: wp.array2d[float],
+    # In:
+    sf: TF,
+    worldid: int,
+    dofid: int,
+    row: int,
+  ):
+    """Writes the dof's row of M to shared memory, column c at offset row + c."""
+    m_end = M_mulm_rowadr[dofid + 1]
+    for k0 in range(M_mulm_rowadr[dofid], m_end, wp.static(MB)):
+      cols = vecmi(0)
+      vals = vecm(0.0)
+      for u in range(wp.static(MB)):
+        if k0 + u < m_end:
+          col, madr = support.mul_m_indices(M_mulm_entry[k0 + u])
+          cols[u] = col
+          vals[u] = M_in[worldid, madr]
+      for u in range(wp.static(MB)):
+        if k0 + u < m_end:
+          fset(sf, row + cols[u], vals[u])
+
+  @wp.func
   def mul_m(sf: TF, m0: vects) -> float:
     """The thread's row of M times VEC."""
     acc = float(0.0)
@@ -11145,7 +11180,6 @@ def solve_megakernel_onchip(
     ne_in: wp.array[int],
     nf_in: wp.array[int],
     nefc_in: wp.array[int],
-    qacc_warmstart_in: wp.array2d[float],
     M_in: wp.array2d[float],
     qfrc_smooth_in: wp.array2d[float],
     qacc_smooth_in: wp.array2d[float],
@@ -11164,6 +11198,7 @@ def solve_megakernel_onchip(
     njmax_in: int,
     nacon_in: wp.array[int],
     # In:
+    qacc_start_in: wp.array2d[float],
     group_count_in: wp.array[int],
     group_list_in: wp.array2d[int],
     nblock_in: int,
@@ -11244,7 +11279,7 @@ def solve_megakernel_onchip(
         zero_rows(sf, tid, SJ, wp.static(TS))
         tile_sync()
 
-      # ---- start-up: D and aref of the thread's rows, its dof (see _solve_init_dof for the
+      # ---- start-up: D and aref of the thread's rows, its dof (see _start_dof for the
       # start), and its row of M, which goes through the Jacobian's area to its columns
       row_d = vecq(0.0)
       row_aref = vecq(0.0)
@@ -11264,32 +11299,13 @@ def solve_megakernel_onchip(
       m0 = vects(0.0)
       diag = float(0.0)
       if own:
-        if wp.static(not RUN_QACC_SMOOTH):
-          qacc = qacc_warmstart_in[worldid, dof0 + tid]
-        elif wp.static(WARMSTART):
-          if nefc > 0:
-            qacc = qacc_warmstart_in[worldid, dof0 + tid]
-          else:
-            qacc = qacc_smooth_in[worldid, dof0 + tid]
-        else:
-          qacc = qacc_smooth_in[worldid, dof0 + tid]
+        qacc = _start_dof(qacc_smooth_in, qacc_start_in, nefc > 0, wp.static(RUN_QACC_SMOOTH), worldid, dof0 + tid)
         qsm = qfrc_smooth_in[worldid, dof0 + tid]
         # the model's dof: a group's dofs are whole trees in order, so M's columns shift with it
         dofid = tid
         if wp.static(ISLAND):
           dofid = row2dof_in[worldid, dof0 + tid]
-        m_end = M_mulm_rowadr[dofid + 1]
-        for k0 in range(M_mulm_rowadr[dofid], m_end, wp.static(MB)):
-          cols = vecmi(0)
-          vals = vecm(0.0)
-          for u in range(wp.static(MB)):
-            if k0 + u < m_end:
-              col, madr = support.mul_m_indices(M_mulm_entry[k0 + u])
-              cols[u] = col + tid - dofid
-              vals[u] = M_in[worldid, madr]
-          for u in range(wp.static(MB)):
-            if k0 + u < m_end:
-              fset(sf, SJ + tid * wp.static(TSP) + cols[u], vals[u])
+        load_m_row(M_mulm_rowadr, M_mulm_entry, M_in, sf, worldid, dofid, SJ + tid * wp.static(TSP) + tid - dofid)
         for j in range(wp.static(TS)):
           m0[j] = wp.tile_extract(sf, SJ + tid * wp.static(TSP) + j)
         diag = wp.tile_extract(sf, SJ + tid * wp.static(TSP) + tid)
@@ -11302,30 +11318,10 @@ def solve_megakernel_onchip(
       if wp.static(TAIL):
         if own2:
           dof2 = 32 + tid
-          if wp.static(not RUN_QACC_SMOOTH):
-            qacc2 = qacc_warmstart_in[worldid, dof2]
-          elif wp.static(WARMSTART):
-            if nefc > 0:
-              qacc2 = qacc_warmstart_in[worldid, dof2]
-            else:
-              qacc2 = qacc_smooth_in[worldid, dof2]
-          else:
-            qacc2 = qacc_smooth_in[worldid, dof2]
+          qacc2 = _start_dof(qacc_smooth_in, qacc_start_in, nefc > 0, wp.static(RUN_QACC_SMOOTH), worldid, dof2)
           qsm2 = qfrc_smooth_in[worldid, dof2]
-          m_end2 = M_mulm_rowadr[dof2 + 1]
-          for k0 in range(M_mulm_rowadr[dof2], m_end2, wp.static(MB)):
-            cols = vecmi(0)
-            vals = vecm(0.0)
-            for u in range(wp.static(MB)):
-              if k0 + u < m_end2:
-                col, madr = support.mul_m_indices(M_mulm_entry[k0 + u])
-                cols[u] = col
-                vals[u] = M_in[worldid, madr]
-            for u in range(wp.static(MB)):
-              if k0 + u < m_end2:
-                fset(sf, MT + tid * wp.static(TSP) + cols[u], vals[u])
-                if cols[u] == dof2:
-                  diag += vals[u]
+          load_m_row(M_mulm_rowadr, M_mulm_entry, M_in, sf, worldid, dof2, MT + tid * wp.static(TSP))
+          diag += wp.tile_extract(sf, MT + tid * wp.static(TSP) + dof2)
         if 32 + tid < wp.static(TSP):
           fset(sf, VEC + 32 + tid, qacc2)
       scale = 1.0 / wp.max(types.MJ_MINVAL, wp.tile_reduce(wp.add, wp.tile(diag))[0])
@@ -12246,7 +12242,6 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
     jaref = wp.empty(shape, dtype=float, device=d.qacc.device)
     jv = wp.empty(shape, dtype=float, device=d.qacc.device)
     quad = wp.empty(shape if elliptic else (0, 0), dtype=wp.vec3, device=d.qacc.device)
-  warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
   run_qacc_smooth = not smooth.skip_qacc_smooth(m, d)
   wp.launch_tiled(
     solve_megakernel_onchip(
@@ -12258,7 +12253,6 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
       elliptic,
       m.opt.ls_iterations,
       int(m.opt.warn_overflow),
-      warmstart,
       run_qacc_smooth,
       False,  # groups
       False,  # sleep
@@ -12278,7 +12272,6 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
       d.ne,
       d.nf,
       d.nefc,
-      d.qacc_warmstart,
       d.M,
       d.qfrc_smooth,
       d.qacc_smooth,
@@ -12296,6 +12289,7 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
       d.efc.frictionloss,
       d.njmax,
       d.nacon,
+      qacc_start(m, d),
       # (the island solver's groups)
       None,
       None,
@@ -13769,16 +13763,16 @@ def _solve(
   tile_size = min(d.njmax, types.TILE_SIZE_JTDAJ_DENSE) if zero_efc_J_pad else types.TILE_SIZE_JTDAJ_DENSE
   if skip is not None:
     wp.launch(
-      _solve_init_dof_skip(warmstart, m.is_sparse, run_qacc_smooth),
+      _solve_init_dof_skip(m.is_sparse, run_qacc_smooth),
       dim=(d.nworld, m.nv),
-      inputs=[d.nefc, d.qacc_warmstart, d.qacc_smooth, skip],
+      inputs=[d.nefc, d.qacc_smooth, qacc_start(m, d), skip],
       outputs=[d.qacc, d.qfrc_constraint],
     )
   else:
     wp.launch(
-      _solve_init_dof(warmstart, m.is_sparse, run_qacc_smooth, zero_efc_J_pad, tile_size),
+      _solve_init_dof(m.is_sparse, run_qacc_smooth, zero_efc_J_pad, tile_size),
       dim=(d.nworld, m.nv_pad if zero_efc_J_pad else m.nv),
-      inputs=[d.nefc, d.qacc_warmstart, d.qacc_smooth, d.njmax],
+      inputs=[d.nefc, d.qacc_smooth, d.njmax, qacc_start(m, d)],
       outputs=[d.qacc, d.qfrc_constraint, d.efc.J],
     )
   if _hold_sleeping(m):
