@@ -1117,6 +1117,47 @@ class ConstraintTest(parameterized.TestCase):
       _assert_eq(d.efc.aref.numpy()[0, :n], mjd.efc_aref[:n], "aref")
 
   @parameterized.product(
+    eq_type=("connect", "weld"),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+  )
+  def test_equality_welded_child_invweight0(self, eq_type, jacobian):
+    """Connect and weld on a welded child body use the child's body_invweight0."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body name="parent" pos="0 0 1">
+            <freejoint/>
+            <geom type="sphere" size="0.1" mass="1"/>
+            <body name="child" pos="2 0 0">
+              <geom type="sphere" size="0.1" mass="0.001"/>
+            </body>
+          </body>
+        </worldbody>
+        <equality>
+          <{eq_type} body1="child" anchor="0 0 0"/>
+        </equality>
+      </mujoco>
+      """,
+      qvel_noise=0.5,
+      overrides={"opt.jacobian": jacobian},
+    )
+
+    for arr in (d.nefc, d.ne, d.efc.type):
+      arr.fill_(-1)
+    for arr in (d.efc.J, d.efc.D, d.efc.vel, d.efc.aref, d.efc.pos):
+      arr.fill_(wp.inf)
+
+    mjw.make_constraint(m, d)
+
+    nefc = int(d.nefc.numpy()[0])
+    self.assertEqual(nefc, mjd.nefc)
+    _assert_efc_eq(mjm, m, d, mjd, nefc, f"{eq_type}_welded_child", mjm.nv)
+
+  @parameterized.product(
     cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
     nworld=(1, 2),
     overflow=(True, False),

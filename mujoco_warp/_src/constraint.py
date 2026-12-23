@@ -542,14 +542,16 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
 
     rownnz = int(0)
     rowadr = int(0)
+    weld_body1 = body1
+    weld_body2 = body2
     if wp.static(is_sparse):
       # TODO(team): pre-compute number of non-zeros
-      body1 = body_weldid[body1]
-      body2 = body_weldid[body2]
+      weld_body1 = body_weldid[body1]
+      weld_body2 = body_weldid[body2]
 
       # count non-zeros
-      pda1 = int(body_dofadr[body1] + body_dofnum[body1] - 1)
-      pda2 = int(body_dofadr[body2] + body_dofnum[body2] - 1)
+      pda1 = int(body_dofadr[weld_body1] + body_dofnum[weld_body1] - 1)
+      pda2 = int(body_dofadr[weld_body2] + body_dofnum[weld_body2] - 1)
       while pda1 >= 0 or pda2 >= 0:
         da = wp.max(pda1, pda2)
         if pda1 == da:
@@ -609,8 +611,8 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
     Jdotv = wp.vec3f(0.0, 0.0, 0.0)
 
     if wp.static(is_sparse):
-      da1 = int(body_dofadr[body1] + body_dofnum[body1] - 1)
-      da2 = int(body_dofadr[body2] + body_dofnum[body2] - 1)
+      da1 = int(body_dofadr[weld_body1] + body_dofnum[weld_body1] - 1)
+      da2 = int(body_dofadr[weld_body2] + body_dofnum[weld_body2] - 1)
 
       for i in range(3):
         if i < nrow:
@@ -1642,14 +1644,16 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
 
     rownnz = int(0)
     rowadr = int(0)
+    weld_body1 = body1
+    weld_body2 = body2
     if wp.static(is_sparse):
       # TODO(team): pre-compute number of non-zeros
-      body1 = body_weldid[body1]
-      body2 = body_weldid[body2]
+      weld_body1 = body_weldid[body1]
+      weld_body2 = body_weldid[body2]
 
       # count non-zeros
-      pda1 = int(body_dofadr[body1] + body_dofnum[body1] - 1)
-      pda2 = int(body_dofadr[body2] + body_dofnum[body2] - 1)
+      pda1 = int(body_dofadr[weld_body1] + body_dofnum[weld_body1] - 1)
+      pda2 = int(body_dofadr[weld_body2] + body_dofnum[weld_body2] - 1)
       while pda1 >= 0 or pda2 >= 0:
         da = wp.max(pda1, pda2)
         if pda1 == da:
@@ -1711,8 +1715,8 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
     Jdotv_r0 = wp.vec3f(0.0, 0.0, 0.0)
 
     if wp.static(is_sparse):
-      da1 = int(body_dofadr[body1] + body_dofnum[body1] - 1)
-      da2 = int(body_dofadr[body2] + body_dofnum[body2] - 1)
+      da1 = int(body_dofadr[weld_body1] + body_dofnum[weld_body1] - 1)
+      da2 = int(body_dofadr[weld_body2] + body_dofnum[weld_body2] - 1)
 
       for i in range(6):
         if i < nrow:
