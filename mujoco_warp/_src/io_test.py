@@ -4404,6 +4404,39 @@ class IOTest(parameterized.TestCase):
     mjwarp.get_data_into(mjd_out, mjm, d, world_id=1)
     self.assertEqual((mjd_out.nefc, mjd_out.nf), (int(mjd.nefc), int(mjd.nf)))
 
+  def test_make_trajectory(self):
+    """Tests linear interpolation and keyframe time validation in make_trajectory."""
+    mjm = mujoco.MjModel.from_xml_string("""
+    <mujoco>
+      <option timestep="0.5"/>
+      <worldbody>
+        <body><joint name="j" type="slide"/><geom size=".1"/></body>
+      </worldbody>
+      <actuator><motor joint="j"/></actuator>
+      <keyframe>
+        <key name="k0" time="0" ctrl="0"/>
+        <key name="k1" time="0.5" ctrl="1"/>
+        <key name="k2" time="1" ctrl="1"/>
+        <key name="k3" time="2" ctrl="0"/>
+      </keyframe>
+    </mujoco>
+    """)
+
+    # Linear ramp across multiple timesteps.
+    np.testing.assert_allclose(mjwarp._src.io.make_trajectory(mjm, [0, 2]).ravel(), [0.0, 0.5, 1.0])
+
+    # Multi-key ramp up and down.
+    np.testing.assert_allclose(mjwarp._src.io.make_trajectory(mjm, [0, 2, 3]).ravel(), [0.0, 0.5, 1.0, 0.5, 0.0])
+
+    # Adjacent keys exactly one timestep apart must not raise.
+    np.testing.assert_allclose(mjwarp._src.io.make_trajectory(mjm, [0, 1]).ravel(), [0.0, 1.0])
+
+    # Validation errors.
+    with self.assertRaisesRegex(ValueError, "first keyframe must have time 0.0"):
+      mjwarp._src.io.make_trajectory(mjm, [1, 2])
+    with self.assertRaisesRegex(ValueError, "keyframes must be in time order"):
+      mjwarp._src.io.make_trajectory(mjm, [0, 2, 1])
+
 
 if __name__ == "__main__":
   wp.init()

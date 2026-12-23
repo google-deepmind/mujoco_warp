@@ -5463,7 +5463,7 @@ def make_trajectory(model: mujoco.MjModel, keys: list[int]) -> np.ndarray:
     ctrls.append(ctrl_key)
     time += model.opt.timestep
     prev_ctrl_key = ctrl_key
-    prev_time = time
+    prev_time = ctrl_time
 
   return np.array(ctrls)
 
