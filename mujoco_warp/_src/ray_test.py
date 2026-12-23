@@ -960,6 +960,56 @@ class RayTest(parameterized.TestCase):
     """Ensure _ray does not share a module with _ray_bvh."""
     self.assertNotEqual(mjw._src.ray._ray.module, mjw._src.ray._ray_bvh.module)
 
+  @parameterized.parameters(1, 2, 4)
+  def test_rays_bvh_with_flex(self, nworld):
+    """BVH raycasting matches non-BVH raycasting when the scene contains a flex."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom name="floor" type="plane" size="5 5 0.1"/>
+          <body name="ball" pos="0 0 1">
+            <freejoint/>
+            <geom name="s" type="sphere" size="0.5"/>
+          </body>
+          <flexcomp name="f" type="grid" count="2 2 1" spacing="0.2 0.2 0.2" pos="0 0 3" dim="2" mass="1">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    if nworld > 1:
+      qpos = d.qpos.numpy()
+      for w in range(1, nworld):
+        qpos[w, 2] += 0.2 * w
+      d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+    rc = mjw.create_render_context(mjm, nworld=nworld)
+    mjw.refit_bvh(m, d, rc)
+
+    pnt = wp.array(np.tile([[0.0, 0.0, 5.0]], (nworld, 1, 1)), dtype=wp.vec3)
+    vec = wp.array(np.tile([[0.0, 0.0, -1.0]], (nworld, 1, 1)), dtype=wp.vec3)
+    bodyexclude = wp.full(1, -1, dtype=int)
+    geomgroup = vec6(-1, -1, -1, -1, -1, -1)
+
+    dist = wp.full((nworld, 1), wp.inf, dtype=float)
+    geomid = wp.full((nworld, 1), -1, dtype=int)
+    normal = wp.full((nworld, 1), wp.vec3(wp.inf, wp.inf, wp.inf), dtype=wp.vec3)
+    mjw.rays(m, d, pnt, vec, geomgroup, True, bodyexclude, dist, geomid, normal)
+
+    dist_bvh = wp.full((nworld, 1), wp.inf, dtype=float)
+    geomid_bvh = wp.full((nworld, 1), -1, dtype=int)
+    normal_bvh = wp.full((nworld, 1), wp.vec3(wp.inf, wp.inf, wp.inf), dtype=wp.vec3)
+    mjw.rays(m, d, pnt, vec, geomgroup, True, bodyexclude, dist_bvh, geomid_bvh, normal_bvh, rc=rc)
+
+    _assert_eq(geomid_bvh.numpy(), geomid.numpy(), "bvh geomid with flex")
+    _assert_eq(dist_bvh.numpy(), dist.numpy(), "bvh dist with flex")
+    _assert_eq(normal_bvh.numpy(), normal.numpy(), "bvh normal with flex")
+    if nworld > 1:
+      self.assertFalse(np.allclose(dist_bvh.numpy()[0], dist_bvh.numpy()[1]))
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -1160,6 +1160,7 @@ def _ray_bvh(
   flg_static: bool,
   bodyexclude: wp.array[int],
   bvh_id: wp.uint64,
+  bvh_nflexgeom: int,
   group_root: wp.array[int],
   enabled_geom_ids: wp.array[int],
   has_reframed_meshes: bool,
@@ -1190,9 +1191,12 @@ def _ray_bvh(
 
   query = wp.bvh_query_ray(bvh_id, ray_origin, ray_dir, group_root[worldid])
   bounds_nr = int(0)
+  total_bvh_ngeom = ngeom + bvh_nflexgeom
 
   while wp.bvh_query_next(query, bounds_nr, min_dist):
-    bvh_local = bounds_nr - (worldid * ngeom)
+    bvh_local = bounds_nr - (worldid * total_bvh_ngeom)
+    if bvh_local >= ngeom:
+      continue
     geomid = enabled_geom_ids[bvh_local]
 
     dist, normal = _ray_geom_mesh_bvh(
@@ -1433,6 +1437,7 @@ def rays(
         flg_static,
         bodyexclude,
         rc.bvh_id,
+        rc.bvh_nflexgeom,
         rc.group_root,
         rc.enabled_geom_ids,
         rc.has_reframed_meshes,
