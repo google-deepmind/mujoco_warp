@@ -915,11 +915,14 @@ class SolverTest(parameterized.TestCase):
   @parameterized.parameters(
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3),
     (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3),
-    # more dofs than a warp has threads
+    # more dofs than a warp has threads: one warp with a tail, and two warps
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 6),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 6),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 8),
     # more rows than the block holds in shared memory, and values of more rows than Jacobian rows
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3, 2560),
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 6, 4096),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 8, 4096),
     # contacts with six rows, whose cone rows fill a second group
     (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3, None, 6),
     (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3, 2560, 6),
@@ -935,7 +938,14 @@ class SolverTest(parameterized.TestCase):
       self.assertLess(nr, nrv)
       self.assertLess(nrv, d.nefc.numpy().max())
     self.assertTrue(solver._megakernel_onchip(m, d))
-    self.assertEqual(solver.onchip_block_dim(m.nv), 32 if nbox == 3 else 64)
+    tail = solver._onchip_tail(m, d)
+    self.assertEqual(tail, 4 if nbox == 6 else 0)
+    self.assertEqual(solver.onchip_block_dim(m.nv, tail), 32 if nbox == 3 or tail else 64)
+    if tail and shared_bytes is None:
+      # a row capacity that one warp's shared memory does not cover but two warps' does
+      wide = dataclasses.replace(d, njmax=400)
+      self.assertEqual(solver._onchip_tail(m, wide), 0)
+      self.assertTrue(solver._megakernel_onchip(m, wide))
     self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d))
     if cone == ConeType.ELLIPTIC:
       # contacts in the middle zone of their cone, which add rows to the Hessian: with the small
@@ -966,6 +976,84 @@ class SolverTest(parameterized.TestCase):
     clear = active & (np.abs(force) > 1e-3 * np.abs(force[active]).max())
     np.testing.assert_array_equal(s1[clear], s0[clear])
     return results
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
+  def test_megakernel_onchip_tail(self):
+    """A chain of 39 dofs in one warp: a long tail, rows with more nonzeros than threads."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="10 10 .1"/>
+          <body pos="0 0 .025">
+            <freejoint/>
+            <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+            <body pos=".2 0 0">
+              <joint type="ball"/>
+              <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+              <body pos=".2 0 0">
+                <joint type="ball"/>
+                <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                <body pos=".2 0 0">
+                  <joint type="ball"/>
+                  <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                  <body pos=".2 0 0">
+                    <joint type="ball"/>
+                    <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                    <body pos=".2 0 0">
+                      <joint type="ball"/>
+                      <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                      <body pos=".2 0 0">
+                        <joint type="ball"/>
+                        <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                        <body pos=".2 0 0">
+                          <joint type="ball"/>
+                          <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                          <body pos=".2 0 0">
+                            <joint type="ball"/>
+                            <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                            <body pos=".2 0 0">
+                              <joint type="ball"/>
+                              <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                              <body pos=".2 0 0">
+                                <joint type="ball"/>
+                                <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                                <body pos=".2 0 0">
+                                  <joint type="ball"/>
+                                  <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                                </body>
+                              </body>
+                            </body>
+                          </body>
+                        </body>
+                      </body>
+                    </body>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      qvel_noise=0.05,
+      nworld=4,
+      nconmax=48,
+      njmax=192,
+    )
+    # rows past the 32 held in shared memory pass through it
+    self.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", 4096))
+    self.enter_context(mock.patch.object(solver, "_ONCHIP_ROW_FACTOR", d.njmax))
+    d.qacc_warmstart.zero_()
+    mjw.forward(m, d)
+    self.assertTrue(m.is_sparse)
+    self.assertTrue(solver._megakernel_onchip(m, d))
+    self.assertEqual(solver._onchip_tail(m, d), 7)
+    nr = solver._onchip_rows(m, d)[0]
+    nnz, nefc = d.efc.J_rownnz.numpy(), d.nefc.numpy()
+    self.assertTrue(any((nnz[w, nr : nefc[w]] > 32).any() for w in range(d.nworld)))
+    # (rounding moves this chain's contact forces by 3e-5 in a block of two warps too)
+    self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d, tol=1e-4), tol=1e-4)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
   @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)
@@ -1037,10 +1125,11 @@ class SolverTest(parameterized.TestCase):
     np.testing.assert_allclose(d.qacc.numpy(), expected, rtol=1e-4, atol=1e-4)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
-  def test_megakernel_onchip_no_rows(self):
-    """A world without rows is solved without qacc_smooth, and gets no constraint force."""
-    m, d = _megakernel_fixture(ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3)
-    m.opt.run_qacc_smooth = False
+  @parameterized.parameters((3, False), (6, False), (6, True))
+  def test_megakernel_onchip_no_rows(self, nbox, run_qacc_smooth):
+    """A world without rows gets qacc_smooth, computed or not, and no constraint force."""
+    m, d = _megakernel_fixture(ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, nbox)
+    m.opt.run_qacc_smooth = run_qacc_smooth
     nefc = d.nefc.numpy()
     nefc[0] = 0
     d.nefc.assign(nefc)
