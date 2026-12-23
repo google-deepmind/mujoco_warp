@@ -1561,6 +1561,43 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.com_pos_crb_groups = np.array(crb_groups, dtype=np.int32)
   m.com_pos_crb_max_work = crb_max_work
 
+  # Top-level subtrees packed in order into groups no wider (in bodies or dofs) than the widest one,
+  # for the velocity stage's shared-memory kernel.
+  vel_groups = [(1, 0)]
+  vel_width = 0
+  b_cur = 1
+  subtrees = []
+  while b_cur < mjm.nbody:
+    nb_tree = int(m.body_subtreenum[b_cur])
+    nd_tree = int(np.sum(mjm.body_dofnum[b_cur : b_cur + nb_tree]))
+    subtrees.append((nb_tree, nd_tree))
+    vel_width = max(vel_width, nb_tree, nd_tree)
+    b_cur += nb_tree
+  gb, gd = 0, 0
+  for nb_tree, nd_tree in subtrees:
+    if gb + nb_tree > vel_width or gd + nd_tree > vel_width:
+      vel_groups.append((vel_groups[-1][0] + gb, vel_groups[-1][1] + gd))
+      gb, gd = 0, 0
+    gb += nb_tree
+    gd += nd_tree
+  if gb or gd:
+    vel_groups.append((vel_groups[-1][0] + gb, vel_groups[-1][1] + gd))
+  m.com_vel_rne_groups = np.array(vel_groups, dtype=np.int32)
+  m.com_vel_rne_width = vel_width
+
+  # the velocity stage's parallel prefix: in round r, each dof adds the sum of the dof 2^r above it
+  dof_depth = np.zeros(mjm.nv, dtype=int)
+  for dofid in range(mjm.nv):
+    parentid = mjm.dof_parentid[dofid]
+    dof_depth[dofid] = 1 + (dof_depth[parentid] if parentid >= 0 else 0)
+  nround = int(np.ceil(np.log2(dof_depth.max()))) if mjm.nv else 0
+  nround += nround % 2  # the rounds alternate between two buffers and end in the first
+  ancestorid = np.full((nround, mjm.nv), -1, dtype=np.int32)
+  for r in range(nround):
+    up = ancestorid[r - 1] if r else mjm.dof_parentid.astype(np.int32)
+    ancestorid[r] = np.where(up >= 0, up[np.maximum(up, 0)], -1) if r else up
+  m.com_vel_rne_ancestorid = ancestorid
+
   m.mocap_bodyid = np.arange(mjm.nbody)[mjm.body_mocapid >= 0]
   m.mocap_bodyid = m.mocap_bodyid[mjm.body_mocapid[mjm.body_mocapid >= 0].argsort()]
   m.body_fluid_ellipsoid = np.zeros(mjm.nbody, dtype=bool)
@@ -2619,6 +2656,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nbody_branches": len(m.body_branches),
       "nbranch_start": len(m.body_branch_start),
       "ncrb_groups": len(m.com_pos_crb_groups),
+      "ncom_vel_rne_groups": len(m.com_vel_rne_groups),
+      "ncom_vel_rne_round": len(m.com_vel_rne_ancestorid),
       "nbodyfree": sum(body_is_free),
       "nbody_fluid_ellipsoid": len(m.body_fluid_ellipsoid_adr),
       "nbody_fluid_box": len(m.body_fluid_box_adr),

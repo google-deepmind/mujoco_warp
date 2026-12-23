@@ -105,6 +105,7 @@ class BlockDim:
     cholesky_factorize_solve: block-dense Cholesky factorize+solve block dimension (smooth)
     cholesky_solve: Cholesky solve block dimension (smooth)
     com_pos_crb_fused: fused com_pos and crb block dimension (smooth)
+    com_vel_rne_fused: fused com_vel and rne block dimension (smooth)
     small_cholesky: scalar small-block Cholesky block dimension (smooth)
     factor_LD_sparse_fused: sparse LDL factorization block dimension (smooth)
     kinematics_lanes: most kinematics lanes of a block that holds several groups (smooth)
@@ -159,6 +160,7 @@ class BlockDim:
   cholesky_factorize_solve: int = 32
   cholesky_solve: int = 64
   com_pos_crb_fused: int = 64
+  com_vel_rne_fused: int = 64
   small_cholesky: int = 64
   factor_LD_sparse_fused: int = 64
   kinematics_lanes: int = 64
@@ -1934,6 +1936,10 @@ class Model:
     kinematics_lanes: lanes of each kinematics launch; empty selects the branch traversal
     com_pos_crb_groups: (body, jnt, dof) start offsets of packed tree groups (ncrb_groups + 1,)
     com_pos_crb_max_work: maximum of (bodies, joints, dofs) across packed tree groups
+    com_vel_rne_groups: (body, dof) start offsets of the velocity stage's groups of
+                        top-level subtrees                     (ncom_vel_rne_groups,)
+    com_vel_rne_width: most bodies or dofs in a velocity stage group
+    com_vel_rne_ancestorid: dof 2**r dofs up the chain, -1 if none   (ncom_vel_rne_round, nv)
     mocap_bodyid: id of body for mocap                       (nmocap,)
     body_fluid_ellipsoid: does body use ellipsoid fluid      (nbody,)
     body_is_free: is body root of a free rigid subtree       (nbody,)
@@ -2632,6 +2638,9 @@ class Model:
   kinematics_lanes: tuple[LaneSet, ...]
   com_pos_crb_groups: array("ncrb_groups", wp.vec3i)
   com_pos_crb_max_work: int
+  com_vel_rne_groups: array("ncom_vel_rne_groups", wp.vec2i)
+  com_vel_rne_width: int
+  com_vel_rne_ancestorid: array("ncom_vel_rne_round", "nv", int)
   mocap_bodyid: array("nmocap", int)
   body_fluid_ellipsoid: array("nbody", bool)
   body_is_free: array("nbody", bool)
