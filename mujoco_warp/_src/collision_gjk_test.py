@@ -31,6 +31,7 @@ from mujoco_warp._src.collision_core import make_gjk_geom
 from mujoco_warp._src.collision_core import mesh_extrema_index
 from mujoco_warp._src.collision_gjk import Polytope
 from mujoco_warp._src.collision_gjk import _attach_face
+from mujoco_warp._src.collision_gjk import _epa
 from mujoco_warp._src.collision_gjk import _epa_witness
 from mujoco_warp._src.collision_gjk import _polygon_quad
 from mujoco_warp._src.collision_gjk import _polytope3
@@ -963,6 +964,265 @@ class GJKTest(parameterized.TestCase):
     self.assertAlmostEqual(float(dist_out.numpy()[0]), -z_off, delta=1e-7)
     np.testing.assert_allclose(x1_out.numpy()[0], [0.0, 0.0, z_off], atol=1e-6)
     np.testing.assert_allclose(x2_out.numpy()[0], [0.0, 0.0, 0.0], atol=1e-6)
+
+  @parameterized.named_parameters(
+    (
+      "sphere_ellipsoid_deep",
+      'ccd_iterations="100"',
+      'type="sphere" size=".25"',
+      'type="ellipsoid" size=".24 .26 .25" mass="1"',
+      "0 0 0.125 1 0 0 0",
+      1e-5,
+      0.05,
+    ),
+    (
+      "ellipsoid_ellipsoid_reversed",
+      'ccd_iterations="35" ccd_tolerance="1e-6"',
+      'type="ellipsoid" size=".01 .008 .003"',
+      'type="ellipsoid" size=".007 .009 .003" mass="1"',
+      ".003598744 -.0047859713 .005595058 1 0 0 0",
+      1e-6,
+      0.5,
+    ),
+    (
+      "ellipsoid_ellipsoid_face_capacity",
+      'ccd_iterations="128" ccd_tolerance="1e-10"',
+      'type="ellipsoid" size="1.1 1.0 1.5"',
+      'type="ellipsoid" size="1.0 1.25 0.9" mass="1"',
+      "-0.6382174491882324 -0.044527266174554825 0.5151286721229553 "
+      "0.7741048336029053 -0.18213529884815216 -0.55321204662323 -0.24808229506015778",
+      1e-4,
+      0.5,
+    ),
+  )
+  def test_epa_face_local_stopping(
+    self,
+    option_attrs: str,
+    geom1: str,
+    geom2: str,
+    qpos: str,
+    dist_tol: float,
+    angle_tol_deg: float,
+  ):
+    """EPA stops on the closest face's own support bound and falls back to the best valid face."""
+    _, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option {option_attrs}/>
+        <worldbody>
+          <geom {geom1}/>
+          <body>
+            <freejoint/>
+            <geom {geom2}/>
+          </body>
+        </worldbody>
+        <keyframe>
+          <key qpos="{qpos}"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+    kinematics(m, d)
+    xpos = d.geom_xpos.numpy()
+    d.geom_xpos.assign(xpos - xpos[:, :1])
+    dist, ncon, x1, x2 = _geom_dist(m, d, 0, 1)
+    self.assertEqual(ncon, 1)
+    self.assertEqual(mjd.ncon, 1)
+    c = mjd.contact[0]
+    self.assertAlmostEqual(float(dist), float(c.dist), delta=dist_tol)
+    normal = x1 - x2
+    normal = normal / np.linalg.norm(normal)
+    angle_deg = float(np.degrees(np.arccos(np.clip(np.dot(normal, c.frame[:3]), -1.0, 1.0))))
+    self.assertLess(angle_deg, angle_tol_deg)
+
+  def test_epa_near_flush_stacked_boxes(self):
+    """Near-flush stacked boxes keep multi-contact and avoid tilted normals."""
+    _, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom type="box" size=".2 .135 .1"/>
+          </body>
+          <body>
+            <freejoint/>
+            <geom type="box" size=".2 .135 .1"/>
+          </body>
+        </worldbody>
+        <keyframe>
+          <key qpos="0.007658540271222591 -0.017039749771356583 0.8500000238418579
+                     0.3393418788909912 3.483554610284045e-05 2.190248414990492e-05 0.9406630992889404
+                     0.007631267886608839 -0.01709045097231865 1.049989104270935
+                     0.33934634923934937 -3.1749095796840265e-05 4.923829692415893e-06 0.9406614899635315"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+    kinematics(m, d)
+    xpos = d.geom_xpos.numpy()
+    d.geom_xpos.assign(xpos - xpos[:, :1])
+    dist, ncon, w1, w2, _ = _geom_dist(m, d, 0, 1, multiccd=True, return_all=True)
+    self.assertGreater(mjd.ncon, 1)
+    self.assertEqual(ncon, mjd.ncon)
+    self.assertAlmostEqual(float(dist), float(mjd.contact.dist.min()), delta=1e-6)
+    normals = w1 - w2
+    normals = normals / np.linalg.norm(normals, axis=-1, keepdims=True)
+    ref_normal = mjd.contact[0].frame[:3]
+    tilts = np.degrees(np.arccos(np.clip(normals @ ref_normal, -1.0, 1.0)))
+    self.assertLess(float(tilts.max()), 0.5)
+
+  @parameterized.named_parameters(
+    ("separated_interior", 1e-3, 0.18, -1, 0.0),
+    ("separated_boundary", 1e-3, 0.2, -1, 0.0),
+    ("grazing_exact", 1e-8, 0.2, 0, 1e-8),
+  )
+  def test_epa_negative_upper_stops_without_overflow(
+    self, sep: float, top_offset: float, expected_idx: int, expected_dist: float
+  ):
+    """EPA stops immediately when upper < 0 while preserving grazing exact-touch contacts."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _kernel(
+      sep: float,
+      top_offset: float,
+      vert: wp.array[wp.vec3],
+      vert_index: wp.array[int],
+      face: wp.array[int],
+      face_normal: wp.array[wp.vec3],
+      face_dist: wp.array[float],
+      horizon: wp.array[int],
+      overflow_out: wp.array[int],
+      used_faces_out: wp.array[int],
+      idx_out: wp.array[int],
+      dist_out: wp.array[float],
+    ):
+      geom1 = Geom()
+      geom1.pos = wp.vec3(0.0, 0.0, -0.1 - sep)
+      geom1.rot = wp.identity(n=3, dtype=float)
+      geom1.size = wp.vec3(0.1, 0.0, 0.0)
+
+      geom2 = Geom()
+      geom2.pos = wp.vec3(0.0, 0.0, 0.1)
+      geom2.rot = wp.identity(n=3, dtype=float)
+      geom2.size = wp.vec3(0.1, 0.0, 0.0)
+
+      c = wp.vec3(0.0, 0.0, -0.2 - sep)
+      v0 = c + wp.vec3(0.0, 0.0, -0.15)
+      v1 = c + wp.vec3(0.08, 0.0, top_offset)
+      v2 = c + wp.vec3(-0.04, 0.07, top_offset)
+      v3 = c + wp.vec3(-0.04, -0.07, top_offset)
+
+      vert[0] = v0
+      vert[1] = wp.vec3(0.0)
+      vert[2] = v1
+      vert[3] = wp.vec3(0.0)
+      vert[4] = v2
+      vert[5] = wp.vec3(0.0)
+      vert[6] = v3
+      vert[7] = wp.vec3(0.0)
+
+      pt = Polytope()
+      pt.vert = vert
+      pt.vert_index = vert_index
+      pt.face = face
+      pt.face_normal = face_normal
+      pt.face_dist = face_dist
+      pt.horizon = horizon
+      pt.nvert = 4
+      pt.nhorizon = 0
+      pt.center = (v0 + v1 + v2 + v3) * 0.25
+
+      _attach_face(pt, 0, 1, 2, 3)
+      _attach_face(pt, 1, 0, 2, 1)
+      _attach_face(pt, 2, 0, 3, 2)
+      _attach_face(pt, 3, 0, 1, 3)
+      pt.nface = 4
+
+      dist, _x1, _x2, idx = _epa(
+        1e-6,
+        100,
+        pt,
+        geom1,
+        geom2,
+        GeomType.SPHERE,
+        GeomType.SPHERE,
+        False,
+        False,
+        False,
+        0,
+        overflow_out,
+      )
+      used = int(0)
+      for i in range(face.shape[0]):
+        if face[i] != 0 or face_dist[i] != 0.0:
+          used += 1
+      used_faces_out[0] = used
+      idx_out[0] = idx
+      dist_out[0] = dist
+
+    overflow = wp.zeros(1, dtype=int)
+    used_faces = wp.zeros(1, dtype=int)
+    idx_out = wp.zeros(1, dtype=int)
+    dist_out = wp.zeros(1, dtype=float)
+    wp.launch(
+      _kernel,
+      dim=1,
+      inputs=[
+        sep,
+        top_offset,
+        wp.zeros(400, dtype=wp.vec3),
+        wp.zeros(400, dtype=int),
+        wp.zeros(600, dtype=int),
+        wp.zeros(600, dtype=wp.vec3),
+        wp.zeros(600, dtype=float),
+        wp.zeros(6, dtype=int),
+        overflow,
+      ],
+      outputs=[used_faces, idx_out, dist_out],
+    )
+    self.assertEqual(int(overflow.numpy()[0]), 0)
+    self.assertEqual(int(used_faces.numpy()[0]), 4)
+    self.assertEqual(int(idx_out.numpy()[0]), expected_idx)
+    if expected_idx >= 0:
+      self.assertGreater(float(dist_out.numpy()[0]), 0.0)
+      self.assertAlmostEqual(float(dist_out.numpy()[0]), expected_dist, delta=2e-8)
+    else:
+      self.assertEqual(float(dist_out.numpy()[0]), 0.0)
+
+  @parameterized.named_parameters(
+    ("initial_face", 2),
+    ("neighbor_faces", 4),
+  )
+  def test_epa_horizon_overflow_returns_no_contact(self, horizon_size: int):
+    """Horizon overflow in either face-edge loop returns no contact instead of best_idx."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option ccd_iterations="100" ccd_tolerance="1e-6"/>
+        <worldbody>
+          <geom type="sphere" size=".25"/>
+          <body>
+            <freejoint/>
+            <geom type="ellipsoid" size=".24 .26 .25" mass="1"/>
+          </body>
+        </worldbody>
+        <keyframe>
+          <key qpos="0 0 0.125 1 0 0 0"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+    kinematics(m, d)
+    xpos = d.geom_xpos.numpy()
+    d.geom_xpos.assign(xpos - xpos[:, :1])
+    overflow = wp.zeros(1, dtype=int)
+    _, ncon, _, _ = _geom_dist(m, d, 0, 1, horizon_size=horizon_size, overflow_out=overflow)
+    self.assertTrue(bool(int(overflow.numpy()[0]) & int(OverflowType.EPA_HORIZON)))
+    self.assertEqual(ncon, 0)
 
   def test_box_edge(self):
     """Test box edge."""
