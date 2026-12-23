@@ -11618,8 +11618,9 @@ def solve_megakernel_onchip(
                   rb = rows + c4 * wp.static(TSP)
                   a = dact4[c4] * wp.tile_extract(sf, rb + tid)
                   # (with two warps a sparse row often leaves a whole warp nothing to add, which
-                  # then skips it; in one warp a row nearly always has a thread to add)
-                  if wp.static(ONE_WARP) or a != 0.0:
+                  # then skips it; in one warp a row nearly always has a thread to add; island
+                  # groups are not measured with it)
+                  if wp.static(ONE_WARP or ISLAND) or a != 0.0:
                     for j4 in range(wp.static(TSP4)):
                       v4 = fget4(sf, rb + 4 * j4)
                       for c in range(4):

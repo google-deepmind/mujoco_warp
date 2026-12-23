@@ -928,8 +928,9 @@ class SolverTest(parameterized.TestCase):
     (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3),
     # more dofs than a warp has threads
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 6),
-    # more dofs than a Hessian of one tile has
+    # more dofs than a Hessian of one tile has, whose padded rows fill a block of two warps
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 8, None, 3, True),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 8, None, 3, True),
     # more rows than the block holds in shared memory, and values of more rows than Jacobian rows
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3, 2560),
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 6, 4096),
