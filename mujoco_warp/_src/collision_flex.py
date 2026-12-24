@@ -543,7 +543,10 @@ def _write_claimed_tri_candidate(
     hi = wp.max(u0, u1)
     # order-invariant canonical code keyed by sorted opposite vertex ids above local element id
     win_code = (wp.uint64(lo) << wp.uint64(42)) | (wp.uint64(hi) << wp.uint64(21)) | wp.uint64(elemid)
-    h = _hash_mix_u64(_hash_mix_u64(wp.uint64(0), int(key & wp.uint64(0xFFFFFFFF))), int(key >> wp.uint64(32)))
+    # splitmix64 finalizer, so that worldid and geomid reach the low bits that claim_mask keeps
+    h = (key ^ (key >> wp.uint64(30))) * wp.uint64(0xBF58476D1CE4E5B9)
+    h = (h ^ (h >> wp.uint64(27))) * wp.uint64(0x94D049BB133111EB)
+    h = h ^ (h >> wp.uint64(31))
     base = int(h & wp.uint64(claim_mask))
     empty = ~wp.uint64(0)
     for p in range(4):
