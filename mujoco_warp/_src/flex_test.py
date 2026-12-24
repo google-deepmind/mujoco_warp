@@ -4195,6 +4195,40 @@ class FlexCollisionTest(parameterized.TestCase):
       np.testing.assert_array_equal(outputs[0][w][2], outputs[1][w][2])
       self.assertEqual(outputs[0][w][3], outputs[1][w][3])
 
+  @parameterized.parameters(1, 8)
+  def test_flex_dedup_2d_vertex_claim_every_world(self, nworld):
+    """Test vertex claims merge duplicate hits in every world of a batch."""
+    nvert = 36
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="box" size="0.3 0.3 0.01"/>
+          <flexcomp name="cloth" count="6 6 1" spacing="0.05 0.05 0.05" radius="0.01" pos="0 0 0.0195">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=2 * nvert,  # room for the merged contacts, not for a hit per triangle
+    )
+    # each world rests at its own height
+    depth = 0.0005 + 0.0001 * np.arange(nworld)
+    qpos = d.qpos.numpy()
+    qpos[:, 2::3] -= 0.0001 * np.arange(nworld)[:, None]
+    d.qpos = wp.array(qpos, dtype=float)
+    d.contact.dist.fill_(wp.inf)
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.collision(m, d)
+
+    np.testing.assert_array_equal(d.overflow.numpy(), 0)
+    nacon = d.nacon.numpy()[0]
+    worldid = d.contact.worldid.numpy()[:nacon]
+    np.testing.assert_array_equal(np.bincount(worldid, minlength=nworld), nvert)
+    np.testing.assert_allclose(d.contact.dist.numpy()[:nacon], -depth[worldid], atol=1e-6)
+
   @parameterized.parameters(1, 2)
   def test_flex_dedup_folded_cloth_and_order_invariance(self, nworld):
     """Test 90-degree folded cloth keeps shared-edge contact identically in both element orders."""
