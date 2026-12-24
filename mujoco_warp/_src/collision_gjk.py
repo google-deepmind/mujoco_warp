@@ -1332,7 +1332,8 @@ def _epa(
   """Recover penetration data from two geoms in contact given an initial polytope."""
   upper = FLOAT_MAX
   idx = int(-1)
-  pidx = int(-1)
+  best_idx = int(-1)
+  best_gap = float(FLOAT_MAX)
   epsilon = wp.where(is_discrete, MIN_EPATOL, tolerance)
   nvalid = pt.nface  # number of potential faces for expanding the polytope
 
@@ -1341,7 +1342,6 @@ def _epa(
   # (one new vertex per iteration)
   epa_iterations = wp.min(epa_iterations, 1000)
   for _ in range(epa_iterations):
-    pidx = idx
     idx = int(-1)
     lower = float(FLOAT_MAX)
 
@@ -1354,9 +1354,9 @@ def _epa(
           idx = i
           lower = face_dist
 
-    # face not valid, return previous face
+    # face not valid, return best valid face found so far
     if lower > upper or idx < 0:
-      idx = pidx
+      idx = best_idx
       break
 
     # compute support point w from the closest face's normal
@@ -1369,9 +1369,17 @@ def _epa(
     pt.nvert += 1
 
     # upper bound for kth iteration
-    upper = wp.min(upper, wp.dot(face_normal, w))
+    upper_k = wp.dot(face_normal, w)
+    upper = wp.min(upper, upper_k)
 
-    if upper - lower < epsilon:
+    # track the valid (origin-enclosing) face with the smallest face-local gap as fallback
+    gap = upper_k - lower
+    if lower >= 0.0 and gap < best_gap:
+      best_gap = gap
+      best_idx = idx
+
+    # stop only when the closest face itself meets its own support bound (matching MuJoCo C)
+    if lower >= 0.0 and gap < epsilon:
       break
 
     # check if vertex wi is a repeated support point
@@ -1382,6 +1390,8 @@ def _epa(
           found_repeated = True
           break
       if found_repeated:
+        if best_idx > -1:
+          idx = best_idx
         break
 
     nvalid -= 1
@@ -1424,13 +1434,17 @@ def _epa(
           idx = -1
           break
 
+    if idx == -1:
+      break
+
     # allow small numerical slack below lower (matching MuJoCo C) so rounding does not drop faces
     lower_min = lower - MIN_EPATOL * (1.0 + lower)
 
     # insert w as new vertex and attach faces along the horizon
+    face_overflow = bool(False)
     for i in range(pt.nhorizon):
       if pt.nface == pt.face.shape[0]:
-        idx = -1
+        face_overflow = True
         break
       edge = _get_edge(pt.horizon[i])
       # skip zero-area faces created when rounding marks a coplanar face visible
@@ -1444,12 +1458,14 @@ def _epa(
         pt.face[pt.nface] = _invalidate_face(pt.face[pt.nface])
       pt.nface += 1
 
-    # no face candidates left
-    if nvalid == 0 or idx == -1:
+    # no face candidates left or face buffer full
+    if nvalid == 0 or face_overflow:
+      idx = best_idx
       break
 
     # clear horizon
     pt.nhorizon = 0
+    idx = best_idx
 
   # return from valid face
   if idx > -1:

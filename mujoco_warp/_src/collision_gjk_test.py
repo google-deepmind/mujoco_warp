@@ -964,6 +964,113 @@ class GJKTest(parameterized.TestCase):
     np.testing.assert_allclose(x1_out.numpy()[0], [0.0, 0.0, z_off], atol=1e-6)
     np.testing.assert_allclose(x2_out.numpy()[0], [0.0, 0.0, 0.0], atol=1e-6)
 
+  @parameterized.named_parameters(
+    (
+      "sphere_ellipsoid_deep",
+      'ccd_iterations="100"',
+      'type="sphere" size=".25"',
+      'type="ellipsoid" size=".24 .26 .25" mass="1"',
+      "0 0 0.125 1 0 0 0",
+      1e-5,
+      0.05,
+    ),
+    (
+      "ellipsoid_ellipsoid_reversed",
+      'ccd_iterations="35" ccd_tolerance="1e-6"',
+      'type="ellipsoid" size=".01 .008 .003"',
+      'type="ellipsoid" size=".007 .009 .003" mass="1"',
+      ".003598744 -.0047859713 .005595058 1 0 0 0",
+      1e-6,
+      0.5,
+    ),
+    (
+      "ellipsoid_ellipsoid_face_capacity",
+      'ccd_iterations="128" ccd_tolerance="1e-10"',
+      'type="ellipsoid" size="1.1 1.0 1.5"',
+      'type="ellipsoid" size="1.0 1.25 0.9" mass="1"',
+      "-0.6382174491882324 -0.044527266174554825 0.5151286721229553 "
+      "0.7741048336029053 -0.18213529884815216 -0.55321204662323 -0.24808229506015778",
+      1e-4,
+      0.5,
+    ),
+  )
+  def test_epa_face_local_stopping(
+    self,
+    option_attrs: str,
+    geom1: str,
+    geom2: str,
+    qpos: str,
+    dist_tol: float,
+    angle_tol_deg: float,
+  ):
+    """EPA stops on the closest face's own support bound and falls back to the best valid face."""
+    _, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option {option_attrs}/>
+        <worldbody>
+          <geom {geom1}/>
+          <body>
+            <freejoint/>
+            <geom {geom2}/>
+          </body>
+        </worldbody>
+        <keyframe>
+          <key qpos="{qpos}"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+    kinematics(m, d)
+    xpos = d.geom_xpos.numpy()
+    d.geom_xpos.assign(xpos - xpos[:, :1])
+    dist, ncon, x1, x2 = _geom_dist(m, d, 0, 1)
+    self.assertEqual(ncon, 1)
+    self.assertEqual(mjd.ncon, 1)
+    c = mjd.contact[0]
+    self.assertAlmostEqual(float(dist), float(c.dist), delta=dist_tol)
+    normal = x1 - x2
+    normal = normal / np.linalg.norm(normal)
+    angle_deg = float(np.degrees(np.arccos(np.clip(np.dot(normal, c.frame[:3]), -1.0, 1.0))))
+    self.assertLess(angle_deg, angle_tol_deg)
+
+  def test_epa_near_flush_stacked_boxes(self):
+    """Near-flush stacked boxes keep multi-contact and avoid tilted normals."""
+    _, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom type="box" size=".2 .135 .1"/>
+          </body>
+          <body>
+            <freejoint/>
+            <geom type="box" size=".2 .135 .1"/>
+          </body>
+        </worldbody>
+        <keyframe>
+          <key qpos="0.007658540271222591 -0.017039749771356583 0.8500000238418579
+                     0.3393418788909912 3.483554610284045e-05 2.190248414990492e-05 0.9406630992889404
+                     0.007631267886608839 -0.01709045097231865 1.049989104270935
+                     0.33934634923934937 -3.1749095796840265e-05 4.923829692415893e-06 0.9406614899635315"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+    kinematics(m, d)
+    xpos = d.geom_xpos.numpy()
+    d.geom_xpos.assign(xpos - xpos[:, :1])
+    dist, ncon, w1, w2, _ = _geom_dist(m, d, 0, 1, multiccd=True, return_all=True)
+    self.assertEqual(ncon, mjd.ncon)
+    self.assertAlmostEqual(float(dist), float(mjd.contact.dist.min()), delta=1e-6)
+    normals = w1 - w2
+    normals = normals / np.linalg.norm(normals, axis=-1, keepdims=True)
+    tilts = np.degrees(np.arccos(np.clip(np.abs(normals[:, 2]), 0.0, 1.0)))
+    self.assertLess(float(tilts.max()), 0.5)
+
   def test_box_edge(self):
     """Test box edge."""
     _, _, m, d = test_data.fixture(
