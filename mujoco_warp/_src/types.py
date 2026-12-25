@@ -54,6 +54,12 @@ M_BLOCK_DENSE_MAX = 64
 # max M block size where scalar Cholesky beats dense tile-Cholesky
 M_BLOCK_SCALAR_MAX = 6
 
+# max float32 shared-memory entries (32 KB) for fused sparse L^T D L factor+solve
+SMEM_LDL_MAX_FLOATS = 8192
+
+# min mean DOFs per tree level for shared-memory sparse LDL (thin chains fall back)
+SMEM_LDL_MIN_MEAN_WIDTH = 2.5
+
 # qLD_block_adr sentinels for factorless block layouts
 Q_LD_BLOCK_COMPACT = -2
 Q_LD_BLOCK_SPARSE = -1
@@ -98,6 +104,7 @@ class BlockDim:
     cholesky_factorize: block-dense Cholesky factorize block dimension (smooth)
     cholesky_factorize_solve: block-dense Cholesky factorize+solve block dimension (smooth)
     cholesky_solve: Cholesky solve block dimension (smooth)
+    com_pos_crb_fused: fused com_pos and crb block dimension (smooth)
     small_cholesky: scalar small-block Cholesky block dimension (smooth)
     factor_LD_sparse_fused: sparse LDL factorization block dimension (smooth)
     kinematics_lanes: most kinematics lanes of a block that holds several groups (smooth)
@@ -151,6 +158,7 @@ class BlockDim:
   cholesky_factorize: int = 32
   cholesky_factorize_solve: int = 32
   cholesky_solve: int = 64
+  com_pos_crb_fused: int = 64
   small_cholesky: int = 64
   factor_LD_sparse_fused: int = 64
   kinematics_lanes: int = 64
@@ -1924,6 +1932,8 @@ class Model:
     body_branches: flattened body ids for all branches
     body_branch_start: start index in body_branches for each branch   (nbranch + 1,)
     kinematics_lanes: lanes of each kinematics launch; empty selects the branch traversal
+    com_pos_crb_groups: (body, jnt, dof) start offsets of packed tree groups (ncrb_groups + 1,)
+    com_pos_crb_max_work: maximum of (bodies, joints, dofs) across packed tree groups
     mocap_bodyid: id of body for mocap                       (nmocap,)
     body_fluid_ellipsoid: does body use ellipsoid fluid      (nbody,)
     body_is_free: is body root of a free rigid subtree       (nbody,)
@@ -2022,6 +2032,8 @@ class Model:
     qLD_fused_level_adr: offsets of each sparse tree's level pointers
     qLD_fused_pair_adr: offsets of factor entries grouped by tree and depth
     qLD_fused_pairs: factor entries as (dof, row offset)
+    qLD_fused_max_c: largest sparse tree CSR entry count (0 if ineligible for shared-memory LDL)
+    qLD_fused_max_dof: largest sparse tree DOF count (0 if ineligible for shared-memory LDL)
     M_tiles: scalar and tiled block-factorization groups
     qLD_updates: sparse factor updates grouped by tree level
     qLD_all_updates: tuple of all levels concatenated
@@ -2618,6 +2630,8 @@ class Model:
   body_branches: array("nbody_branches", int)
   body_branch_start: array("nbranch_start", int)
   kinematics_lanes: tuple[LaneSet, ...]
+  com_pos_crb_groups: array("ncrb_groups", wp.vec3i)
+  com_pos_crb_max_work: int
   mocap_bodyid: array("nmocap", int)
   body_fluid_ellipsoid: array("nbody", bool)
   body_is_free: array("nbody", bool)
@@ -2703,6 +2717,8 @@ class Model:
   qLD_fused_level_adr: array("nqLD_fused_level_adr", int)
   qLD_fused_pair_adr: array("nqLD_fused_pair_adr", int)
   qLD_fused_pairs: array("nqLD_fused_pairs", wp.vec2i)
+  qLD_fused_max_c: int
+  qLD_fused_max_dof: int
   M_tiles: tuple[TileSet, ...]
   qLD_updates: tuple[array("nqLD_all_updates", wp.vec3i), ...]
   qLD_all_updates: array("nqLD_all_updates", wp.vec3i)
@@ -3387,6 +3403,7 @@ class SolverContext:
   state_changed_count: wp.array[int]
   improvement: wp.array[float]
   ls_exhausted: wp.array[bool]
+  ls_remaining: wp.array[float]
   search_unchanged: wp.array[bool]
   prev_grad: wp.array2d[float]
   prev_Mgrad: wp.array2d[float]

@@ -2287,6 +2287,211 @@ class SmoothTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(res[True][0], res[True][1]))
 
+  @parameterized.parameters((1, 256), (2, 64))
+  def test_com_pos_crb_fused(self, nworld, block_dim):
+    """Fused com_pos_crb matches separate com_pos + crb across joint types and batched masses."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <replicate count="16" offset="0 1 0">
+            <body pos="0.2 -0.1 0.5">
+              <freejoint/>
+              <geom size="0.1" mass="2.0"/>
+              <body pos="0.3 0 0">
+                <joint type="ball" armature="0.05"/>
+                <geom size="0.08" mass="1.5"/>
+                <body pos="0 0.2 0">
+                  <joint name="j_hinge" armature="0.02"/>
+                  <geom size="0.05" mass="0.8"/>
+                  <body pos="0.1 0 0">
+                    <inertial pos="0 0 0" mass="0" diaginertia="0 0 0"/>
+                  </body>
+                </body>
+              </body>
+            </body>
+            <body pos="-0.5 0.3 0.2">
+              <joint type="slide" axis="1 0 0" armature="0.1"/>
+              <geom size="0.06" mass="1.2"/>
+            </body>
+          </replicate>
+        </worldbody>
+        <actuator>
+          <motor joint="j_hinge00" gear="2.0"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      qpos_noise=0.2,
+    )
+    # a 256-lane block holds two items, so the per-item index within a block is exercised
+    m.block_dim.com_pos_crb_fused = block_dim
+    self.assertGreater(m.nbody, 64)
+    self.assertGreater(m.com_pos_crb_groups.shape[0] - 1, 1)
+    self.assertTrue(mjw._src.smooth.can_fuse_com_pos_crb(m))
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1] += 0.15
+      d.qpos.assign(qpos)
+      mass = m.body_mass.numpy()
+      subtreemass = m.body_subtreemass.numpy()
+      inertia = m.body_inertia.numpy()
+      armature = m.dof_armature.numpy()
+      m.body_mass = wp.array(np.vstack([mass[0], mass[0] * 1.7]), dtype=float)
+      m.body_subtreemass = wp.array(np.vstack([subtreemass[0], subtreemass[0] * 1.7]), dtype=float)
+      m.body_inertia = wp.array(np.stack([inertia[0], inertia[0] * 1.7]), dtype=wp.vec3)
+      m.dof_armature = wp.array(np.vstack([armature[0], armature[0] * 2.5]), dtype=float)
+    mjw.kinematics(m, d)
+
+    # Reference via separate com_pos + crb.
+    for arr in (d.subtree_com, d.cinert, d.cdof, d.crb, d.M):
+      arr.fill_(wp.inf)
+    mjw.com_pos(m, d)
+    mjw.crb(m, d)
+    ref_scom = d.subtree_com.numpy().copy()
+    ref_cinert = d.cinert.numpy().copy()
+    ref_cdof = d.cdof.numpy().copy()
+    ref_crb = d.crb.numpy().copy()
+    ref_M = d.M.numpy().copy()
+
+    # Fused com_pos_crb leaves body 0 cinert/crb at their put_data zeros.
+    for arr in (d.subtree_com, d.cdof, d.M):
+      arr.fill_(wp.inf)
+    for arr in (d.cinert, d.crb):
+      arr.zero_()
+      arr[:, 1:].fill_(wp.inf)
+    mjw._src.smooth.com_pos_crb(m, d)
+    _assert_eq(d.subtree_com.numpy(), ref_scom, "subtree_com")
+    _assert_eq(d.cinert.numpy()[:, 1:], ref_cinert[:, 1:], "cinert")
+    _assert_eq(d.cdof.numpy(), ref_cdof, "cdof")
+    _assert_eq(d.crb.numpy()[:, 1:], ref_crb[:, 1:], "crb")
+    _assert_eq(d.M.numpy(), ref_M, "M")
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.M.numpy()[0], d.M.numpy()[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_factor_solve_i_sparse_store_factor(self, nworld):
+    """Shared-memory sparse factor_solve_i matches CPU reference and respects store_factor."""
+
+    def chain(depth: int, indent: int) -> str:
+      lines = []
+      for i in range(depth):
+        pad = " " * (indent + 2 * i)
+        lines.append(f'{pad}<body pos="0 0 .05">')
+        lines.append(f'{pad}  <joint axis="0 1 0"/>')
+        lines.append(f'{pad}  <geom size=".02"/>')
+      for i in reversed(range(depth)):
+        lines.append(f"{' ' * (indent + 2 * i)}</body>")
+      return "\n".join(lines)
+
+    branches = "\n".join(chain(8, 12) for _ in range(9))
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <default>
+          <joint armature="1"/>
+        </default>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size=".1"/>
+{branches}
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      qpos_noise=0.1,
+    )
+    self.assertGreater(m.qLD_fused_max_c, 0)
+    self.assertGreater(m.qLD_fused_max_dof, types.M_BLOCK_DENSE_MAX)
+
+    rhs = np.linspace(-1.0, 1.0, mjm.nv, dtype=np.float32) * np.arange(1, nworld + 1, dtype=np.float32)[:, None]
+    matrices, expected_x, expected_ld, expected_dinv = [], [], [], []
+    for world in range(nworld):
+      if world:
+        mujoco.mj_integratePos(mjm, mjd.qpos, np.ones(mjm.nv), 0.2)
+        mujoco.mj_forward(mjm, mjd)
+      matrices.append(mjd.M.copy())
+      sol = np.empty((1, mjm.nv))
+      mujoco.mj_solveM(mjm, mjd, sol, rhs[world : world + 1])
+      expected_x.append(sol[0])
+      expected_ld.append(mjd.qLD.copy())
+      expected_dinv.append(mjd.qLDiagInv.copy())
+    d.M.assign(np.asarray(matrices, dtype=np.float32))
+    vec = wp.array(rhs, dtype=float)
+
+    res = {}
+    for store_factor in (True, False):
+      L = wp.full(d.qLD.shape, wp.inf, dtype=float)
+      D = wp.full(d.qLDiagInv.shape, wp.inf, dtype=float)
+      x = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+      mjw._src.smooth.factor_solve_i(m, d, d.M, L, D, x, vec, store_factor=store_factor)
+      sparse_l = L.numpy()[:, m.qLD_block_total :]
+      if store_factor:
+        _assert_eq(sparse_l, np.asarray(expected_ld), "qLD")
+        _assert_eq(D.numpy(), np.asarray(expected_dinv), "qLDiagInv")
+      else:
+        self.assertTrue(np.isinf(sparse_l).all())
+        self.assertTrue(np.isinf(D.numpy()).all())
+      res[store_factor] = x.numpy()
+    _assert_eq(res[True], np.asarray(expected_x), "M \\ y (store_factor=True)")
+    np.testing.assert_array_equal(res[True], res[False])
+    if nworld == 2:
+      self.assertFalse(np.allclose(res[True][0], res[True][1]))
+
+    # Verify forward() + get_data_into() round-trips qLD/qLDiagInv after store_factor=False.
+    mjd_ref = mujoco.MjData(mjm)
+    mjd_ref.qpos[:] = mjd.qpos
+    mujoco.mj_integratePos(mjm, mjd_ref.qpos, np.ones(mjm.nv), 0.15)
+    mujoco.mj_forward(mjm, mjd_ref)
+    d.qpos.assign(np.broadcast_to(mjd_ref.qpos.astype(np.float32), (nworld, mjm.nq)))
+    mjw.forward(m, d)
+    mjd_out = mujoco.MjData(mjm)
+    mjw.get_data_into(mjd_out, mjm, d)
+    _assert_eq(mjd_out.qLD, mjd_ref.qLD, "get_data_into qLD")
+    _assert_eq(mjd_out.qLDiagInv, mjd_ref.qLDiagInv, "get_data_into qLDiagInv")
+
+  def test_factor_solve_i_sparse_chain_fallback(self):
+    """Thin sparse chains fall back to _factor_i_sparse + _solve_LD_sparse and match CPU."""
+    depth = 70
+    lines = []
+    for i in range(depth):
+      pad = " " * (10 + 2 * i)
+      lines.append(f'{pad}<body pos="0 0 .05">')
+      lines.append(f'{pad}  <joint axis="0 1 0"/>')
+      lines.append(f'{pad}  <geom size=".02"/>')
+    for i in reversed(range(depth)):
+      lines.append(f"{' ' * (10 + 2 * i)}</body>")
+    chain = "\n".join(lines)
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <default>
+          <joint armature="1"/>
+        </default>
+        <worldbody>
+{chain}
+        </worldbody>
+      </mujoco>
+      """,
+      qpos_noise=0.1,
+    )
+    self.assertEqual(m.qLD_fused_max_c, 0)
+    self.assertEqual(m.qLD_fused_max_dof, 0)
+    rhs = np.linspace(-1.0, 1.0, mjm.nv, dtype=np.float32)[None, :]
+    expected = np.empty((1, mjm.nv))
+    mujoco.mj_solveM(mjm, mjd, expected, rhs)
+    x = wp.full((1, mjm.nv), wp.inf, dtype=float)
+    mjw._src.smooth.factor_solve_i(m, d, d.M, d.qLD, d.qLDiagInv, x, wp.array(rhs, dtype=float))
+    _assert_eq(x.numpy(), expected, "M \\ y (chain fallback)")
+
   def test_factor_solve_i_coupled_small_block(self):
     """A full small block handles coupling introduced outside rigid-body inertia."""
     mjm, _, m, d = test_data.fixture(

@@ -1533,6 +1533,34 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.body_branch_start = np.array(body_branch_start, dtype=int)
   m.kinematics_lanes = _kinematics_lanes(mjm)
 
+  # Pack consecutive top-level trees into groups of >= 64 bodies or DOFs for fused com_pos + crb.
+  crb_groups = [(1, 0, 0)]
+  crb_max_work = 0
+  b_cur = 1
+  j_cur = 0
+  d_cur = 0
+  gb = 0
+  gj = 0
+  gd = 0
+  while b_cur < mjm.nbody:
+    nb_tree = int(m.body_subtreenum[b_cur])
+    nj_tree = int(np.sum(mjm.body_jntnum[b_cur : b_cur + nb_tree]))
+    nd_tree = int(np.sum(mjm.body_dofnum[b_cur : b_cur + nb_tree]))
+    b_cur += nb_tree
+    j_cur += nj_tree
+    d_cur += nd_tree
+    gb += nb_tree
+    gj += nj_tree
+    gd += nd_tree
+    if gb >= 64 or gd >= 64 or b_cur >= mjm.nbody:
+      crb_groups.append((b_cur, j_cur, d_cur))
+      crb_max_work = max(crb_max_work, gb, gj, gd)
+      gb = 0
+      gj = 0
+      gd = 0
+  m.com_pos_crb_groups = np.array(crb_groups, dtype=np.int32)
+  m.com_pos_crb_max_work = crb_max_work
+
   m.mocap_bodyid = np.arange(mjm.nbody)[mjm.body_mocapid >= 0]
   m.mocap_bodyid = m.mocap_bodyid[mjm.body_mocapid[mjm.body_mocapid >= 0].argsort()]
   m.body_fluid_ellipsoid = np.zeros(mjm.nbody, dtype=bool)
@@ -2006,6 +2034,27 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.qLD_fused_level_adr = level_adr
   m.qLD_fused_pair_adr = pair_adr
   m.qLD_fused_pairs = np.array(pairs, dtype=np.int32).reshape(-1, 2)
+  # All sparse trees share one compiled shared-memory kernel sized to (max_c, max_dof).
+  # If any sparse tree exceeds the budget or is a thin chain (mean DOFs per level below
+  # SMEM_LDL_MIN_MEAN_WIDTH), all sparse trees fall back to _factor_i_sparse + _solve_LD_sparse.
+  qLD_fused_max_c = 0
+  qLD_fused_max_dof = 0
+  if sparse_blocks and all(
+    int(pair_adr[level_adr[b] + 1] - pair_adr[level_adr[b]]) == 1
+    and int(m.dof_subtreenum[start]) == size
+    and size >= types.SMEM_LDL_MIN_MEAN_WIDTH * max(1, int(level_adr[b + 1] - level_adr[b] - 1))
+    for b, (start, size) in enumerate(sparse_blocks)
+  ):
+    for start, size in sparse_blocks:
+      last = start + size - 1
+      size_c = int(mjm.M_rowadr[last] + mjm.M_rownnz[last] - mjm.M_rowadr[start])
+      qLD_fused_max_c = max(qLD_fused_max_c, size_c)
+      qLD_fused_max_dof = max(qLD_fused_max_dof, int(size))
+  if qLD_fused_max_c + 2 * qLD_fused_max_dof > types.SMEM_LDL_MAX_FLOATS:
+    qLD_fused_max_c = 0
+    qLD_fused_max_dof = 0
+  m.qLD_fused_max_c = qLD_fused_max_c
+  m.qLD_fused_max_dof = qLD_fused_max_dof
   # Match block width to the average number of factor entries per dependency level.
   nlevel = max(1, len(pair_adr) - len(sparse_blocks))
   mean_width = max(1, (len(pairs) + nlevel - 1) // nlevel)
@@ -2569,6 +2618,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     {
       "nbody_branches": len(m.body_branches),
       "nbranch_start": len(m.body_branch_start),
+      "ncrb_groups": len(m.com_pos_crb_groups),
       "nbodyfree": sum(body_is_free),
       "nbody_fluid_ellipsoid": len(m.body_fluid_ellipsoid_adr),
       "nbody_fluid_box": len(m.body_fluid_box_adr),
@@ -4510,14 +4560,9 @@ def get_data_into(
   result.contact.efc_address[:ncon] = contact_efc_address_ordered[:ncon]
 
   result.M[:] = d.M.numpy()[world_id]
-  _lay = m_block_layout(mjm)
-  if _lay["scalar_tiles"] or _lay["gather_tiles"]:
-    # Block factors do not use MuJoCo's LDL representation.
-    if not np.all(result.M == 0):
-      mujoco.mj_factorM(mjm, result)
-  else:
-    # Pure sparse: qLD is exactly MuJoCo's nC LDL factor.
-    result.qLD[:] = d.qLD.numpy()[world_id]
+  # d.qLD is packed for block layouts and not stored by factor_solve_i(store_factor=False).
+  if not np.all(result.M == 0):
+    mujoco.mj_factorM(mjm, result)
 
   if nefc > 0:
     if is_sparse(mjm):
