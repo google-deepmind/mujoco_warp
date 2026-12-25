@@ -3830,7 +3830,7 @@ def implicit_qlu(m: Model, d: Data, qLU: Optional[wp.array2d[float]] = None, fre
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   # Smooth velocity derivatives into M-structure
   qH_M = wp.empty((d.nworld, m.nC), dtype=float)
-  derivative.deriv_smooth_vel(m, d, qH_M, free_block)
+  derivative.deriv_smooth_vel(m, d, qH_M, free_block, include_fluid=False)
 
   # Map qH_M (M-structure) to qLU (D-structure) via mapM2D.
   wp.launch(
@@ -3839,6 +3839,9 @@ def implicit_qlu(m: Model, d: Data, qLU: Optional[wp.array2d[float]] = None, fre
     inputs=[m.dof_treeid, m.mapM2D, m.qD_fullm_i, d.tree_awake, qH_M],
     outputs=[qLU],
   )
+
+  # Add fluid derivatives in D-structure for unsymmetrized upper and mapM2D == -1 entries.
+  derivative.deriv_fluid(m, d, qLU, m.qD_fullm_i, m.qD_fullm_j)
 
   # Compute RNE derivatives, scale by timestep, and add in-place to qLU.
   # Note: inverse dynamics Coriolis enters equations of motion as -qfrc_bias,
