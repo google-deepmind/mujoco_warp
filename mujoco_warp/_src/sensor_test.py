@@ -673,6 +673,40 @@ class SensorTest(parameterized.TestCase):
     mjw.energy_vel(m, d)
     _assert_eq(d.energy.numpy()[0][1], mjd.energy[1], "kinetic energy")
 
+  @parameterized.product(
+    needstage=(mujoco.mjtStage.mjSTAGE_POS, mujoco.mjtStage.mjSTAGE_VEL),
+    energy=(0, EnableBit.ENERGY),
+    delay=("", 'delay="0.01" nsample="4"'),
+  )
+  def test_e_kinetic_needstage(self, needstage, energy, delay):
+    """Tests that e_kinetic does not depend on its stage in MjModel."""
+    mjm = mujoco.MjModel.from_xml_string(f"""
+      <mujoco>
+        <option timestep="0.01" gravity="0 0 0"/>
+        <worldbody>
+          <body>
+            <joint name="slide" type="slide"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <jointvel joint="slide"/>
+          <e_kinetic {delay}/>
+        </sensor>
+      </mujoco>
+    """)
+    mjm.opt.enableflags |= energy
+    mjm.sensor_needstage[1] = needstage
+
+    m = mjw.put_model(mjm)
+    d = mjw.make_data(mjm)
+    d.qvel.fill_(2.0)
+
+    for _ in range(3):
+      mjw.step(m, d)
+
+    _assert_eq(d.sensordata.numpy()[0], [2.0, 2.0], "sensordata")
+
   @parameterized.product(nworld=(1, 2), energy=(0, EnableBit.ENERGY))
   def test_energy_vel_zero_nv(self, nworld, energy):
     """Tests kinetic energy and e_kinetic sensor are zero when nv == 0."""

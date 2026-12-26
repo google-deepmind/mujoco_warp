@@ -1867,9 +1867,12 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.actuator_trntype_body_adr = np.nonzero(mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_BODY)[0]
 
   # sensor addresses
+  # e_kinetic is computed in the position stage here, regardless of its stage in MjModel
+  sensor_needstage = mjm.sensor_needstage.copy()
+  sensor_needstage[mjm.sensor_type == mujoco.mjtSensor.mjSENS_E_KINETIC] = mujoco.mjtStage.mjSTAGE_POS
   is_contact = mjm.sensor_type == mujoco.mjtSensor.mjSENS_CONTACT
   m.sensor_pos_adr = np.nonzero(
-    (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_POS)
+    (sensor_needstage == mujoco.mjtStage.mjSTAGE_POS)
     & (mjm.sensor_type != mujoco.mjtSensor.mjSENS_JOINTLIMITPOS)
     & (mjm.sensor_type != mujoco.mjtSensor.mjSENS_TENDONLIMITPOS)
     & ~is_contact
@@ -1878,7 +1881,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     (mjm.sensor_type == mujoco.mjtSensor.mjSENS_JOINTLIMITPOS) | (mjm.sensor_type == mujoco.mjtSensor.mjSENS_TENDONLIMITPOS)
   )[0]
   m.sensor_vel_adr = np.nonzero(
-    (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_VEL)
+    (sensor_needstage == mujoco.mjtStage.mjSTAGE_VEL)
     & (mjm.sensor_type != mujoco.mjtSensor.mjSENS_JOINTLIMITVEL)
     & (mjm.sensor_type != mujoco.mjtSensor.mjSENS_TENDONLIMITVEL)
     & ~is_contact
@@ -1894,11 +1897,11 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     mujoco.mjtSensor.mjSENS_TENDONACTFRC,
   )
   m.sensor_acc_adr = np.nonzero(
-    (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_ACC) & ~np.isin(mjm.sensor_type, acc_excluded_sensors)
+    (sensor_needstage == mujoco.mjtStage.mjSTAGE_ACC) & ~np.isin(mjm.sensor_type, acc_excluded_sensors)
   )[0]
-  m.sensor_stage_pos_adr = np.nonzero(mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_POS)[0]
-  m.sensor_stage_vel_adr = np.nonzero(mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_VEL)[0]
-  m.sensor_stage_acc_adr = np.nonzero(mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_ACC)[0]
+  m.sensor_stage_pos_adr = np.nonzero(sensor_needstage == mujoco.mjtStage.mjSTAGE_POS)[0]
+  m.sensor_stage_vel_adr = np.nonzero(sensor_needstage == mujoco.mjtStage.mjSTAGE_VEL)[0]
+  m.sensor_stage_acc_adr = np.nonzero(sensor_needstage == mujoco.mjtStage.mjSTAGE_ACC)[0]
   # map each ray to its sensor id and each sensor to its starting ray index
   m.sensor_rangefinder_adr = np.repeat(rf_sensors, rf_nrays)
   m.rangefinder_sensor_adr = np.full(mjm.nsensor, -1)
@@ -1925,12 +1928,10 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     m.has_sensor_history
     and (is_collision & maybe_hist & ((mjm.sensor_interval[:, 0] > 0) | ("sensor_interval" in batch_sizes))).any()
   )
-  m.sensor_user_stages = sum(1 << int(s) for s in np.unique(mjm.sensor_needstage[is_user]))
-  m.sensor_history_stages = sum(1 << int(s) for s in np.unique(mjm.sensor_needstage[maybe_hist])) if m.has_sensor_history else 0
-  m.sensor_plain_stages = sum(1 << int(s) for s in np.unique(mjm.sensor_needstage[maybe_plain]))
-  m.sensor_delayed_stages = (
-    sum(1 << int(s) for s in np.unique(mjm.sensor_needstage[maybe_delayed])) if m.has_sensor_delay else 0
-  )
+  m.sensor_user_stages = sum(1 << int(s) for s in np.unique(sensor_needstage[is_user]))
+  m.sensor_history_stages = sum(1 << int(s) for s in np.unique(sensor_needstage[maybe_hist])) if m.has_sensor_history else 0
+  m.sensor_plain_stages = sum(1 << int(s) for s in np.unique(sensor_needstage[maybe_plain]))
+  m.sensor_delayed_stages = sum(1 << int(s) for s in np.unique(sensor_needstage[maybe_delayed])) if m.has_sensor_delay else 0
   m.sensor_plain_types = sum(1 << int(t) for t in np.unique(mjm.sensor_type[always_plain]))
   m.sensor_maybe_plain_types = sum(1 << int(t) for t in np.unique(mjm.sensor_type[maybe_plain]))
   m.sensor_delayed_types = sum(1 << int(t) for t in np.unique(mjm.sensor_type[maybe_delayed])) if m.has_sensor_delay else 0
@@ -1942,7 +1943,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   is_sorted = np.isin(mjm.sensor_intprm[:, 1], (1, 2))  # mindist, maxforce
 
   def _contact_stage_adr(stage):
-    adr = np.nonzero(is_contact & (mjm.sensor_needstage == stage))[0]
+    adr = np.nonzero(is_contact & (sensor_needstage == stage))[0]
     mask = is_sorted[adr]
     return np.concatenate((adr[mask], adr[~mask])), int(mask.sum())
 
