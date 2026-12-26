@@ -430,6 +430,90 @@ def _reject_contact_efc(
     efc_id_out[worldid, efcid] = -1
 
 
+@wp.func
+def _weld_jacdifr(
+  # In:
+  jacr1: wp.vec3,
+  jacr2: wp.vec3,
+  torquescale: float,
+  quat: wp.quat,
+  quat1: wp.quat,
+) -> wp.vec3:
+  jacdifr = (jacr1 - jacr2) * torquescale
+  jacdifrq = math.mul_quat(math.quat_mul_axis(quat1, jacdifr), quat)
+  return 0.5 * wp.vec3(jacdifrq[1], jacdifrq[2], jacdifrq[3])
+
+
+@wp.func
+def _equality_jac_has_nonzero(
+  # Model:
+  body_parentid: wp.array[int],
+  body_rootid: wp.array[int],
+  body_weldid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  dof_bodyid: wp.array[int],
+  dof_parentid: wp.array[int],
+  body_isdofancestor: wp.array2d[int],
+  # Data in:
+  subtree_com_in: wp.array2d[wp.vec3],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # In:
+  worldid: int,
+  body1: int,
+  body2: int,
+  pos1: wp.vec3,
+  pos2: wp.vec3,
+  is_weld: bool,
+  torquescale: float,
+  quat: wp.quat,
+  quat1: wp.quat,
+) -> bool:
+  """Returns whether any entry of the connect or weld Jacobian block is nonzero."""
+  b1 = body_weldid[body1]
+  b2 = body_weldid[body2]
+  da1 = int(body_dofadr[b1] + body_dofnum[b1] - 1)
+  da2 = int(body_dofadr[b2] + body_dofnum[b2] - 1)
+  while da1 >= 0 or da2 >= 0:
+    da = wp.max(da1, da2)
+    if da1 == da:
+      da1 = dof_parentid[da]
+    if da2 == da:
+      da2 = dof_parentid[da]
+    jacp1, jacr1 = support.jac_dof(
+      body_parentid,
+      body_rootid,
+      dof_bodyid,
+      body_isdofancestor,
+      subtree_com_in,
+      cdof_in,
+      pos1,
+      body1,
+      da,
+      worldid,
+    )
+    jacp2, jacr2 = support.jac_dof(
+      body_parentid,
+      body_rootid,
+      dof_bodyid,
+      body_isdofancestor,
+      subtree_com_in,
+      cdof_in,
+      pos2,
+      body2,
+      da,
+      worldid,
+    )
+    jacdifp = jacp1 - jacp2
+    if jacdifp[0] != 0.0 or jacdifp[1] != 0.0 or jacdifp[2] != 0.0:
+      return True
+    if is_weld:
+      jacdifr = _weld_jacdifr(jacr1, jacr2, torquescale, quat, quat1)
+      if jacdifr[0] != 0.0 or jacdifr[1] != 0.0 or jacdifr[2] != 0.0:
+        return True
+  return False
+
+
 @cache_kernel
 def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -517,14 +601,11 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
       if not _body_pair_awake(body_treeid, body_awake_in, worldid, body1, body2):
         return
 
-    rows_tree0 = int(-1)
-    rows_tree1 = int(-1)
-    if island_cursor_out:
-      rows_tree0 = body_treeid[body1]
-      rows_tree1 = body_treeid[body2]
-      # bodies without a tree are in no island: MuJoCo makes no rows of such a constraint
-      if rows_tree0 < 0 and rows_tree1 < 0:
-        return
+    rows_tree0 = body_treeid[body1]
+    rows_tree1 = body_treeid[body2]
+    # bodies without a tree have no DOFs: MuJoCo makes no rows of such a constraint
+    if rows_tree0 < 0 and rows_tree1 < 0:
+      return
 
     data = eq_data[worldid % eq_data.shape[0], eqid]
     anchor1 = wp.vec3f(data[0], data[1], data[2])
@@ -562,6 +643,30 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
         rowadr = _reserve_efc_nnz(nefc_out, njmax_in, njmax_nnz_in, worldid, 3, rownnz, efc_nnz_out)
         if rowadr < 0:
           return
+    else:
+      # skip constraints with an all-zero Jacobian, as MuJoCo does in dense mj_addConstraint
+      if not _equality_jac_has_nonzero(
+        body_parentid,
+        body_rootid,
+        body_weldid,
+        body_dofnum,
+        body_dofadr,
+        dof_bodyid,
+        dof_parentid,
+        body_isdofancestor,
+        subtree_com_in,
+        cdof_in,
+        worldid,
+        body1,
+        body2,
+        pos1,
+        pos2,
+        False,
+        0.0,
+        wp.quat(1.0, 0.0, 0.0, 0.0),
+        wp.quat(1.0, 0.0, 0.0, 0.0),
+      ):
+        return
 
     wp.atomic_add(ne_out, worldid, 3)  # kernel_analyzer: ignore[atomic]
     srow = int(-1)
@@ -1586,12 +1691,11 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
       if not _body_pair_awake(body_treeid, body_awake_in, worldid, body1, body2):
         return
 
-    if island_cursor_out:
-      rows_tree0 = body_treeid[body1]
-      rows_tree1 = body_treeid[body2]
-      # bodies without a tree are in no island: MuJoCo makes no rows of such a constraint
-      if rows_tree0 < 0 and rows_tree1 < 0:
-        return
+    rows_tree0 = body_treeid[body1]
+    rows_tree1 = body_treeid[body2]
+    # bodies without a tree have no DOFs: MuJoCo makes no rows of such a constraint
+    if rows_tree0 < 0 and rows_tree1 < 0:
+      return
 
     data = eq_data[worldid % eq_data.shape[0], eqid]
     anchor1 = wp.vec3(data[0], data[1], data[2])
@@ -1615,6 +1719,31 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
 
       quat = math.mul_quat(xquat1, relpose)
       quat1 = math.quat_inv(xquat2)
+
+    if not wp.static(is_sparse):
+      # skip constraints with an all-zero Jacobian, as MuJoCo does in dense mj_addConstraint
+      if not _equality_jac_has_nonzero(
+        body_parentid,
+        body_rootid,
+        body_weldid,
+        body_dofnum,
+        body_dofadr,
+        dof_bodyid,
+        dof_parentid,
+        body_isdofancestor,
+        subtree_com_in,
+        cdof_in,
+        worldid,
+        body1,
+        body2,
+        pos1,
+        pos2,
+        True,
+        torquescale,
+        quat,
+        quat1,
+      ):
+        return
 
     # compute rotational Jdotv helper quaternions
     omega1 = wp.spatial_top(cvel_in[worldid, body1])
@@ -1755,10 +1884,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
         )
 
         jacdifp = jacp1 - jacp2
-
-        jacdifr = (jacr1 - jacr2) * torquescale
-        jacdifrq = math.mul_quat(math.quat_mul_axis(quat1, jacdifr), quat)
-        jacdifr = 0.5 * wp.vec3(jacdifrq[1], jacdifrq[2], jacdifrq[3])
+        jacdifr = _weld_jacdifr(jacr1, jacr2, torquescale, quat, quat1)
 
         jacp1_dot, jacr1_dot = support.jac_dot_dof(
           body_parentid,
@@ -1852,9 +1978,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
           if i < nrow:
             efc_J_out[worldid, efcid + i, dofid] = jacdifp[i]
 
-        jacdifr = (jacr1 - jacr2) * torquescale
-        jacdifrq = math.mul_quat(math.quat_mul_axis(quat1, jacdifr), quat)
-        jacdifr = 0.5 * wp.vec3(jacdifrq[1], jacdifrq[2], jacdifrq[3])
+        jacdifr = _weld_jacdifr(jacr1, jacr2, torquescale, quat, quat1)
 
         jacp1_dot, jacr1_dot = support.jac_dot_dof(
           body_parentid,
