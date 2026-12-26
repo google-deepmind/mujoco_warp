@@ -1117,6 +1117,132 @@ class ConstraintTest(parameterized.TestCase):
       _assert_eq(d.efc.aref.numpy()[0, :n], mjd.efc_aref[:n], "aref")
 
   @parameterized.product(
+    eq_type=("connect", "weld"),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    nworld=(1, 2),
+  )
+  def test_equality_fixed_bodies(self, eq_type, jacobian, nworld):
+    """Connect/weld between fixed bodies makes no rows and does not corrupt force/torque sensors."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option gravity="0 0 -10"/>
+        <worldbody>
+          <body name="a" pos="0 0 1">
+            <geom size=".02" mass=".1"/>
+            <site name="a"/>
+          </body>
+          <body name="b" pos="0 0 1.1">
+            <geom size=".02" mass=".1"/>
+            <site name="b" euler="0 0 10"/>
+          </body>
+          <body name="free" pos="1 0 0">
+            <freejoint/>
+            <geom size=".1" mass="1"/>
+          </body>
+        </worldbody>
+        <equality>
+          <{eq_type} site1="a" site2="b"/>
+        </equality>
+        <sensor>
+          <force site="a"/>
+          <torque site="a"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.jacobian": jacobian},
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      xfrc = d.xfrc_applied.numpy()
+      free_id = mjm.body("free").id
+      xfrc[1, free_id, 2] = 5.0
+      d.xfrc_applied.assign(xfrc)
+      mjd1.xfrc_applied[free_id, 2] = 5.0
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+
+    for arr in (d.nefc, d.ne):
+      arr.fill_(-1)
+    for arr in (d.sensordata, d.cfrc_ext):
+      arr.fill_(wp.inf)
+
+    mjw.forward(m, d)
+
+    for w in range(nworld):
+      self.assertEqual(d.nefc.numpy()[w], 0)
+      self.assertEqual(d.ne.numpy()[w], 0)
+      _assert_eq(d.sensordata.numpy()[w], mjds[w].sensordata, f"sensordata world {w}")
+      _assert_eq(d.cfrc_ext.numpy()[w], mjds[w].cfrc_ext, f"cfrc_ext world {w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.cfrc_ext.numpy()[0], d.cfrc_ext.numpy()[1]))
+
+  @parameterized.product(
+    eq_type=("connect", "weld"),
+    nworld=(1, 2),
+  )
+  def test_equality_same_slide_link(self, eq_type, nworld):
+    """Dense connect/weld on the same sliding link makes no rows and matches MuJoCo sensors."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option gravity="0 0 -10" jacobian="dense"/>
+        <worldbody>
+          <body name="slider">
+            <joint type="slide" axis="0 0 1"/>
+            <geom size=".02" mass="1"/>
+            <body name="a" pos="0 0 1">
+              <geom size=".02" mass=".1"/>
+              <site name="a"/>
+            </body>
+            <body name="b" pos="0 0 1.1">
+              <geom size=".02" mass=".1"/>
+              <site name="b" euler="0 0 10"/>
+            </body>
+          </body>
+        </worldbody>
+        <equality>
+          <{eq_type} site1="a" site2="b"/>
+        </equality>
+        <sensor>
+          <force site="a"/>
+          <torque site="a"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      xfrc = d.xfrc_applied.numpy()
+      slider_id = mjm.body("slider").id
+      xfrc[1, slider_id, 2] = 5.0
+      d.xfrc_applied.assign(xfrc)
+      mjd1.xfrc_applied[slider_id, 2] = 5.0
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+
+    for arr in (d.nefc, d.ne):
+      arr.fill_(-1)
+    d.sensordata.fill_(wp.inf)
+
+    mjw.forward(m, d)
+
+    for w in range(nworld):
+      self.assertEqual(d.nefc.numpy()[w], 0)
+      self.assertEqual(d.ne.numpy()[w], 0)
+      _assert_eq(d.sensordata.numpy()[w], mjds[w].sensordata, f"sensordata world {w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.sensordata.numpy()[0], d.sensordata.numpy()[1]))
+
+  @parameterized.product(
     cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
     nworld=(1, 2),
     overflow=(True, False),
