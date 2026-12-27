@@ -220,6 +220,32 @@ def _assert_has_issue(issues, issue_type: Type):
 class TestAnalyzer(absltest.TestCase):
   """Tests for the kernel analyzer."""
 
+  def test_source_positions(self):
+    """Only CR, LF and CRLF advance Python line numbers. Columns count UTF-8 bytes."""
+    expected = ['"xyz" invalid write: parameter is read-only']
+    for newline in ("\n", "\r\n", "\r"):
+      for prefix in ("", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+        for char in ("é", "漢", "🐍"):
+          for name in ("xyz", "other"):
+            with self.subTest(newline=newline, prefix=prefix, char=char, name=name):
+              body = f'\tmsg = "{char}"; {name}[0] = 1'
+              code = newline.join(["# " + prefix, "@wp.kernel", "def step(xyz: wp.array[int]):", body])
+              issues = ast_analyzer.analyze(code, "test.py", "")
+              self.assertEqual([str(i) for i in issues], expected if name == "xyz" else [])
+
+  def test_multiline_decorator_and_annotation(self):
+    """Multiline expressions preserve the original syntax."""
+    code = """@wp.kernel(
+    module="unique",
+)
+def step(xyz: wp.array[
+    int
+]):
+    xyz[0] = 1
+"""
+    issues = ast_analyzer.analyze(code, "test.py", "")
+    self.assertEqual([type(i) for i in issues], [ast_analyzer.InvalidWrite])
+
   def test_default_params_issue(self):
     """Test that default parameters raise an issue."""
     issues = _analyze_str(_DEFAULT_PARAMS_CODE)

@@ -337,6 +337,21 @@ def analyze(
           issues.append(DirectWpArrayForbidden(dummy_node, "", attr_name, cls_name))
   source_lines = source.splitlines()
 
+  # A single lookup needs no index. Build one only for repeated extractions.
+  first_lookup = True
+  byte_lines = None
+
+  def _segment(node: ast.expr) -> str:
+    nonlocal first_lookup, byte_lines
+    if first_lookup or type(source) is not str or node.lineno != node.end_lineno:
+      first_lookup = False
+      return ast.get_source_segment(source, node)
+
+    if byte_lines is None:
+      # AST columns count UTF-8 bytes. bytes.splitlines() recognizes only CR, LF and CRLF.
+      byte_lines = source.encode().splitlines(keepends=True)
+    return byte_lines[node.lineno - 1][node.col_offset : node.end_col_offset].decode()
+
   def _is_kernel(name: str) -> bool:
     """Check if decorator is wp.kernel."""
     return name and (name == "wp.kernel" or name.startswith("wp.kernel("))
@@ -470,7 +485,7 @@ def analyze(
     # Find wp.kernel or wp.func decorator
     decorator = None
     for d in node.decorator_list:
-      decorator = ast.get_source_segment(source, d)
+      decorator = _segment(d)
       if _is_kernel(decorator) or _is_func(decorator):
         break
     else:
@@ -559,7 +574,7 @@ def analyze(
         issues.append(MissingType(param, kernel))
         continue
 
-      param_type = ast.get_source_segment(source, param.annotation)
+      param_type = _segment(param.annotation)
       param_type = param_type.replace("types.", "")  # ignore types module prefix
       param_types[param_name] = param_type
 
@@ -654,17 +669,17 @@ def analyze(
       # simple assignments:
       if isinstance(sub_node, ast.Assign):
         for target in sub_node.targets:
-          assignee = ast.get_source_segment(source, target)
+          assignee = _segment(target)
           if assignee in param_names and assignee not in param_outs and assignee in param_reftypes:
             issues.append(InvalidWrite(target, kernel))
       # augmented assignments (+=, -=, etc)
       elif isinstance(sub_node, ast.AugAssign):
-        assignee = ast.get_source_segment(source, sub_node.target)
+        assignee = _segment(sub_node.target)
         if assignee in param_names and assignee not in param_outs and assignee in param_reftypes:
           issues.append(InvalidWrite(sub_node.target, kernel))
       # in-place operations like a[i] = value
       elif isinstance(sub_node, ast.Subscript) and isinstance(sub_node.ctx, ast.Store):
-        assignee = ast.get_source_segment(source, sub_node.value)
+        assignee = _segment(sub_node.value)
         if assignee in param_names and assignee not in param_outs and assignee in param_reftypes:
           issues.append(InvalidWrite(sub_node.value, kernel))
       # TODO: atomic_add, atomic_sub
@@ -683,7 +698,7 @@ def analyze(
         rhs = index_node.right
         if not isinstance(rhs, ast.Subscript):
           return False
-        rhs_src = ast.get_source_segment(source, rhs)
+        rhs_src = _segment(rhs)
         return rhs_src == f"{param_name}.shape[0]"
 
       # Pass 1: find precomputed safe indices
@@ -730,6 +745,8 @@ def analyze(
   for node in ast.iter_child_nodes(tree):
     if isinstance(node, ast.FunctionDef):
       _analyze_function(node, is_nested=False)
+  # Break the recursive closure's cycle so it does not retain the source index until cyclic GC.
+  del _analyze_function
 
   if check_atomic:
     for fname, atomics in top_level_atomic_funcs.items():
