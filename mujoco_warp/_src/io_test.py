@@ -2197,6 +2197,33 @@ class IOTest(parameterized.TestCase):
       for worldid, exp in enumerate(expected):
         _assert_eq(d_arr[worldid], exp, f"{arr}[{worldid}]")
 
+  @parameterized.parameters((wp.int16, -1), (wp.int64, 2**32), (wp.uint64, 2**63))
+  def test_reset_data_keyframe_key_dtype(self, dtype, invalid_key):
+    """Tests integer key array dtypes, skipping worlds whose key is out of range."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <body>
+          <geom type="sphere" size="1"/>
+          <joint type="slide"/>
+        </body>
+      </worldbody>
+      <keyframe>
+        <key name="k0" qpos="0.5"/>
+        <key name="k1" qpos="0.7"/>
+      </keyframe>
+    </mujoco>
+    """,
+      nworld=2,
+    )
+
+    d.qpos.fill_(2.0)
+    mjwarp.reset_data_keyframe(m, d, wp.array([1, invalid_key], dtype=dtype))
+
+    _assert_eq(d.qpos.numpy()[0], 0.7, "qpos[0]")
+    _assert_eq(d.qpos.numpy()[1], 2.0, "qpos[1]")
+
   def test_reset_data_keyframe_no_keyframes(self):
     """Tests reset_data_keyframe on a model without keyframes (nkey == 0)."""
     _, _, m, d = test_data.fixture(

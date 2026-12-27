@@ -5180,7 +5180,7 @@ def reset_data_keyframe(m: types.Model, d: types.Data, key: int | wp.array):
   Raises:
     ValueError: If key is an int and key<0 or key>=m.nkey.
     ValueError: If key is a wp.array but its shape is not (d.nworld,) or its
-      dtype is not int.
+      dtype is not integer.
   """
   # Resolve target keyframe index
   if isinstance(key, wp.array):
@@ -5203,13 +5203,13 @@ def reset_data_keyframe(m: types.Model, d: types.Data, key: int | wp.array):
     # Model:
     nkey: int,
     # In:
-    key_in: wp.array[int],
+    key_in: wp.array[Any],
     # Out:
     mask_out: wp.array[bool],
   ):
     worldid = wp.tid()
-    key = key_in[worldid]
-    mask_out[worldid] = key >= 0 and key < nkey
+    key = wp.int64(key_in[worldid])
+    mask_out[worldid] = key >= wp.int64(0) and key < wp.int64(nkey)
 
   reset_mask = wp.empty(d.nworld, dtype=bool)
   wp.launch(
@@ -5241,7 +5241,7 @@ def reset_data_keyframe(m: types.Model, d: types.Data, key: int | wp.array):
     key_ctrl: wp.array2d[float],
     key_plastic: wp.array2d[float],
     # In:
-    key_in: wp.array[int],
+    key_in: wp.array[Any],
     reset_in: wp.array[bool],
     # Data out:
     time_out: wp.array[float],
@@ -5258,7 +5258,7 @@ def reset_data_keyframe(m: types.Model, d: types.Data, key: int | wp.array):
     if not reset_in[worldid]:
       return
 
-    key = key_in[worldid]
+    key = int(key_in[worldid])
     time_out[worldid] = key_time[key]
     for i in range(nq):
       qpos_out[worldid, i] = key_qpos[key, i]
