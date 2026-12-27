@@ -1468,6 +1468,35 @@ class SolverTest(parameterized.TestCase):
     ctx_Mgrad = ctx.Mgrad.numpy()[0, : mjm.nv]
     _assert_eq(ctx_Mgrad, mj_Mgrad[0], name="Mgrad")
 
+  @parameterized.parameters(0.0, 200.0)
+  def test_cg_stiff_contact_from_both_sides(self, warmstart):
+    """CG must reach the same acceleration from an active or initially open contact."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option cone="pyramidal" jacobian="sparse" solver="CG" tolerance="1e-6" ls_iterations="60"/>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body pos="0 0 .049">
+            <freejoint/>
+            <geom type="box" size=".05 .05 .05" mass="1" priority="1" friction=".001"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    mjd.qvel[2] = -0.5
+    mjd.qacc_warmstart[:] = 0.0
+    mjd.qacc_warmstart[2] = warmstart
+    d.qvel.assign(mjd.qvel[None].astype(np.float32))
+    d.qacc_warmstart.assign(mjd.qacc_warmstart[None].astype(np.float32))
+    d.qacc.fill_(wp.inf)
+
+    mujoco.mj_forward(mjm, mjd)
+    mjw.forward(m, d)
+
+    np.testing.assert_allclose(d.qacc.numpy()[0, 2], mjd.qacc[2], rtol=1e-5, atol=1e-5)
+
   def test_linesearch_accepts_sub_float32_improvement(self):
     """Line search should not lose small improvements on large absolute costs."""
     _, _, m, d = test_data.fixture(

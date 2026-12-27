@@ -388,12 +388,16 @@ def _eval_pt_direct_cost_alpha_zero(jaref: float, d: float) -> float:
 
 
 @wp.func
-def _eval_pt_direct_shifted(jaref: float, jv: float, d: float, alpha: float, offset: float) -> wp.vec3:
-  """Eval quadratic constraint shifted by alpha=0, plus a constant cost offset."""
+def _eval_pt_direct_shifted(jaref: float, jv: float, d: float, alpha: float, active_at_zero: bool) -> wp.vec3:
+  """Eval a quadratic row relative to its cost at alpha=0."""
+  # An inactive row starts at zero cost. Evaluate the small residual directly
+  # when it closes, avoiding cancellation of two large quadratic costs.
+  if not active_at_zero:
+    return _eval_pt_direct(jaref, jv, d, alpha)
   jvD = jv * d
   hessian = jv * jvD
   alpha_h = alpha * hessian
-  return wp.vec3(alpha * (jvD * jaref + 0.5 * alpha_h) + offset, jvD * jaref + alpha_h, hessian)
+  return wp.vec3(alpha * (jvD * jaref + 0.5 * alpha_h), jvD * jaref + alpha_h, hessian)
 
 
 @wp.func
@@ -416,9 +420,11 @@ def _eval_pt_direct_3alphas(
 
 @wp.func
 def _eval_pt_direct_shifted_3alphas(
-  jaref: float, jv: float, d: float, lo_alpha: float, hi_alpha: float, mid_alpha: float, offset: float
+  jaref: float, jv: float, d: float, lo_alpha: float, hi_alpha: float, mid_alpha: float, active_at_zero: bool
 ) -> tuple[wp.vec3, wp.vec3, wp.vec3]:
-  """Eval shifted quadratic constraint for 3 alphas, plus a constant cost offset."""
+  """Eval a quadratic row at three points relative to its cost at alpha=0."""
+  if not active_at_zero:
+    return _eval_pt_direct_3alphas(jaref, jv, d, lo_alpha, hi_alpha, mid_alpha)
   jvD = jv * d
   grad0 = jvD * jaref
   hessian = jv * jvD
@@ -426,9 +432,9 @@ def _eval_pt_direct_shifted_3alphas(
   hi_ah = hi_alpha * hessian
   mid_ah = mid_alpha * hessian
   return (
-    wp.vec3(lo_alpha * (grad0 + 0.5 * lo_ah) + offset, grad0 + lo_ah, hessian),
-    wp.vec3(hi_alpha * (grad0 + 0.5 * hi_ah) + offset, grad0 + hi_ah, hessian),
-    wp.vec3(mid_alpha * (grad0 + 0.5 * mid_ah) + offset, grad0 + mid_ah, hessian),
+    wp.vec3(lo_alpha * (grad0 + 0.5 * lo_ah), grad0 + lo_ah, hessian),
+    wp.vec3(hi_alpha * (grad0 + 0.5 * hi_ah), grad0 + hi_ah, hessian),
+    wp.vec3(mid_alpha * (grad0 + 0.5 * mid_ah), grad0 + mid_ah, hessian),
   )
 
 
@@ -789,12 +795,10 @@ def _compute_efc_eval_pt_pyramidal(
   if efcid >= ne + nf:
     x = ctx_Jaref + alpha * ctx_jv
     quad0 = _eval_pt_direct_cost_alpha_zero(ctx_Jaref, efc_D)
-    cost0 = wp.where(ctx_Jaref < 0.0, quad0, 0.0)
-    # _eval_pt_direct_shifted returns quad(alpha) - quad(0); add back quad(0) when the
-    # constraint was inactive at alpha=0 (i.e. cost(0) = 0) so we get quad(alpha) - 0.
-    offset = quad0 - cost0
+    active_at_zero = ctx_Jaref < 0.0
+    cost0 = wp.where(active_at_zero, quad0, 0.0)
     if x < 0.0:
-      return _vec4(_eval_pt_direct_shifted(ctx_Jaref, ctx_jv, efc_D, alpha, offset), cost0)
+      return _vec4(_eval_pt_direct_shifted(ctx_Jaref, ctx_jv, efc_D, alpha, active_at_zero), cost0)
     return wp.vec4(-cost0, 0.0, 0.0, cost0)
 
   # Friction constraint - needs quad for frictionloss computation
@@ -807,7 +811,9 @@ def _compute_efc_eval_pt_pyramidal(
     )
 
   # Equality constraint
-  return _vec4(_eval_pt_direct_shifted(ctx_Jaref, ctx_jv, efc_D, alpha, 0.0), _eval_pt_direct_cost_alpha_zero(ctx_Jaref, efc_D))
+  return _vec4(
+    _eval_pt_direct_shifted(ctx_Jaref, ctx_jv, efc_D, alpha, True), _eval_pt_direct_cost_alpha_zero(ctx_Jaref, efc_D)
+  )
 
 
 @wp.func
@@ -882,11 +888,10 @@ def _compute_efc_eval_pt_elliptic(
     x = ctx_Jaref + alpha * ctx_jv
     efc_D = efc_D_in[efcid]
     quad0 = _eval_pt_direct_cost_alpha_zero(ctx_Jaref, efc_D)
-    cost0 = wp.where(ctx_Jaref < 0.0, quad0, 0.0)
-    # See _compute_efc_eval_pt_pyramidal for the offset rationale.
-    offset = quad0 - cost0
+    active_at_zero = ctx_Jaref < 0.0
+    cost0 = wp.where(active_at_zero, quad0, 0.0)
     if x < 0.0:
-      return _vec4(_eval_pt_direct_shifted(ctx_Jaref, ctx_jv, efc_D, alpha, offset), cost0)
+      return _vec4(_eval_pt_direct_shifted(ctx_Jaref, ctx_jv, efc_D, alpha, active_at_zero), cost0)
     return wp.vec4(-cost0, 0.0, 0.0, cost0)
 
   # Friction constraint - load D and frictionloss only here
@@ -901,7 +906,9 @@ def _compute_efc_eval_pt_elliptic(
 
   # Equality constraint — direct eval (no quad read)
   efc_D = efc_D_in[efcid]
-  return _vec4(_eval_pt_direct_shifted(ctx_Jaref, ctx_jv, efc_D, alpha, 0.0), _eval_pt_direct_cost_alpha_zero(ctx_Jaref, efc_D))
+  return _vec4(
+    _eval_pt_direct_shifted(ctx_Jaref, ctx_jv, efc_D, alpha, True), _eval_pt_direct_cost_alpha_zero(ctx_Jaref, efc_D)
+  )
 
 
 @wp.func
@@ -1001,10 +1008,11 @@ def _compute_efc_eval_pt_3alphas_pyramidal(
     x_hi = ctx_Jaref + hi_alpha * ctx_jv
     x_mid = ctx_Jaref + mid_alpha * ctx_jv
     quad0 = _eval_pt_direct_cost_alpha_zero(ctx_Jaref, efc_D)
-    cost0 = wp.where(ctx_Jaref < 0.0, quad0, 0.0)
-    # See _compute_efc_eval_pt_pyramidal for the offset rationale.
-    offset = quad0 - cost0
-    pt_lo, pt_hi, pt_mid = _eval_pt_direct_shifted_3alphas(ctx_Jaref, ctx_jv, efc_D, lo_alpha, hi_alpha, mid_alpha, offset)
+    active_at_zero = ctx_Jaref < 0.0
+    cost0 = wp.where(active_at_zero, quad0, 0.0)
+    pt_lo, pt_hi, pt_mid = _eval_pt_direct_shifted_3alphas(
+      ctx_Jaref, ctx_jv, efc_D, lo_alpha, hi_alpha, mid_alpha, active_at_zero
+    )
     inactive = wp.vec3(-cost0, 0.0, 0.0)
     return (
       wp.where(x_lo < 0.0, pt_lo, inactive),
@@ -1019,7 +1027,7 @@ def _compute_efc_eval_pt_3alphas_pyramidal(
     return _eval_frictionloss_shifted_3alphas(ctx_Jaref, ctx_jv, f, rf, efc_D, lo_alpha, hi_alpha, mid_alpha)
 
   # Equality constraint: always active
-  return _eval_pt_direct_shifted_3alphas(ctx_Jaref, ctx_jv, efc_D, lo_alpha, hi_alpha, mid_alpha, 0.0)
+  return _eval_pt_direct_shifted_3alphas(ctx_Jaref, ctx_jv, efc_D, lo_alpha, hi_alpha, mid_alpha, True)
 
 
 @wp.func
@@ -1069,10 +1077,11 @@ def _compute_efc_eval_pt_3alphas_elliptic(
     x_mid = ctx_Jaref + mid_alpha * ctx_jv
     efc_D = efc_D_in[efcid]
     quad0 = _eval_pt_direct_cost_alpha_zero(ctx_Jaref, efc_D)
-    cost0 = wp.where(ctx_Jaref < 0.0, quad0, 0.0)
-    # See _compute_efc_eval_pt_pyramidal for the offset rationale.
-    offset = quad0 - cost0
-    pt_lo, pt_hi, pt_mid = _eval_pt_direct_shifted_3alphas(ctx_Jaref, ctx_jv, efc_D, lo_alpha, hi_alpha, mid_alpha, offset)
+    active_at_zero = ctx_Jaref < 0.0
+    cost0 = wp.where(active_at_zero, quad0, 0.0)
+    pt_lo, pt_hi, pt_mid = _eval_pt_direct_shifted_3alphas(
+      ctx_Jaref, ctx_jv, efc_D, lo_alpha, hi_alpha, mid_alpha, active_at_zero
+    )
     inactive = wp.vec3(-cost0, 0.0, 0.0)
     return (
       wp.where(x_lo < 0.0, pt_lo, inactive),
@@ -1089,7 +1098,7 @@ def _compute_efc_eval_pt_3alphas_elliptic(
 
   # Equality constraint — direct eval (no quad read)
   efc_D = efc_D_in[efcid]
-  return _eval_pt_direct_shifted_3alphas(ctx_Jaref, ctx_jv, efc_D, lo_alpha, hi_alpha, mid_alpha, 0.0)
+  return _eval_pt_direct_shifted_3alphas(ctx_Jaref, ctx_jv, efc_D, lo_alpha, hi_alpha, mid_alpha, True)
 
 
 # kernel_analyzer: on
@@ -1262,7 +1271,10 @@ def _linesearch_tolerances(
   # smooth term is added exactly. Friction linear rows fall outside the bound,
   # which only lowers the floor toward the fixed 8-ulp base. On the Newton path
   # the row hessian is p0[2] less the smooth term, as exact as the solve.
-  q1_abs = wp.sqrt(2.0 * wp.max(rows_cost, 0.0) * wp.max(rows_hessian, 0.0)) + wp.abs(gauss_slope)
+  # A stiff contact can overflow the product in float32 even when its square
+  # root is finite, making every starting slope look like rounding noise.
+  row_bound = wp.sqrt(wp.max(rows_cost, 0.0)) * wp.sqrt(wp.max(rows_hessian, 0.0))
+  q1_abs = wp.sqrt(2.0) * row_bound + wp.abs(gauss_slope)
 
   # set acceptance tolerance to avoid exceeding gtol in f32
   gtol_accept = wp.max(gtol, _ALPHA_NOISE_EPS * q1_abs)
