@@ -3430,16 +3430,15 @@ class IOTest(parameterized.TestCase):
         <flexcomp type="grid" count="3 3 3" spacing="0.1 0.1 0.1"
                   pos="0 0 0.5" name="cube" dim="3" mass="1" radius="0.005"
                   dof="trilinear">
+          <elasticity young="1e4" poisson="0.3" elastic2d="both" thickness="0.01"/>
           <contact selfcollide="none"/>
         </flexcomp>
       </worldbody>
     </mujoco>
     """
     mjm = mujoco.MjModel.from_xml_string(xml)
-    # Modify flex_interp to be negative (simulating quad shells or unsupported order)
-    mjm.flex_interp[0] = -1
+    self.assertEqual(mjm.flex_interp[0], -1)
 
-    # Should succeed without NotImplementedError
     m = mjwarp.put_model(mjm)
     self.assertEqual(m.has_1d_flex, False)
     self.assertEqual(m.has_2d_flex, False)
