@@ -1600,6 +1600,7 @@ def _M_row(
   dof_parentid: wp.array[int],
   dof_armature: wp.array2d[float],
   actuator_trntype: wp.array[int],
+  actuator_outadr: wp.array[int],
   actuator_trnid: wp.array[wp.vec2i],
   actuator_armature: wp.array2d[float],
   actuator_gear: wp.array2d[wp.spatial_vector],
@@ -1629,6 +1630,7 @@ def _M_row(
     dof_jntid,
     dof_armature,
     actuator_trntype,
+    actuator_outadr,
     actuator_trnid,
     actuator_armature,
     actuator_gear,
@@ -1681,6 +1683,7 @@ def _M(enable_sleep: bool = False):
     dof_treeid: wp.array[int],
     dof_armature: wp.array2d[float],
     actuator_trntype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_armature: wp.array2d[float],
     actuator_gear: wp.array2d[wp.spatial_vector],
@@ -1704,6 +1707,7 @@ def _M(enable_sleep: bool = False):
       dof_parentid,
       dof_armature,
       actuator_trntype,
+      actuator_outadr,
       actuator_trnid,
       actuator_armature,
       actuator_gear,
@@ -1745,6 +1749,7 @@ def crb(m: Model, d: Data):
       m.dof_treeid,
       m.dof_armature,
       m.actuator_trntype,
+      m.actuator_outadr,
       m.actuator_trnid,
       m.actuator_armature,
       m.actuator_gear,
@@ -1783,6 +1788,7 @@ def _com_pos_crb_fused(lanes: int, nblockitem: int):
     dof_parentid: wp.array[int],
     dof_armature: wp.array2d[float],
     actuator_trntype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_armature: wp.array2d[float],
     actuator_gear: wp.array2d[wp.spatial_vector],
@@ -1858,6 +1864,7 @@ def _com_pos_crb_fused(lanes: int, nblockitem: int):
         dof_parentid,
         dof_armature,
         actuator_trntype,
+        actuator_outadr,
         actuator_trnid,
         actuator_armature,
         actuator_gear,
@@ -1911,6 +1918,7 @@ def com_pos_crb(m: Model, d: Data):
         m.dof_parentid,
         m.dof_armature,
         m.actuator_trntype,
+        m.actuator_outadr,
         m.actuator_trnid,
         m.actuator_armature,
         m.actuator_gear,
@@ -1966,6 +1974,7 @@ def _tendon_armature(nM: int, enable_sleep: bool = False, deterministic: bool = 
     ten_J_colind: wp.array[int],
     tendon_armature: wp.array2d[float],
     actuator_trntype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_armature: wp.array2d[float],
     actuator_gear: wp.array2d[wp.spatial_vector],
@@ -1980,7 +1989,15 @@ def _tendon_armature(nM: int, enable_sleep: bool = False, deterministic: bool = 
     worldid, tenid = wp.tid()
 
     armature = util_misc.tendon_armature_total(
-      tendon_actuatorid, tendon_armature, actuator_trntype, actuator_trnid, actuator_armature, actuator_gear, worldid, tenid
+      tendon_actuatorid,
+      tendon_armature,
+      actuator_trntype,
+      actuator_outadr,
+      actuator_trnid,
+      actuator_armature,
+      actuator_gear,
+      worldid,
+      tenid,
     )
     if armature == 0.0:
       return
@@ -2046,6 +2063,7 @@ def tendon_armature(m: Model, d: Data):
       m.ten_J_colind,
       m.tendon_armature,
       m.actuator_trntype,
+      m.actuator_outadr,
       m.actuator_trnid,
       m.actuator_armature,
       m.actuator_gear,
@@ -2916,6 +2934,7 @@ def _cfrc_ext_tendon_actuator(deterministic: bool = False):
   def kernel(
     # Model:
     actuator_trntype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_gear: wp.array2d[wp.spatial_vector],
     # Data in:
@@ -2927,11 +2946,12 @@ def _cfrc_ext_tendon_actuator(deterministic: bool = False):
     if actuator_trntype[actid] != TrnType.TENDON:
       return
 
-    force = actuator_force_in[worldid, actid]
+    outid = actuator_outadr[actid]
+    force = actuator_force_in[worldid, outid]
     if force == 0.0:
       return
     tenid = actuator_trnid[actid][0]
-    gear = actuator_gear[worldid % actuator_gear.shape[0], actid][0]
+    gear = actuator_gear[worldid % actuator_gear.shape[0], outid][0]
     wp.atomic_add(ten_frc_out[worldid], tenid, force * gear)
 
   return kernel
@@ -3005,6 +3025,7 @@ def _cfrc_ext_spatial_tendon(nwrap: int, enable_sleep: bool = False, capstan: bo
     wrap_prm: wp.array2d[float],
     wrap_capstan: wp.array2d[float],
     actuator_trntype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_damping: wp.array2d[float],
     actuator_dampingpoly: wp.array2d[wp.vec2],
@@ -3067,6 +3088,7 @@ def _cfrc_ext_spatial_tendon(nwrap: int, enable_sleep: bool = False, capstan: bo
       tendon_dampingpoly,
       tendon_lengthspring,
       actuator_trntype,
+      actuator_outadr,
       actuator_trnid,
       actuator_damping,
       actuator_dampingpoly,
@@ -3084,7 +3106,15 @@ def _cfrc_ext_spatial_tendon(nwrap: int, enable_sleep: bool = False, capstan: bo
 
     # ten_frc -= armature * tendon acceleration: reaction of the armature inertia
     armature = util_misc.tendon_armature_total(
-      tendon_actuatorid, tendon_armature, actuator_trntype, actuator_trnid, actuator_armature, actuator_gear, worldid, tenid
+      tendon_actuatorid,
+      tendon_armature,
+      actuator_trntype,
+      actuator_outadr,
+      actuator_trnid,
+      actuator_armature,
+      actuator_gear,
+      worldid,
+      tenid,
     )
     if armature != 0.0:
       # tendon acceleration: Jdot' * qvel + J' * qacc
@@ -3312,6 +3342,7 @@ def rne_postconstraint(
       dim=(d.nworld, m.nactuator),
       inputs=[
         m.actuator_trntype,
+        m.actuator_outadr,
         m.actuator_trnid,
         m.actuator_gear,
         d.actuator_force,
@@ -3362,6 +3393,7 @@ def rne_postconstraint(
         m.wrap_prm,
         m.wrap_capstan,
         m.actuator_trntype,
+        m.actuator_outadr,
         m.actuator_trnid,
         m.actuator_damping,
         m.actuator_dampingpoly,
@@ -3657,6 +3689,7 @@ def _tendon_bias(max_ten_J_rownnz: int, deterministic: bool = False):
     wrap_objid: wp.array[int],
     wrap_prm: wp.array2d[float],
     actuator_trntype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_armature: wp.array2d[float],
     actuator_gear: wp.array2d[wp.spatial_vector],
@@ -3674,7 +3707,15 @@ def _tendon_bias(max_ten_J_rownnz: int, deterministic: bool = False):
     worldid, tenid = wp.tid()
 
     armature = util_misc.tendon_armature_total(
-      tendon_actuatorid, tendon_armature, actuator_trntype, actuator_trnid, actuator_armature, actuator_gear, worldid, tenid
+      tendon_actuatorid,
+      tendon_armature,
+      actuator_trntype,
+      actuator_outadr,
+      actuator_trnid,
+      actuator_armature,
+      actuator_gear,
+      worldid,
+      tenid,
     )
     if armature == 0.0:
       return
@@ -3758,6 +3799,7 @@ def tendon_bias(m: Model, d: Data, qfrc: wp.array2d[float]):
       m.wrap_objid,
       m.wrap_prm,
       m.actuator_trntype,
+      m.actuator_outadr,
       m.actuator_trnid,
       m.actuator_armature,
       m.actuator_gear,
@@ -3918,6 +3960,7 @@ def _transmission(deterministic: bool = False):
     ten_J_rowadr: wp.array[int],
     ten_J_colind: wp.array[int],
     actuator_trntype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_cranklength: wp.array2d[float],
     actuator_gear: wp.array2d[wp.spatial_vector],
@@ -3941,8 +3984,9 @@ def _transmission(deterministic: bool = False):
   ):
     worldid, actid = wp.tid()
     trntype = actuator_trntype[actid]
+    outid = actuator_outadr[actid]
     actuator_gear_id = worldid % actuator_gear.shape[0]
-    gear = actuator_gear[actuator_gear_id, actid]
+    gear = actuator_gear[actuator_gear_id, outid]
     if trntype == TrnType.JOINT or trntype == TrnType.JOINTINPARENT:
       qpos = qpos_in[worldid]
       jntid = actuator_trnid[actid][0]
@@ -3950,16 +3994,16 @@ def _transmission(deterministic: bool = False):
       qadr = jnt_qposadr[jntid]
       vadr = jnt_dofadr[jntid]
       if jnt_typ == JointType.FREE:
-        moment_rownnz_out[worldid, actid] = 6
+        moment_rownnz_out[worldid, outid] = 6
         rowadr = wp.atomic_add(moment_nnz, worldid, 6)
-        moment_rowadr_out[worldid, actid] = rowadr
+        moment_rowadr_out[worldid, outid] = rowadr
         moment_colind_out[worldid, rowadr + 0] = vadr + 0
         moment_colind_out[worldid, rowadr + 1] = vadr + 1
         moment_colind_out[worldid, rowadr + 2] = vadr + 2
         moment_colind_out[worldid, rowadr + 3] = vadr + 3
         moment_colind_out[worldid, rowadr + 4] = vadr + 4
         moment_colind_out[worldid, rowadr + 5] = vadr + 5
-        actuator_length_out[worldid, actid] = 0.0
+        actuator_length_out[worldid, outid] = 0.0
         if trntype == TrnType.JOINTINPARENT:
           quat = wp.normalize(wp.quat(qpos[qadr + 3], qpos[qadr + 4], qpos[qadr + 5], qpos[qadr + 6]))
           quat_neg = math.quat_inv(quat)
@@ -3985,24 +4029,24 @@ def _transmission(deterministic: bool = False):
         if trntype == TrnType.JOINTINPARENT:
           quat_neg = math.quat_inv(q)
           gearaxis = math.rot_vec_quat(gearaxis, quat_neg)
-        actuator_length_out[worldid, actid] = wp.dot(axis_angle, gearaxis)
+        actuator_length_out[worldid, outid] = wp.dot(axis_angle, gearaxis)
 
         nnz = 3
-        moment_rownnz_out[worldid, actid] = nnz
+        moment_rownnz_out[worldid, outid] = nnz
         rowadr = wp.atomic_add(moment_nnz, worldid, nnz)
-        moment_rowadr_out[worldid, actid] = rowadr
+        moment_rowadr_out[worldid, outid] = rowadr
 
         for i in range(3):
           sparseid = rowadr + i
           moment_colind_out[worldid, sparseid] = vadr + i
           actuator_moment_out[worldid, sparseid] = gearaxis[i]
       elif jnt_typ == JointType.SLIDE or jnt_typ == JointType.HINGE:
-        actuator_length_out[worldid, actid] = qpos[qadr] * gear[0]
+        actuator_length_out[worldid, outid] = qpos[qadr] * gear[0]
 
         nnz = 1
-        moment_rownnz_out[worldid, actid] = nnz
+        moment_rownnz_out[worldid, outid] = nnz
         rowadr = wp.atomic_add(moment_nnz, worldid, nnz)
-        moment_rowadr_out[worldid, actid] = rowadr
+        moment_rowadr_out[worldid, outid] = rowadr
         moment_colind_out[worldid, rowadr] = vadr
         actuator_moment_out[worldid, rowadr] = gear[0]
       else:
@@ -4033,7 +4077,7 @@ def _transmission(deterministic: bool = False):
         sdet = wp.sqrt(det)
         length = av - sdet
 
-      actuator_length_out[worldid, actid] = length * gear0
+      actuator_length_out[worldid, outid] = length * gear0
 
       # compute derivatives of length w.r.t. vec and axis
       if ok == 1:
@@ -4065,9 +4109,9 @@ def _transmission(deterministic: bool = False):
         if da2 == da:
           da2 = dof_parentid[da2]
 
-      moment_rownnz_out[worldid, actid] = ndof
+      moment_rownnz_out[worldid, outid] = ndof
       rowadr = wp.atomic_add(moment_nnz, worldid, ndof)
-      moment_rowadr_out[worldid, actid] = rowadr
+      moment_rowadr_out[worldid, outid] = rowadr
 
       # traverse dofs
       da1 = da1_init
@@ -4121,14 +4165,14 @@ def _transmission(deterministic: bool = False):
       tenid = actuator_trnid[actid][0]
 
       gear0 = gear[0]
-      actuator_length_out[worldid, actid] = ten_length_in[worldid, tenid] * gear0
+      actuator_length_out[worldid, outid] = ten_length_in[worldid, tenid] * gear0
 
       rownnz_ten = ten_J_rownnz[tenid]
       rowadr_ten = ten_J_rowadr[tenid]
 
       rowadr_mom = wp.atomic_add(moment_nnz, worldid, rownnz_ten)
-      moment_rownnz_out[worldid, actid] = rownnz_ten
-      moment_rowadr_out[worldid, actid] = rowadr_mom
+      moment_rownnz_out[worldid, outid] = rownnz_ten
+      moment_rowadr_out[worldid, outid] = rowadr_mom
 
       for k in range(rownnz_ten):
         sparseid_ten = rowadr_ten + k
@@ -4137,12 +4181,12 @@ def _transmission(deterministic: bool = False):
         actuator_moment_out[worldid, sparseid_mom] = ten_J_in[worldid, sparseid_ten] * gear0
     elif trntype == TrnType.BODY:
       # cannot compute meaningful length, set to zero
-      actuator_length_out[worldid, actid] = 0.0
+      actuator_length_out[worldid, outid] = 0.0
 
       # initialize moment
       rowadr = wp.atomic_add(moment_nnz, worldid, nv)
-      moment_rownnz_out[worldid, actid] = nv
-      moment_rowadr_out[worldid, actid] = rowadr
+      moment_rownnz_out[worldid, outid] = nv
+      moment_rowadr_out[worldid, outid] = rowadr
       for i in range(nv):
         sparseid = rowadr + i
         moment_colind_out[worldid, sparseid] = i
@@ -4154,7 +4198,7 @@ def _transmission(deterministic: bool = False):
       siteid = trnid[0]
       refid = trnid[1]
 
-      gear = actuator_gear[actuator_gear_id, actid]
+      gear = actuator_gear[actuator_gear_id, outid]
       gear_translation = wp.spatial_top(gear)
       gear_rotational = wp.spatial_bottom(gear)
 
@@ -4177,10 +4221,10 @@ def _transmission(deterministic: bool = False):
           ndof += 1
           da = dof_parentid[da]
 
-        moment_rownnz_out[worldid, actid] = ndof
+        moment_rownnz_out[worldid, outid] = ndof
         rowadr = wp.atomic_add(moment_nnz, worldid, ndof)
-        moment_rowadr_out[worldid, actid] = rowadr
-        actuator_length_out[worldid, actid] = 0.0
+        moment_rowadr_out[worldid, outid] = rowadr
+        actuator_length_out[worldid, outid] = 0.0
 
         # traverse dofs
         da = da_init
@@ -4256,7 +4300,7 @@ def _transmission(deterministic: bool = False):
 
           wrench_rotation = ref_xmat @ gear_rotational
 
-        actuator_length_out[worldid, actid] = length
+        actuator_length_out[worldid, outid] = length
 
         # count dofs
         da1_init = int(-1)
@@ -4279,9 +4323,9 @@ def _transmission(deterministic: bool = False):
           if da2 == da:
             da2 = dof_parentid[da2]
 
-        moment_rownnz_out[worldid, actid] = ndof
+        moment_rownnz_out[worldid, outid] = ndof
         rowadr = wp.atomic_add(moment_nnz, worldid, ndof)
-        moment_rowadr_out[worldid, actid] = rowadr
+        moment_rowadr_out[worldid, outid] = rowadr
 
         # traverse dofs
         da1 = da1_init
@@ -4359,6 +4403,7 @@ def _transmission_body_moment(
     body_rootid: wp.array[int],
     dof_bodyid: wp.array[int],
     geom_bodyid: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     body_isdofancestor: wp.array2d[int],
     actuator_trntype_body_adr: wp.array[int],
@@ -4430,7 +4475,7 @@ def _transmission_body_moment(
     if dofid == 0:
       wp.atomic_add(actuator_trntype_body_ncon_out[worldid], trnbodyid, 1)
 
-    rowadr = moment_rowadr_in[worldid, actid]
+    rowadr = moment_rowadr_in[worldid, actuator_outadr[actid]]
 
     # mark contact normals in efc_force
     if contact_exclude == 0:
@@ -4506,6 +4551,7 @@ def _transmission_body_moment(
 @wp.kernel
 def _transmission_body_moment_scale(
   # Model:
+  actuator_outadr: wp.array[int],
   actuator_trntype_body_adr: wp.array[int],
   # Data in:
   moment_rowadr_in: wp.array2d[int],
@@ -4520,7 +4566,7 @@ def _transmission_body_moment_scale(
 
   if ncon > 0:
     actid = actuator_trntype_body_adr[trnbodyid]
-    rowadr = moment_rowadr_in[worldid, actid]
+    rowadr = moment_rowadr_in[worldid, actuator_outadr[actid]]
     actuator_moment_out[worldid, rowadr + dofid] /= -float(ncon)
 
 
@@ -4554,6 +4600,7 @@ def transmission(m: Model, d: Data):
       m.ten_J_rowadr,
       m.ten_J_colind,
       m.actuator_trntype,
+      m.actuator_outadr,
       m.actuator_trnid,
       m.actuator_cranklength,
       m.actuator_gear,
@@ -4590,6 +4637,7 @@ def transmission(m: Model, d: Data):
         m.body_rootid,
         m.dof_bodyid,
         m.geom_bodyid,
+        m.actuator_outadr,
         m.actuator_trnid,
         m.body_isdofancestor,
         m.actuator_trntype_body_adr,
@@ -4620,7 +4668,7 @@ def transmission(m: Model, d: Data):
     wp.launch(
       _transmission_body_moment_scale,
       dim=(d.nworld, m.nacttrnbody, m.nv),
-      inputs=[m.actuator_trntype_body_adr, d.moment_rowadr, ncon],
+      inputs=[m.actuator_outadr, m.actuator_trntype_body_adr, d.moment_rowadr, ncon],
       outputs=[d.actuator_moment],
     )
 
