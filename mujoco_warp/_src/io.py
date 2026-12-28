@@ -126,7 +126,7 @@ def _create_constraint(
         val[:, : mjd.nefc] = np.tile(efc_D_src, (nworld, 1))
       elif f.name == "aref":
         val[:, : mjd.nefc] = np.tile(efc_aref_src, (nworld, 1))
-      elif f.name in ("type", "id", "pos", "margin", "vel", "frictionloss", "force", "island"):
+      elif f.name in ("type", "id", "pos", "margin", "vel", "frictionloss", "force", "state", "island"):
         val[:, : mjd.nefc] = np.tile(getattr(mjd, "efc_" + f.name), (nworld, 1))
       efc_kwargs[f.name] = wp.array(val, dtype=f.type.dtype)
     else:
