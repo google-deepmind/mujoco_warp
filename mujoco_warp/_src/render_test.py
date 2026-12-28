@@ -757,7 +757,7 @@ class RenderTest(parameterized.TestCase):
   )
   def test_segmentation_orthographic_matches_mujoco(self, use_precomputed_rays: bool, backend: str):
     """Orthographic segmentation should match native MuJoCo, including vertical orientation."""
-    mjm, mjd, m, d = test_data.fixture(xml=self._ORTHOGRAPHIC_SCENE)
+    mjm, mjd, m, d = test_data.fixture(xml=self._ORTHOGRAPHIC_SCENE, overrides={"vis.quality.offsamples": 0})
     cam_w, cam_h = 64, 64
 
     rc = mjw.create_render_context(
