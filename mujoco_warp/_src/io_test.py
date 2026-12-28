@@ -1230,6 +1230,63 @@ class IOTest(parameterized.TestCase):
         field,
       )
 
+  def test_get_data_into_tendon_efcadr_and_contact_geoms(self):
+    """get_data_into fills tendon_efcadr and the contact's geom1 and geom2 as MuJoCo does."""
+    mjm = mujoco.MjModel.from_xml_string("""
+    <mujoco>
+      <worldbody>
+        <geom type="plane" size="5 5 .1"/>
+        <body pos="0 0 .09"><freejoint/><geom type="sphere" size=".1"/></body>
+        <body pos="1 0 1"><joint name="j0" type="slide" axis="0 0 1"/><geom size=".05"/></body>
+        <body pos="2 0 1"><joint name="j1" type="slide" axis="0 0 1"/><geom size=".05"/></body>
+        <body pos="3 0 1"><joint name="j2" type="slide" axis="0 0 1"/><geom size=".05"/></body>
+        <body pos="4 0 1"><joint name="j3" type="slide" axis="0 0 1"/><geom size=".05"/></body>
+        <body pos="5 0 1"><joint name="j4" type="slide" axis="0 0 1"/><geom size=".05"/></body>
+      </worldbody>
+      <tendon>
+        <fixed name="free"><joint joint="j0" coef="1"/></fixed>
+        <fixed name="limit" limited="true" range="-1 -.5"><joint joint="j1" coef="1"/></fixed>
+        <fixed name="friction" frictionloss=".1"><joint joint="j2" coef="1"/></fixed>
+        <fixed name="eq1"><joint joint="j3" coef="1"/></fixed>
+        <fixed name="eq2"><joint joint="j4" coef="1"/></fixed>
+      </tendon>
+      <equality>
+        <tendon tendon1="eq1" tendon2="eq2"/>
+      </equality>
+    </mujoco>
+    """)
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    # the free tendon has no row, and the others don't all start at row 0
+    self.assertEqual(mjd.tendon_efcadr[0], -1)
+    self.assertGreater(len(set(mjd.tendon_efcadr.tolist())), 2)
+    self.assertEqual(mjd.ncon, 1)
+
+    m = mjwarp.put_model(mjm)
+    d = mjwarp.put_data(mjm, mjd)
+    mjwarp.forward(m, d)
+
+    result = mujoco.MjData(mjm)
+    mjwarp.get_data_into(result, mjm, d)
+
+    np.testing.assert_array_equal(result.efc_type, mjd.efc_type)
+    np.testing.assert_array_equal(result.tendon_efcadr, mjd.tendon_efcadr)
+    np.testing.assert_array_equal(result.contact.geom1, mjd.contact.geom1)
+    np.testing.assert_array_equal(result.contact.geom2, mjd.contact.geom2)
+
+  def test_get_data_into_tendon_efcadr_capstan(self):
+    """The capstan friction rows of a tendon count for its tendon_efcadr."""
+    mjm, mjd, m, d = test_data.fixture("tendon/capstan.xml")
+    mujoco.mj_forward(mjm, mjd)
+    self.assertTrue((mjd.tendon_efcadr >= 0).any())
+    mjwarp.forward(m, d)
+
+    result = mujoco.MjData(mjm)
+    mjwarp.get_data_into(result, mjm, d)
+
+    np.testing.assert_array_equal(result.efc_type, mjd.efc_type)
+    np.testing.assert_array_equal(result.tendon_efcadr, mjd.tendon_efcadr)
+
   def test_get_data_into_realloc_island(self):
     """Verifies initial copy, arena reallocation after reset, and dynamic expansion of islands."""
     mjm, mjd, m, d = test_data.fixture(

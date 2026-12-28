@@ -4546,6 +4546,8 @@ def get_data_into(
   result.contact.surfacevel[:ncon] = d.contact.surfacevel.numpy()[ncon_filter]
   result.contact.dim[:ncon] = d.contact.dim.numpy()[ncon_filter]
   result.contact.geom[:ncon] = d.contact.geom.numpy()[ncon_filter]
+  result.contact.geom1[:ncon] = result.contact.geom[:ncon, 0]
+  result.contact.geom2[:ncon] = result.contact.geom[:ncon, 1]
   is_speculative = (contact_type[ncon_filter] & types.ContactType.SPECULATIVE) != 0
   is_gap = (
     ~is_speculative
@@ -4604,6 +4606,26 @@ def get_data_into(
   result.efc_frictionloss[:] = d.efc.frictionloss.numpy()[world_id, efc_idx]
   result.efc_state[:] = d.efc.state.numpy()[world_id, efc_idx]
   result.efc_force[:] = d.efc.force.numpy()[world_id, efc_idx]
+
+  # first efc row of each tendon: its equality, friction, capstan friction or limit; -1: none
+  if mjm.ntendon > 0:
+    result.tendon_efcadr[:] = -1
+    tendon_types = (
+      mujoco.mjtConstraint.mjCNSTR_EQUALITY,
+      mujoco.mjtConstraint.mjCNSTR_FRICTION_TENDON,
+      mujoco.mjtConstraint.mjCNSTR_FRICTION_CAPSTAN,
+      mujoco.mjtConstraint.mjCNSTR_LIMIT_TENDON,
+    )
+    for row in np.flatnonzero(np.isin(result.efc_type, tendon_types))[::-1]:
+      efc_id = result.efc_id[row]
+      if result.efc_type[row] == mujoco.mjtConstraint.mjCNSTR_FRICTION_CAPSTAN:
+        result.tendon_efcadr[mjm.cap_tendonid[efc_id]] = row
+      elif result.efc_type[row] != mujoco.mjtConstraint.mjCNSTR_EQUALITY:
+        result.tendon_efcadr[efc_id] = row
+      elif mjm.eq_type[efc_id] == mujoco.mjtEq.mjEQ_TENDON:
+        result.tendon_efcadr[mjm.eq_obj1id[efc_id]] = row
+        if mjm.eq_obj2id[efc_id] >= 0:
+          result.tendon_efcadr[mjm.eq_obj2id[efc_id]] = row
 
   # rne_postconstraint
   result.cacc[:] = d.cacc.numpy()[world_id]
