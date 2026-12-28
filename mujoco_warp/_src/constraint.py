@@ -2871,6 +2871,7 @@ def _capstan_tref(enable_sleep: bool = False, disable_actuator: bool = False):
     tendon_dampingpoly: wp.array2d[wp.vec2],
     tendon_lengthspring: wp.array2d[wp.vec2],
     actuator_trntype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_damping: wp.array2d[float],
     actuator_dampingpoly: wp.array2d[wp.vec2],
@@ -2913,8 +2914,8 @@ def _capstan_tref(enable_sleep: bool = False, disable_actuator: bool = False):
           if wp.static(disable_actuator):
             if util_misc.actuator_disabled(opt_disableactuator, actuator_group[actid]):
               continue
-          gear = actuator_gear[worldid % actuator_gear.shape[0], actid][0]
-          frc += actuator_force_in[worldid, actid] * gear
+          gear = actuator_gear[worldid % actuator_gear.shape[0], actuator_outadr[actid]][0]
+          frc += actuator_force_in[worldid, actuator_outadr[actid]] * gear
 
     # smooth spring and damper (direct -T for cables avoids -S + (S - T) cancellation)
     frc = util_misc.tendon_spring_damper(
@@ -2926,6 +2927,7 @@ def _capstan_tref(enable_sleep: bool = False, disable_actuator: bool = False):
       tendon_dampingpoly,
       tendon_lengthspring,
       actuator_trntype,
+      actuator_outadr,
       actuator_trnid,
       actuator_damping,
       actuator_dampingpoly,
@@ -8163,6 +8165,7 @@ def capstan_tref_refresh(m: types.Model, d: types.Data):
       m.tendon_dampingpoly,
       m.tendon_lengthspring,
       m.actuator_trntype,
+      m.actuator_outadr,
       m.actuator_trnid,
       m.actuator_damping,
       m.actuator_dampingpoly,

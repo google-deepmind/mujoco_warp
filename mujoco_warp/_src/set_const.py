@@ -680,9 +680,9 @@ def _compute_actuator_acc0(
   Minv_in: wp.array2d[float],
   actuator_acc0_out: wp.array2d[float],
 ):
-  worldid, actid = wp.tid()
-  rownnz = moment_rownnz_in[worldid, actid]
-  rowadr = moment_rowadr_in[worldid, actid]
+  worldid, outid = wp.tid()
+  rownnz = moment_rownnz_in[worldid, outid]
+  rowadr = moment_rowadr_in[worldid, outid]
 
   # inv(M) * moment is nonzero only on the trees of the moment's dofs
   dofid_lo = nv
@@ -703,12 +703,13 @@ def _compute_actuator_acc0(
       minv = _minv_entry(dof_treeid, tree_dofadr, tree_dofnum, Minv_block_adr, Minv_in, worldid, i, dofid)
       value += minv * actuator_moment_in[worldid, sparseid]
     norm_sq += value * value
-  actuator_acc0_out[worldid, actid] = wp.sqrt(norm_sq)
+  actuator_acc0_out[worldid, outid] = wp.sqrt(norm_sq)
 
 
 @wp.kernel
 def _set_length_range(
   actuator_trntype: wp.array[int],
+  actuator_outadr: wp.array[int],
   actuator_trnid: wp.array[wp.vec2i],
   actuator_gear: wp.array2d[wp.spatial_vector],
   jnt_limited: wp.array[int],
@@ -739,13 +740,13 @@ def _set_length_range(
     # no limit to copy: keep the existing range (for example, the compiled range of a muscle)
     return
 
-  gear0 = actuator_gear[worldid % actuator_gear.shape[0], actid][0]
+  gear0 = actuator_gear[worldid % actuator_gear.shape[0], actuator_outadr[actid]][0]
   if gear0 > 0.0:
     lr = wp.vec2(rng[0] * gear0, rng[1] * gear0)
   else:
     lr = wp.vec2(rng[1] * gear0, rng[0] * gear0)
 
-  actuator_lengthrange_out[worldid, actid] = lr
+  actuator_lengthrange_out[worldid, actuator_outadr[actid]] = lr
 
 
 @wp.kernel
@@ -954,7 +955,7 @@ def _set_inertia0(m: types.Model, d: types.Data):
   # actuator_acc0[i] = ||inv(M) * actuator_moment[i]|| - acceleration from unit actuator force
   wp.launch(
     _compute_actuator_acc0,
-    dim=(m.actuator_acc0.shape[0], m.nactuator),
+    dim=(m.actuator_acc0.shape[0], m.nout),
     inputs=[
       m.nv,
       m.dof_treeid,
@@ -1150,6 +1151,7 @@ def set_length_range(m: types.Model, d: types.Data, index: int = -1):
     dim=(m.actuator_lengthrange.shape[0], 1 if index >= 0 else m.nactuator),
     inputs=[
       m.actuator_trntype,
+      m.actuator_outadr,
       m.actuator_trnid,
       m.actuator_gear,
       m.jnt_limited,

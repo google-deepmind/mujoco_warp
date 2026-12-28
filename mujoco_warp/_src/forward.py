@@ -340,6 +340,7 @@ def _next_activation(disable_actuator: bool = False):
     actuator_dyntype: wp.array[int],
     actuator_gaintype: wp.array[int],
     actuator_biastype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_actadr: wp.array[int],
     actuator_actnum: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
@@ -368,6 +369,7 @@ def _next_activation(disable_actuator: bool = False):
     actuator_gainprm_id = worldid % actuator_gainprm.shape[0]
     actuator_biasprm_id = worldid % actuator_biasprm.shape[0]
 
+    outid = actuator_outadr[uid]
     actadr = actuator_actadr[uid]
     actnum = actuator_actnum[uid]
     dyntype = actuator_dyntype[uid]
@@ -405,7 +407,7 @@ def _next_activation(disable_actuator: bool = False):
           F_S = biasprm[4]
           v_S = biasprm[5]
           sigma0 = dynprm[5]
-          velocity = actuator_velocity_in[worldid, uid]
+          velocity = actuator_velocity_in[worldid, outid]
           g = util_misc.lugre_stribeck(velocity, F_C, F_S, v_S)
 
           a = -sigma0 * wp.abs(velocity) / wp.max(MJ_MINVAL, g)
@@ -443,7 +445,7 @@ def _next_activation(disable_actuator: bool = False):
           biasprm = actuator_biasprm[actuator_biasprm_id, uid]
           trntype = actuator_trntype[uid]
           trnid = actuator_trnid[uid]
-          gear = actuator_gear[worldid % actuator_gear.shape[0], uid]
+          gear = actuator_gear[worldid % actuator_gear.shape[0], outid]
           period = _wrap_period(
             jnt_type,
             trntype,
@@ -456,7 +458,7 @@ def _next_activation(disable_actuator: bool = False):
             gear,
           )
           if period > 0.0:
-            length = actuator_length_in[worldid, uid]
+            length = actuator_length_in[worldid, outid]
             err = act - length
             act -= period * wp.round(err / period)
 
@@ -2229,6 +2231,7 @@ def advance(
         m.actuator_dyntype,
         m.actuator_gaintype,
         m.actuator_biastype,
+        m.actuator_outadr,
         m.actuator_actadr,
         m.actuator_actnum,
         m.actuator_trnid,
@@ -2655,6 +2658,7 @@ def _euler_damp_qfrc(enable_sleep: bool = False):
     dof_damping: wp.array2d[float],
     dof_dampingpoly: wp.array2d[wp.vec2],
     actuator_trntype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_damping: wp.array2d[float],
     actuator_dampingpoly: wp.array2d[wp.vec2],
@@ -2678,6 +2682,7 @@ def _euler_damp_qfrc(enable_sleep: bool = False):
       dof_damping,
       dof_dampingpoly,
       actuator_trntype,
+      actuator_outadr,
       actuator_trnid,
       actuator_damping,
       actuator_dampingpoly,
@@ -2704,6 +2709,7 @@ def _has_euler_damping(
   dof_damping: wp.array2d[float],
   dof_dampingpoly: wp.array2d[wp.vec2],
   actuator_trntype: wp.array[int],
+  actuator_outadr: wp.array[int],
   actuator_trnid: wp.array[wp.vec2i],
   actuator_damping: wp.array2d[float],
   actuator_dampingpoly: wp.array2d[wp.vec2],
@@ -2718,6 +2724,7 @@ def _has_euler_damping(
     dof_damping,
     dof_dampingpoly,
     actuator_trntype,
+    actuator_outadr,
     actuator_trnid,
     actuator_damping,
     actuator_dampingpoly,
@@ -2756,6 +2763,7 @@ def euler(m: Model, d: Data):
           m.dof_damping,
           m.dof_dampingpoly,
           m.actuator_trntype,
+          m.actuator_outadr,
           m.actuator_trnid,
           m.actuator_damping,
           m.actuator_dampingpoly,
@@ -2787,6 +2795,7 @@ def euler(m: Model, d: Data):
           m.dof_damping,
           m.dof_dampingpoly,
           m.actuator_trntype,
+          m.actuator_outadr,
           m.actuator_trnid,
           m.actuator_damping,
           m.actuator_dampingpoly,
@@ -2876,6 +2885,7 @@ def _rk_perturb_state(
         m.actuator_dyntype,
         m.actuator_gaintype,
         m.actuator_biastype,
+        m.actuator_outadr,
         m.actuator_actadr,
         m.actuator_actnum,
         m.actuator_trnid,
@@ -3582,6 +3592,8 @@ def _discrete_free_gyro_kernel(
     ten_J_rownnz: wp.array[int],
     ten_J_rowadr: wp.array[int],
     ten_J_colind: wp.array[int],
+    actuator_outadr: wp.array[int],
+    actuator_outnum: wp.array[int],
     M_rownnz: wp.array[int],
     M_rowadr: wp.array[int],
     M_colind: wp.array[int],
@@ -3670,11 +3682,13 @@ def _discrete_free_gyro_kernel(
             coupled = 1
     for a in range(tid, nactuator, nthread):
       if efm_as_in[worldid, a] != 0.0:
-        radr = moment_rowadr_in[worldid, a]
-        for j in range(moment_rownnz_in[worldid, a]):
-          c = moment_colind_in[worldid, radr + j]
-          if c >= dof_adr and c < dof_adr + 6:
-            coupled = 1
+        outadr = actuator_outadr[a]
+        for outid in range(outadr, outadr + actuator_outnum[a]):
+          radr = moment_rowadr_in[worldid, outid]
+          for j in range(moment_rownnz_in[worldid, outid]):
+            c = moment_colind_in[worldid, radr + j]
+            if c >= dof_adr and c < dof_adr + 6:
+              coupled = 1
     if wp.tile_max(wp.tile(coupled))[0] != 0 or tid != 0:
       return
 
@@ -3786,6 +3800,8 @@ def launch_discrete_free_gyro(
       m.ten_J_rownnz,
       m.ten_J_rowadr,
       m.ten_J_colind,
+      m.actuator_outadr,
+      m.actuator_outnum,
       m.M_rownnz,
       m.M_rowadr,
       m.M_colind,
@@ -4041,10 +4057,10 @@ def _actuator_velocity(
   # Data out:
   actuator_velocity_out: wp.array2d[float],
 ):
-  worldid, actid = wp.tid()
+  worldid, outid = wp.tid()
 
-  rownnz = moment_rownnz_in[worldid, actid]
-  rowadr = moment_rowadr_in[worldid, actid]
+  rownnz = moment_rownnz_in[worldid, outid]
+  rowadr = moment_rowadr_in[worldid, outid]
 
   vel = float(0.0)
   for i in range(rownnz):
@@ -4052,7 +4068,7 @@ def _actuator_velocity(
     colind = moment_colind_in[worldid, sparseid]
     vel += actuator_moment_in[worldid, sparseid] * qvel_in[worldid, colind]
 
-  actuator_velocity_out[worldid, actid] = vel
+  actuator_velocity_out[worldid, outid] = vel
 
 
 @wp.kernel
@@ -4099,7 +4115,7 @@ def fwd_velocity(
   else:
     wp.launch(
       _actuator_velocity,
-      dim=(d.nworld, m.nactuator),
+      dim=(d.nworld, m.nout),
       inputs=[d.qvel, d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment],
       outputs=[d.actuator_velocity],
     )
@@ -4152,6 +4168,7 @@ def _actuator_force(disable_actuator: bool = False):
     actuator_ctrladr: wp.array[int],
     actuator_ctrlnum: wp.array[int],
     actuator_ctrlspec: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_actadr: wp.array[int],
     actuator_actnum: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
@@ -4182,6 +4199,7 @@ def _actuator_force(disable_actuator: bool = False):
   ):
     worldid, uid = wp.tid()
 
+    outid = actuator_outadr[uid]
     uadr = actuator_ctrladr[uid]
     ctrlnum = actuator_ctrlnum[uid]
     ctrl = 0.0
@@ -4197,7 +4215,7 @@ def _actuator_force(disable_actuator: bool = False):
     trnid = actuator_trnid[uid]
     gainprm = actuator_gainprm[worldid % actuator_gainprm.shape[0], uid]
     biasprm = actuator_biasprm[worldid % actuator_biasprm.shape[0], uid]
-    gear = actuator_gear[worldid % actuator_gear.shape[0], uid]
+    gear = actuator_gear[worldid % actuator_gear.shape[0], outid]
     period = _wrap_period(
       jnt_type,
       trntype,
@@ -4250,7 +4268,7 @@ def _actuator_force(disable_actuator: bool = False):
         if slots[1] >= 0:
           x_I = act_in[worldid, adr]
           Imax = dynprm[8]
-          act_dot = u_first - actuator_length_in[worldid, uid]
+          act_dot = u_first - actuator_length_in[worldid, outid]
 
           if Imax > 0.0:
             if x_I >= Imax:
@@ -4272,8 +4290,8 @@ def _actuator_force(disable_actuator: bool = False):
             uadr,
             actuator_ctrlspec[uid],
             u_first,
-            actuator_length_in[worldid, uid],
-            actuator_velocity_in[worldid, uid],
+            actuator_length_in[worldid, outid],
+            actuator_velocity_in[worldid, outid],
             x_I,
             gainprm,
             dsbl_clampctrl,
@@ -4293,7 +4311,7 @@ def _actuator_force(disable_actuator: bool = False):
           T = act_in[worldid, adr]
           R_eff = R * (1.0 + alpha * (T + Ta - T0))
 
-          current = (V - K * actuator_velocity_in[worldid, uid]) / R_eff
+          current = (V - K * actuator_velocity_in[worldid, outid]) / R_eff
           if slots[4] >= 0:
             current = act_in[worldid, act_last]
 
@@ -4310,16 +4328,16 @@ def _actuator_force(disable_actuator: bool = False):
           F_S = biasprm[4]
           v_S = biasprm[5]
           z = act_in[worldid, adr]
-          g = util_misc.lugre_stribeck(actuator_velocity_in[worldid, uid], F_C, F_S, v_S)
-          a = -sigma0 * wp.abs(actuator_velocity_in[worldid, uid]) / wp.max(MJ_MINVAL, g)
-          act_dot = a * z + actuator_velocity_in[worldid, uid]
+          g = util_misc.lugre_stribeck(actuator_velocity_in[worldid, outid], F_C, F_S, v_S)
+          a = -sigma0 * wp.abs(actuator_velocity_in[worldid, outid]) / wp.max(MJ_MINVAL, g)
+          act_dot = a * z + actuator_velocity_in[worldid, outid]
           act_dot_out[worldid, adr] = act_dot
           adr += 1
 
         # current
         if slots[4] >= 0:
           dimax = dynprm[1]
-          act_dot = (V / R - K / R * actuator_velocity_in[worldid, uid] - act_in[worldid, act_last]) / te
+          act_dot = (V / R - K / R * actuator_velocity_in[worldid, outid] - act_in[worldid, act_last]) / te
           if dimax > 0.0:
             act_dot = wp.clamp(act_dot, -dimax, dimax)
           act_dot_out[worldid, act_last] = act_dot
@@ -4349,7 +4367,7 @@ def _actuator_force(disable_actuator: bool = False):
 
         # integral of position error (kept in act_last even if slewmax == 0 in batch)
         if gainprm[0] > 0.0 and (actnum == 2 or dynprm[1] <= 0.0):
-          err = u_first - actuator_length_in[worldid, uid]
+          err = u_first - actuator_length_in[worldid, outid]
           if period > 0.0:
             err -= period * wp.round(err / period)
           imax = dynprm[0]
@@ -4386,7 +4404,7 @@ def _actuator_force(disable_actuator: bool = False):
             F_C = biasprm[3]
             F_S = biasprm[4]
             v_S = biasprm[5]
-            velocity = actuator_velocity_in[worldid, uid]
+            velocity = actuator_velocity_in[worldid, outid]
             g = util_misc.lugre_stribeck(velocity, F_C, F_S, v_S)
             a = -sigma0 * wp.abs(velocity) / wp.max(MJ_MINVAL, g)
             h = opt_timestep[worldid % opt_timestep.shape[0]]
@@ -4418,11 +4436,11 @@ def _actuator_force(disable_actuator: bool = False):
 
     if wp.static(disable_actuator):
       if util_misc.actuator_disabled(opt_disableactuator, actuator_group[uid]):
-        actuator_force_out[worldid, uid] = 0.0
+        actuator_force_out[worldid, outid] = 0.0
         return
 
-    length = actuator_length_in[worldid, uid]
-    velocity = actuator_velocity_in[worldid, uid]
+    length = actuator_length_in[worldid, outid]
+    velocity = actuator_velocity_in[worldid, outid]
 
     # gain
     dynprm = actuator_dynprm[worldid % actuator_dynprm.shape[0], uid]
@@ -4433,8 +4451,8 @@ def _actuator_force(disable_actuator: bool = False):
     elif gaintype == GainType.AFFINE:
       gain = gainprm[0] + gainprm[1] * length + gainprm[2] * velocity
     elif gaintype == GainType.MUSCLE:
-      acc0 = actuator_acc0[worldid % actuator_acc0.shape[0], uid]
-      lengthrange = actuator_lengthrange[worldid % actuator_lengthrange.shape[0], uid]
+      acc0 = actuator_acc0[worldid % actuator_acc0.shape[0], outid]
+      lengthrange = actuator_lengthrange[worldid % actuator_lengthrange.shape[0], outid]
       gain = util_misc.muscle_gain(length, velocity, lengthrange, acc0, gainprm)
     elif gaintype == GainType.DCMOTOR:
       K = gainprm[1]
@@ -4475,8 +4493,8 @@ def _actuator_force(disable_actuator: bool = False):
     if biastype == BiasType.AFFINE:
       bias = biasprm[0] + biasprm[1] * length + biasprm[2] * velocity
     elif biastype == BiasType.MUSCLE:
-      acc0 = actuator_acc0[worldid % actuator_acc0.shape[0], uid]
-      lengthrange = actuator_lengthrange[worldid % actuator_lengthrange.shape[0], uid]
+      acc0 = actuator_acc0[worldid % actuator_acc0.shape[0], outid]
+      lengthrange = actuator_lengthrange[worldid % actuator_lengthrange.shape[0], outid]
       bias = util_misc.muscle_bias(length, lengthrange, acc0, biasprm)
     elif biastype == BiasType.DCMOTOR:
       if dynprm[0] <= 0.0:
@@ -4532,7 +4550,7 @@ def _actuator_force(disable_actuator: bool = False):
           z_dot = act_dot_out[worldid, adr]
           force -= sigma0 * z + sigma1 * z_dot
 
-    actuator_force_out[worldid, uid] = force
+    actuator_force_out[worldid, outid] = force
 
   return kernel
 
@@ -4547,6 +4565,7 @@ def _tendon_actuator_force(deterministic: bool = False):
   def kernel(
     # Model:
     actuator_trntype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     # Data in:
     actuator_force_in: wp.array2d[float],
@@ -4556,9 +4575,10 @@ def _tendon_actuator_force(deterministic: bool = False):
     worldid, actid = wp.tid()
 
     if actuator_trntype[actid] == TrnType.TENDON:
+      outid = actuator_outadr[actid]
       tenid = actuator_trnid[actid][0]
       # TODO(team): only compute for tendons with force limits?
-      wp.atomic_add(ten_actfrc_out[worldid], tenid, actuator_force_in[worldid, actid])
+      wp.atomic_add(ten_actfrc_out[worldid], tenid, actuator_force_in[worldid, outid])
 
   return kernel
 
@@ -4573,6 +4593,7 @@ def _tendon_actuator_force_clamp(disable_actuator: bool = False):
     tendon_actfrcrange: wp.array2d[wp.vec2],
     actuator_trntype: wp.array[int],
     actuator_biastype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_actadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_dynprm: wp.array2d[vec10],
@@ -4600,6 +4621,7 @@ def _tendon_actuator_force_clamp(disable_actuator: bool = False):
       if util_misc.actuator_disabled(opt_disableactuator, actuator_group[actid]):
         return
 
+    outid = actuator_outadr[actid]
     tenid = actuator_trnid[actid][0]
     ten_limited = tendon_actfrclimited[tenid]
     frc_limited = actuator_forcelimited[actid]
@@ -4607,7 +4629,7 @@ def _tendon_actuator_force_clamp(disable_actuator: bool = False):
     if not ten_limited and not frc_limited and not is_dcmotor:
       return
 
-    force = actuator_force_in[worldid, actid]
+    force = actuator_force_in[worldid, outid]
     if ten_limited:
       ten_actfrc = ten_actfrc_in[worldid, tenid]
       if ten_actfrc != 0.0:
@@ -4628,13 +4650,13 @@ def _tendon_actuator_force_clamp(disable_actuator: bool = False):
         act_dot_in,
         worldid,
         actuator_actadr[actid],
-        actuator_length_in[worldid, actid],
+        actuator_length_in[worldid, outid],
         actuator_dynprm[worldid % actuator_dynprm.shape[0], actid],
         actuator_gainprm[worldid % actuator_gainprm.shape[0], actid],
         actuator_biasprm[worldid % actuator_biasprm.shape[0], actid],
       )
 
-    actuator_force_out[worldid, actid] = force
+    actuator_force_out[worldid, outid] = force
 
   return kernel
 
@@ -4657,11 +4679,11 @@ def _qfrc_actuator(nv: int, deterministic: bool = False):
     # Data out:
     qfrc_actuator_out: wp.array2d[float],
   ):
-    worldid, actid = wp.tid()
+    worldid, outid = wp.tid()
 
-    rownnz = moment_rownnz_in[worldid, actid]
-    rowadr = moment_rowadr_in[worldid, actid]
-    act_force = actuator_force_in[worldid, actid]
+    rownnz = moment_rownnz_in[worldid, outid]
+    rowadr = moment_rowadr_in[worldid, outid]
+    act_force = actuator_force_in[worldid, outid]
 
     for i in range(rownnz):
       sparseid = rowadr + i
@@ -4739,6 +4761,7 @@ def fwd_actuation(m: Model, d: Data):
         m.actuator_ctrladr,
         m.actuator_ctrlnum,
         m.actuator_ctrlspec,
+        m.actuator_outadr,
         m.actuator_actadr,
         m.actuator_actnum,
         m.actuator_trnid,
@@ -4779,7 +4802,7 @@ def fwd_actuation(m: Model, d: Data):
       wp.launch(
         _tendon_actuator_force(det_atomics),
         dim=(d.nworld, m.nactuator),
-        inputs=[m.actuator_trntype, m.actuator_trnid, d.actuator_force],
+        inputs=[m.actuator_trntype, m.actuator_outadr, m.actuator_trnid, d.actuator_force],
         outputs=[ten_actfrc],
       )
 
@@ -4792,6 +4815,7 @@ def fwd_actuation(m: Model, d: Data):
           m.tendon_actfrcrange,
           m.actuator_trntype,
           m.actuator_biastype,
+          m.actuator_outadr,
           m.actuator_actadr,
           m.actuator_trnid,
           m.actuator_dynprm,
@@ -4813,7 +4837,7 @@ def fwd_actuation(m: Model, d: Data):
     d.qfrc_actuator.zero_()
     wp.launch(
       _qfrc_actuator(m.nv if det_atomics else 0, det_atomics),
-      dim=(d.nworld, m.nactuator),
+      dim=(d.nworld, m.nout),
       inputs=[
         d.moment_rownnz,
         d.moment_rowadr,

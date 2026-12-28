@@ -527,6 +527,7 @@ def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, .
 
   if (
     m.nu != m.nactuator
+    or m.nout != m.nactuator
     or np.any(m.actuator_ctrlnum.numpy() != 1)
     or not np.array_equal(m.actuator_ctrladr.numpy(), np.arange(m.nactuator))
   ):
@@ -624,6 +625,7 @@ def step_backward(m: Model, d: Data, d_out: Data | None = None):
             m.dof_damping,
             m.dof_dampingpoly,
             m.actuator_trntype,
+            m.actuator_outadr,
             m.actuator_trnid,
             m.actuator_damping,
             m.actuator_dampingpoly,

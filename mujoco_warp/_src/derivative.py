@@ -95,6 +95,7 @@ def _tendon_actfrc_clamped(
   tendon_actfrcrange: wp.array2d[wp.vec2],
   actuator_trntype: wp.array[int],
   actuator_biastype: wp.array[int],
+  actuator_outadr: wp.array[int],
   actuator_actadr: wp.array[int],
   actuator_trnid: wp.array[wp.vec2i],
   actuator_dynprm: wp.array2d[vec10],
@@ -114,19 +115,19 @@ def _tendon_actfrc_clamped(
     tenid = actuator_trnid[actid][0]
     if tendon_actfrclimited[tenid]:
       ten_force = float(0.0)
-      for j in range(actuator_force_in.shape[1]):
+      for j in range(actuator_trntype.shape[0]):
         if actuator_trntype[j] == TrnType.TENDON and actuator_trnid[j][0] == tenid:
           if opt_disableactuator != 0:
             if util_misc.actuator_disabled(opt_disableactuator, actuator_group[j]):
               continue
-          f = actuator_force_in[worldid, j]
+          f = actuator_force_in[worldid, actuator_outadr[j]]
           if actuator_biastype[j] == BiasType.DCMOTOR:
             f -= util_misc.dcmotor_mech_force(
               act_in,
               act_dot_in,
               worldid,
               actuator_actadr[j],
-              actuator_length_in[worldid, j],
+              actuator_length_in[worldid, actuator_outadr[j]],
               actuator_dynprm[worldid % actuator_dynprm.shape[0], j],
               actuator_gainprm[worldid % actuator_gainprm.shape[0], j],
               actuator_biasprm[worldid % actuator_biasprm.shape[0], j],
@@ -154,6 +155,7 @@ def _dcmotor_saturation(
   actuator_ctrladr: wp.array[int],
   actuator_ctrlnum: wp.array[int],
   actuator_ctrlspec: wp.array[int],
+  actuator_outadr: wp.array[int],
   actuator_actadr: wp.array[int],
   actuator_actnum: wp.array[int],
   actuator_trnid: wp.array[wp.vec2i],
@@ -187,7 +189,7 @@ def _dcmotor_saturation(
   K = gainprm[1]
   te = dynprm[0]
   actadr = actuator_actadr[actid]
-  velocity = actuator_velocity_in[worldid, actid]
+  velocity = actuator_velocity_in[worldid, actuator_outadr[actid]]
   slots = util_misc.dcmotor_slots(dynprm, gainprm)
   flags = int(0)
 
@@ -227,7 +229,7 @@ def _dcmotor_saturation(
         u_first,
         opt_disableflags & DisableBit.CLAMPCTRL,
       )
-      length = actuator_length_in[worldid, actid]
+      length = actuator_length_in[worldid, actuator_outadr[actid]]
       torque = gainprm[4] * (u4[0] - length) + gainprm[6] * (u4[1] - velocity) + gainprm[5] * x_I + u4[2]
       V = gainprm[0] / K * torque + K * velocity
       Vmax = gainprm[7]
@@ -267,6 +269,7 @@ def _dcmotor_saturation(
     tendon_actfrcrange,
     actuator_trntype,
     actuator_biastype,
+    actuator_outadr,
     actuator_actadr,
     actuator_trnid,
     actuator_dynprm,
@@ -411,6 +414,7 @@ def _qderiv_actuator_passive_vel(disable_actuator: bool = False):
     actuator_ctrladr: wp.array[int],
     actuator_ctrlnum: wp.array[int],
     actuator_ctrlspec: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_actadr: wp.array[int],
     actuator_actnum: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
@@ -470,6 +474,7 @@ def _qderiv_actuator_passive_vel(disable_actuator: bool = False):
         actuator_ctrladr,
         actuator_ctrlnum,
         actuator_ctrlspec,
+        actuator_outadr,
         actuator_actadr,
         actuator_actnum,
         actuator_trnid,
@@ -499,10 +504,10 @@ def _qderiv_actuator_passive_vel(disable_actuator: bool = False):
       gain = actuator_gainprm[actuator_gainprm_id, actid][2]
     elif gaintype == GainType.MUSCLE:
       gain = util_misc.muscle_gain_vel_deriv(
-        actuator_length_in[worldid, actid],
-        actuator_velocity_in[worldid, actid],
-        actuator_lengthrange[worldid % actuator_lengthrange.shape[0], actid],
-        actuator_acc0[worldid % actuator_acc0.shape[0], actid],
+        actuator_length_in[worldid, actuator_outadr[actid]],
+        actuator_velocity_in[worldid, actuator_outadr[actid]],
+        actuator_lengthrange[worldid % actuator_lengthrange.shape[0], actuator_outadr[actid]],
+        actuator_acc0[worldid % actuator_acc0.shape[0], actuator_outadr[actid]],
         actuator_gainprm[actuator_gainprm_id, actid],
       )
     elif gaintype == GainType.DCMOTOR:
@@ -551,7 +556,7 @@ def _qderiv_actuator_passive_vel(disable_actuator: bool = False):
 
     # skip if force is clamped by forcerange (DC motor: electrical force, handled above)
     if actuator_forcelimited[actid] and gaintype != GainType.DCMOTOR and biastype != BiasType.DCMOTOR:
-      force = actuator_force_in[worldid, actid]
+      force = actuator_force_in[worldid, actuator_outadr[actid]]
       forcerange = actuator_forcerange[worldid % actuator_forcerange.shape[0], actid]
       if force <= forcerange[0] or force >= forcerange[1]:
         vel_out[worldid, actid] = 0.0
@@ -567,6 +572,7 @@ def _qderiv_actuator_passive_vel(disable_actuator: bool = False):
         tendon_actfrcrange,
         actuator_trntype,
         actuator_biastype,
+        actuator_outadr,
         actuator_actadr,
         actuator_trnid,
         actuator_dynprm,
@@ -657,6 +663,7 @@ def _qderiv_actuator_passive_actuation_sparse(nM: int, deterministic: bool = Fal
     # Model:
     dof_parentid: wp.array[int],
     actuator_trntype: wp.array[int],
+    actuator_outadr: wp.array[int],
     M_elemid: wp.array2d[int],
     # Data in:
     moment_rownnz_in: wp.array2d[int],
@@ -674,8 +681,8 @@ def _qderiv_actuator_passive_actuation_sparse(nM: int, deterministic: bool = Fal
     if vel == 0.0:
       return
 
-    rownnz = moment_rownnz_in[worldid, actid]
-    rowadr = moment_rowadr_in[worldid, actid]
+    rownnz = moment_rownnz_in[worldid, actuator_outadr[actid]]
+    rowadr = moment_rowadr_in[worldid, actuator_outadr[actid]]
 
     trntype = actuator_trntype[actid]
     if trntype == TrnType.BODY:
@@ -720,6 +727,7 @@ def _qderiv_actuator_passive(enable_sleep: bool = False):
     dof_damping: wp.array2d[float],
     dof_dampingpoly: wp.array2d[wp.vec2],
     actuator_trntype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_damping: wp.array2d[float],
     actuator_dampingpoly: wp.array2d[wp.vec2],
@@ -752,6 +760,7 @@ def _qderiv_actuator_passive(enable_sleep: bool = False):
         dof_damping,
         dof_dampingpoly,
         actuator_trntype,
+        actuator_outadr,
         actuator_trnid,
         actuator_damping,
         actuator_dampingpoly,
@@ -795,6 +804,7 @@ def _qderiv_tendon_damping(nM: int, enable_sleep: bool = False, deterministic: b
     tendon_dampingpoly: wp.array2d[wp.vec2],
     tendon_lengthspring: wp.array2d[wp.vec2],
     actuator_trntype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_damping: wp.array2d[float],
     actuator_dampingpoly: wp.array2d[wp.vec2],
@@ -822,6 +832,7 @@ def _qderiv_tendon_damping(nM: int, enable_sleep: bool = False, deterministic: b
       tendon_damping,
       tendon_dampingpoly,
       actuator_trntype,
+      actuator_outadr,
       actuator_trnid,
       actuator_damping,
       actuator_dampingpoly,
@@ -1870,6 +1881,7 @@ def _free_body_block(enable_sleep: bool = False):
     tendon_damping: wp.array2d[float],
     tendon_dampingpoly: wp.array2d[wp.vec2],
     actuator_trntype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_damping: wp.array2d[float],
     actuator_dampingpoly: wp.array2d[wp.vec2],
@@ -1925,10 +1937,10 @@ def _free_body_block(enable_sleep: bool = False):
       vel = actuator_vel_in[worldid, actid]
       if vel == 0.0:
         continue
-      rowadr = moment_rowadr_in[worldid, actid]
+      rowadr = moment_rowadr_in[worldid, actuator_outadr[actid]]
       local = vec6(0.0)
       nnz = int(0)
-      for i in range(moment_rownnz_in[worldid, actid]):
+      for i in range(moment_rownnz_in[worldid, actuator_outadr[actid]]):
         dofi = moment_colind_in[worldid, rowadr + i]
         if dofi >= dof_end:
           break
@@ -1974,6 +1986,7 @@ def _free_body_block(enable_sleep: bool = False):
         tendon_damping,
         tendon_dampingpoly,
         actuator_trntype,
+        actuator_outadr,
         actuator_trnid,
         actuator_damping,
         actuator_dampingpoly,
@@ -2048,6 +2061,7 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
           m.actuator_ctrladr,
           m.actuator_ctrlnum,
           m.actuator_ctrlspec,
+          m.actuator_outadr,
           m.actuator_actadr,
           m.actuator_actnum,
           m.actuator_trnid,
@@ -2081,6 +2095,7 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
         inputs=[
           m.dof_parentid,
           m.actuator_trntype,
+          m.actuator_outadr,
           m.M_elemid,
           d.moment_rownnz,
           d.moment_rowadr,
@@ -2102,6 +2117,7 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
         m.dof_damping,
         m.dof_dampingpoly,
         m.actuator_trntype,
+        m.actuator_outadr,
         m.actuator_trnid,
         m.actuator_damping,
         m.actuator_dampingpoly,
@@ -2145,6 +2161,7 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
         m.tendon_dampingpoly,
         m.tendon_lengthspring,
         m.actuator_trntype,
+        m.actuator_outadr,
         m.actuator_trnid,
         m.actuator_damping,
         m.actuator_dampingpoly,
@@ -2173,6 +2190,7 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
         m.tendon_damping,
         m.tendon_dampingpoly,
         m.actuator_trntype,
+        m.actuator_outadr,
         m.actuator_trnid,
         m.actuator_damping,
         m.actuator_dampingpoly,
@@ -2664,6 +2682,7 @@ def _eff_diag_damp_shift(
   dof_damping: wp.array2d[float],
   dof_dampingpoly: wp.array2d[wp.vec2],
   actuator_trntype: wp.array[int],
+  actuator_outadr: wp.array[int],
   actuator_trnid: wp.array[wp.vec2i],
   actuator_damping: wp.array2d[float],
   actuator_dampingpoly: wp.array2d[wp.vec2],
@@ -2685,6 +2704,7 @@ def _eff_diag_damp_shift(
       dof_damping,
       dof_dampingpoly,
       actuator_trntype,
+      actuator_outadr,
       actuator_trnid,
       actuator_damping,
       actuator_dampingpoly,
@@ -2728,6 +2748,7 @@ def _eff_tendon_shift(
     tendon_dampingpoly: wp.array2d[wp.vec2],
     tendon_lengthspring: wp.array2d[wp.vec2],
     actuator_trntype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_damping: wp.array2d[float],
     actuator_dampingpoly: wp.array2d[wp.vec2],
@@ -2773,6 +2794,7 @@ def _eff_tendon_shift(
         tendon_damping,
         tendon_dampingpoly,
         actuator_trntype,
+        actuator_outadr,
         actuator_trnid,
         actuator_damping,
         actuator_dampingpoly,
@@ -2851,6 +2873,7 @@ def _eff_actuator_actuation(nv: int, disable_actuator: bool = False, determinist
     actuator_ctrladr: wp.array[int],
     actuator_ctrlnum: wp.array[int],
     actuator_ctrlspec: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_actadr: wp.array[int],
     actuator_actnum: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
@@ -2921,6 +2944,7 @@ def _eff_actuator_actuation(nv: int, disable_actuator: bool = False, determinist
         actuator_ctrladr,
         actuator_ctrlnum,
         actuator_ctrlspec,
+        actuator_outadr,
         actuator_actadr,
         actuator_actnum,
         actuator_trnid,
@@ -2951,9 +2975,9 @@ def _eff_actuator_actuation(nv: int, disable_actuator: bool = False, determinist
       bias_vel += biasprm[2]
     elif biastype == BiasType.MUSCLE:
       bias_len += util_misc.muscle_bias_len_deriv(
-        actuator_length_in[worldid, actid],
-        actuator_lengthrange[worldid % actuator_lengthrange.shape[0], actid],
-        actuator_acc0[worldid % actuator_acc0.shape[0], actid],
+        actuator_length_in[worldid, actuator_outadr[actid]],
+        actuator_lengthrange[worldid % actuator_lengthrange.shape[0], actuator_outadr[actid]],
+        actuator_acc0[worldid % actuator_acc0.shape[0], actuator_outadr[actid]],
         biasprm,
       )
     elif biastype == BiasType.DCMOTOR:
@@ -2961,7 +2985,7 @@ def _eff_actuator_actuation(nv: int, disable_actuator: bool = False, determinist
       A = biasprm[0]
       if A != 0.0:
         Np = biasprm[1]
-        bias_len += A * Np * wp.cos(Np * actuator_length_in[worldid, actid] + biasprm[2])
+        bias_len += A * Np * wp.cos(Np * actuator_length_in[worldid, actuator_outadr[actid]] + biasprm[2])
       if dynprm[0] <= 0.0 and (sat_dc & 1) == 0:
         K = gainprm[1]
         bias_vel -= math.safe_div(K * K, R_dc)
@@ -2970,18 +2994,18 @@ def _eff_actuator_actuation(nv: int, disable_actuator: bool = False, determinist
       gain_len = gainprm[1]
       gain_vel = gainprm[2]
     elif gaintype == GainType.MUSCLE:
-      lenrange = actuator_lengthrange[worldid % actuator_lengthrange.shape[0], actid]
-      acc0 = actuator_acc0[worldid % actuator_acc0.shape[0], actid]
+      lenrange = actuator_lengthrange[worldid % actuator_lengthrange.shape[0], actuator_outadr[actid]]
+      acc0 = actuator_acc0[worldid % actuator_acc0.shape[0], actuator_outadr[actid]]
       gain_len = util_misc.muscle_gain_len_deriv(
-        actuator_length_in[worldid, actid],
-        actuator_velocity_in[worldid, actid],
+        actuator_length_in[worldid, actuator_outadr[actid]],
+        actuator_velocity_in[worldid, actuator_outadr[actid]],
         lenrange,
         acc0,
         gainprm,
       )
       gain_vel = util_misc.muscle_gain_vel_deriv(
-        actuator_length_in[worldid, actid],
-        actuator_velocity_in[worldid, actid],
+        actuator_length_in[worldid, actuator_outadr[actid]],
+        actuator_velocity_in[worldid, actuator_outadr[actid]],
         lenrange,
         acc0,
         gainprm,
@@ -3055,7 +3079,7 @@ def _eff_actuator_actuation(nv: int, disable_actuator: bool = False, determinist
 
     # DC motor: electrical force clamping handled above, mechanical terms are unclamped
     if actuator_forcelimited[actid] and gaintype != GainType.DCMOTOR and biastype != BiasType.DCMOTOR:
-      force = actuator_force_in[worldid, actid]
+      force = actuator_force_in[worldid, actuator_outadr[actid]]
       forcerange = actuator_forcerange[worldid % actuator_forcerange.shape[0], actid]
       if force <= forcerange[0] or force >= forcerange[1]:
         efm_as_out[worldid, actid] = 0.0
@@ -3070,6 +3094,7 @@ def _eff_actuator_actuation(nv: int, disable_actuator: bool = False, determinist
         tendon_actfrcrange,
         actuator_trntype,
         actuator_biastype,
+        actuator_outadr,
         actuator_actadr,
         actuator_trnid,
         actuator_dynprm,
@@ -3107,9 +3132,9 @@ def _eff_actuator_actuation(nv: int, disable_actuator: bool = False, determinist
     efm_as_out[worldid, actid] = as_val
 
     if gp > 0.0:
-      ckv = ak_val * actuator_velocity_in[worldid, actid]
-      rowadr = moment_rowadr_in[worldid, actid]
-      rownnz = moment_rownnz_in[worldid, actid]
+      ckv = ak_val * actuator_velocity_in[worldid, actuator_outadr[actid]]
+      rowadr = moment_rowadr_in[worldid, actuator_outadr[actid]]
+      rownnz = moment_rownnz_in[worldid, actuator_outadr[actid]]
       for j in range(rownnz):
         sparseid = rowadr + j
         col = moment_colind_in[worldid, sparseid]
@@ -3182,6 +3207,8 @@ def _eff_add_actuator_qH_diag(nv: int, deterministic: bool = False):
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
     # Model:
+    actuator_outadr: wp.array[int],
+    actuator_outnum: wp.array[int],
     M_rownnz: wp.array[int],
     M_rowadr: wp.array[int],
     # Data in:
@@ -3197,15 +3224,17 @@ def _eff_add_actuator_qH_diag(nv: int, deterministic: bool = False):
     as_val = efm_as_in[worldid, a]
     if as_val == 0.0:
       return
-    rowadr = moment_rowadr_in[worldid, a]
-    rownnz = moment_rownnz_in[worldid, a]
-    for j in range(rownnz):
-      sparseid = rowadr + j
-      dof = moment_colind_in[worldid, sparseid]
-      val = actuator_moment_in[worldid, sparseid]
-      term = as_val * val * val
-      diag_elem = M_rowadr[dof] + M_rownnz[dof] - 1
-      wp.atomic_add(qH_out, worldid, diag_elem, term)
+    outadr = actuator_outadr[a]
+    for outid in range(outadr, outadr + actuator_outnum[a]):
+      rowadr = moment_rowadr_in[worldid, outid]
+      rownnz = moment_rownnz_in[worldid, outid]
+      for j in range(rownnz):
+        sparseid = rowadr + j
+        dof = moment_colind_in[worldid, sparseid]
+        val = actuator_moment_in[worldid, sparseid]
+        term = as_val * val * val
+        diag_elem = M_rowadr[dof] + M_rownnz[dof] - 1
+        wp.atomic_add(qH_out, worldid, diag_elem, term)
 
   return kernel
 
@@ -3352,6 +3381,9 @@ def _eff_mul_add_actuator(check_skip: bool, nv: int, deterministic: bool = False
 
   @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
   def kernel(
+    # Model:
+    actuator_outadr: wp.array[int],
+    actuator_outnum: wp.array[int],
     # Data in:
     moment_rownnz_in: wp.array2d[int],
     moment_rowadr_in: wp.array2d[int],
@@ -3373,16 +3405,18 @@ def _eff_mul_add_actuator(check_skip: bool, nv: int, deterministic: bool = False
     if s == 0.0:
       return
 
-    rowadr = moment_rowadr_in[worldid, a]
-    rownnz = moment_rownnz_in[worldid, a]
-    dot = float(0.0)
-    for j in range(rownnz):
-      sparseid = rowadr + j
-      dot += actuator_moment_in[worldid, sparseid] * vec_in[worldid, moment_colind_in[worldid, sparseid]]
-    dot *= s
-    for j in range(rownnz):
-      sparseid = rowadr + j
-      wp.atomic_add(res_out, worldid, moment_colind_in[worldid, sparseid], dot * actuator_moment_in[worldid, sparseid])
+    outadr = actuator_outadr[a]
+    for outid in range(outadr, outadr + actuator_outnum[a]):
+      rowadr = moment_rowadr_in[worldid, outid]
+      rownnz = moment_rownnz_in[worldid, outid]
+      dot = float(0.0)
+      for j in range(rownnz):
+        sparseid = rowadr + j
+        dot += actuator_moment_in[worldid, sparseid] * vec_in[worldid, moment_colind_in[worldid, sparseid]]
+      dot *= s
+      for j in range(rownnz):
+        sparseid = rowadr + j
+        wp.atomic_add(res_out, worldid, moment_colind_in[worldid, sparseid], dot * actuator_moment_in[worldid, sparseid])
 
   return kernel
 
@@ -5282,6 +5316,8 @@ def _eff_pcg_fused_tiled(
     nactuator: int,
     opt_tolerance: wp.array[float],
     dof_treeid: wp.array[int],
+    actuator_outadr: wp.array[int],
+    actuator_outnum: wp.array[int],
     M_rowadr: wp.array[int],
     efm_K_rownnz: wp.array[int],
     efm_K_rowadr: wp.array[int],
@@ -5380,17 +5416,19 @@ def _eff_pcg_fused_tiled(
           for a in range(nactuator):
             s = efm_as_in[worldid, a]
             if s != 0.0:
-              rowadr = moment_rowadr_in[worldid, a]
-              rownnz = moment_rownnz_in[worldid, a]
-              dot = float(0.0)
-              for j in range(rownnz):
-                sparseid = rowadr + j
-                dot += actuator_moment_in[worldid, sparseid] * efm_p_out[worldid, moment_colind_in[worldid, sparseid]]
-              dot *= s
-              for j in range(rownnz):
-                sparseid = rowadr + j
-                col = moment_colind_in[worldid, sparseid]
-                efm_Ap_out[worldid, col] += dot * actuator_moment_in[worldid, sparseid]
+              outadr = actuator_outadr[a]
+              for outid in range(outadr, outadr + actuator_outnum[a]):
+                rowadr = moment_rowadr_in[worldid, outid]
+                rownnz = moment_rownnz_in[worldid, outid]
+                dot = float(0.0)
+                for j in range(rownnz):
+                  sparseid = rowadr + j
+                  dot += actuator_moment_in[worldid, sparseid] * efm_p_out[worldid, moment_colind_in[worldid, sparseid]]
+                dot *= s
+                for j in range(rownnz):
+                  sparseid = rowadr + j
+                  col = moment_colind_in[worldid, sparseid]
+                  efm_Ap_out[worldid, col] += dot * actuator_moment_in[worldid, sparseid]
         _tile_sync()
         for dofid in range(tid, nv, BLOCK_DIM):
           ap = efm_Ap_out[worldid, dofid]
@@ -5855,6 +5893,7 @@ def eff_shift(m: Model, d: Data):
       m.dof_damping,
       m.dof_dampingpoly,
       m.actuator_trntype,
+      m.actuator_outadr,
       m.actuator_trnid,
       m.actuator_damping,
       m.actuator_dampingpoly,
@@ -5887,6 +5926,7 @@ def eff_shift(m: Model, d: Data):
         m.tendon_dampingpoly,
         m.tendon_lengthspring,
         m.actuator_trntype,
+        m.actuator_outadr,
         m.actuator_trnid,
         m.actuator_damping,
         m.actuator_dampingpoly,
@@ -6048,6 +6088,7 @@ def eff_actuation(m: Model, d: Data):
       m.actuator_ctrladr,
       m.actuator_ctrlnum,
       m.actuator_ctrlspec,
+      m.actuator_outadr,
       m.actuator_actadr,
       m.actuator_actnum,
       m.actuator_trnid,
@@ -6108,6 +6149,8 @@ def eff_actuation(m: Model, d: Data):
     _eff_add_actuator_qH_diag(m.nv if det_atomics else 0, det_atomics),
     dim=(d.nworld, m.nactuator),
     inputs=[
+      m.actuator_outadr,
+      m.actuator_outnum,
       m.M_rownnz,
       m.M_rowadr,
       d.moment_rownnz,
@@ -6320,6 +6363,8 @@ def eff_mul_m(
       _eff_mul_add_actuator(check_skip, m.nv if det_atomics else 0, det_atomics),
       dim=(d.nworld, m.nactuator),
       inputs=[
+        m.actuator_outadr,
+        m.actuator_outnum,
         d.moment_rownnz,
         d.moment_rowadr,
         d.moment_colind,
@@ -6770,6 +6815,8 @@ def _eff_fold_tree_blk_actuator(max_records: int, deterministic: bool = False):
     # Model:
     tree_dofadr: wp.array[int],
     tree_dofnum: wp.array[int],
+    actuator_outadr: wp.array[int],
+    actuator_outnum: wp.array[int],
     efm_tree_id: wp.array[int],
     efm_tree_off: wp.array[int],
     efm_dof2blk: wp.array[int],
@@ -6786,32 +6833,34 @@ def _eff_fold_tree_blk_actuator(max_records: int, deterministic: bool = False):
     s = efm_as_in[worldid, actid]
     if s == 0.0:
       return
-    adr = moment_rowadr_in[worldid, actid]
-    nnz = moment_rownnz_in[worldid, actid]
-    for a in range(1, nnz):
-      ia = moment_colind_in[worldid, adr + a]
-      ba = efm_dof2blk[ia]
-      if ba < 0:
-        continue
-      t = efm_tree_id[ba]
-      if tree_dofnum[t] <= 1:
-        continue
-      g0 = tree_dofadr[t]
-      off = efm_tree_off[ba]
-      ra = ia - g0
-      sva = s * actuator_moment_in[worldid, adr + a]
-      for b in range(a):
-        ib = moment_colind_in[worldid, adr + b]
-        if efm_dof2blk[ib] == ba:
-          rb = ib - g0
-          row = wp.max(ra, rb)
-          col = wp.min(ra, rb)
-          wp.atomic_add(
-            tree_blk_val_out,
-            worldid,
-            off + (row * (row + 1)) // 2 + col,
-            sva * actuator_moment_in[worldid, adr + b],
-          )
+    outadr = actuator_outadr[actid]
+    for outid in range(outadr, outadr + actuator_outnum[actid]):
+      adr = moment_rowadr_in[worldid, outid]
+      nnz = moment_rownnz_in[worldid, outid]
+      for a in range(1, nnz):
+        ia = moment_colind_in[worldid, adr + a]
+        ba = efm_dof2blk[ia]
+        if ba < 0:
+          continue
+        t = efm_tree_id[ba]
+        if tree_dofnum[t] <= 1:
+          continue
+        g0 = tree_dofadr[t]
+        off = efm_tree_off[ba]
+        ra = ia - g0
+        sva = s * actuator_moment_in[worldid, adr + a]
+        for b in range(a):
+          ib = moment_colind_in[worldid, adr + b]
+          if efm_dof2blk[ib] == ba:
+            rb = ib - g0
+            row = wp.max(ra, rb)
+            col = wp.min(ra, rb)
+            wp.atomic_add(
+              tree_blk_val_out,
+              worldid,
+              off + (row * (row + 1)) // 2 + col,
+              sva * actuator_moment_in[worldid, adr + b],
+            )
 
   return kernel
 
@@ -7137,6 +7186,8 @@ def eff_prec_fold(
       inputs=[
         m.tree_dofadr,
         m.tree_dofnum,
+        m.actuator_outadr,
+        m.actuator_outnum,
         m.efm_tree_id,
         m.efm_tree_off,
         m.efm_dof2blk,
@@ -7562,6 +7613,8 @@ def eff_solve(
         m.nactuator,
         m.opt.tolerance,
         m.dof_treeid,
+        m.actuator_outadr,
+        m.actuator_outnum,
         m.M_rowadr,
         m.efm_K_rownnz,
         m.efm_K_rowadr,

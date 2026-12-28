@@ -1413,6 +1413,7 @@ class Model:
     nv: number of degrees of freedom
     nu: number of controls/inputs
     nactuator: number of actuators
+    nout: number of actuator force outputs
     na: number of activation states
     nbody: number of bodies
     nbvh: number of total bounding volumes in all bodies
@@ -1774,6 +1775,8 @@ class Model:
     actuator_ctrladr: first control address; -1: none        (nactuator,)
     actuator_ctrlnum: number of control variables            (nactuator,)
     actuator_ctrlspec: input specification bitmask           (nactuator,)
+    actuator_outadr: address of first force output           (nactuator,)
+    actuator_outnum: number of force outputs                 (nactuator,)
     actuator_actadr: first activation address; -1: stateless (nactuator,)
     actuator_actnum: number of activation variables          (nactuator,)
     actuator_trnid: transmission id: joint, tendon, site     (nactuator, 2)
@@ -1795,9 +1798,9 @@ class Model:
     actuator_forcerange: range of forces                     (*, nactuator, 2)
     actuator_ctrllimited: is control limited                 (nu,)
     actuator_ctrlrange: range of controls                    (*, nu, 2)
-    actuator_gear: scale length and transmitted force        (*, nactuator, 6)
-    actuator_acc0: acceleration from unit force in qpos0     (*, nactuator)
-    actuator_lengthrange: feasible actuator length range     (*, nu, 2)
+    actuator_gear: scale length and transmitted force        (*, nout, 6)
+    actuator_acc0: acceleration from unit force in qpos0     (*, nout)
+    actuator_lengthrange: feasible actuator length range     (*, nout, 2)
     sensor_type: sensor type (SensorType)                    (nsensor,)
     sensor_datatype: numeric data type (DataType)            (nsensor,)
     sensor_objtype: type of sensorized object (ObjType)      (nsensor,)
@@ -2115,6 +2118,7 @@ class Model:
   nv: int
   nu: int
   nactuator: int
+  nout: int
   na: int
   nbody: int
   nbvh: int
@@ -2477,6 +2481,8 @@ class Model:
   actuator_ctrladr: array("nactuator", int)
   actuator_ctrlnum: array("nactuator", int)
   actuator_ctrlspec: array("nactuator", int)
+  actuator_outadr: array("nactuator", int)
+  actuator_outnum: array("nactuator", int)
   actuator_actadr: array("nactuator", int)
   actuator_actnum: array("nactuator", int)
   actuator_trnid: array("nactuator", wp.vec2i)
@@ -2498,9 +2504,9 @@ class Model:
   actuator_forcerange: array("*", "nactuator", wp.vec2)
   actuator_ctrllimited: array("nu", bool)
   actuator_ctrlrange: array("*", "nu", wp.vec2)
-  actuator_gear: array("*", "nactuator", wp.spatial_vector)
-  actuator_acc0: array("*", "nactuator", float)
-  actuator_lengthrange: array("*", "nactuator", wp.vec2)
+  actuator_gear: array("*", "nout", wp.spatial_vector)
+  actuator_acc0: array("*", "nout", float)
+  actuator_lengthrange: array("*", "nout", wp.vec2)
   sensor_type: array("nsensor", int)
   sensor_datatype: array("nsensor", int)
   sensor_objtype: array("nsensor", int)
@@ -3081,9 +3087,9 @@ class Data:
     wrap_xpos: Cartesian 3D points in all paths                 (nworld, nwrap, 6)
     cap_beta: capstan exponent mu*theta per frictional bend     (nworld, ncap)
     cap_weight: cumulative tail weight per frictional bend      (nworld, ncap)
-    actuator_length: actuator lengths                           (nworld, nu)
-    moment_rownnz: number of non-zeros in actuator_moment row   (nworld, nu)
-    moment_rowadr: row start address in actuator_moment         (nworld, nu)
+    actuator_length: actuator lengths                           (nworld, nout)
+    moment_rownnz: number of non-zeros in actuator_moment row   (nworld, nout)
+    moment_rowadr: row start address in actuator_moment         (nworld, nout)
     moment_colind: column indices in sparse actuator_moment     (nworld, nJmom)
     actuator_moment: actuator moments                           (nworld, nJmom)
     crb: com-based composite inertia and mass                   (nworld, nbody, 10)
@@ -3098,7 +3104,7 @@ class Data:
     dof_awake_ind: indices of awake dofs                        (nworld, nv)
     flexedge_velocity: flex edge velocities                     (nworld, nflexedge)
     ten_velocity: tendon velocities                             (nworld, ntendon)
-    actuator_velocity: actuator velocities                      (nworld, nu)
+    actuator_velocity: actuator velocities                      (nworld, nout)
     cvel: com-based velocity (rot:lin)                          (nworld, nbody, 6)
     cdof_dot: time-derivative of cdof (rot:lin)                 (nworld, nv, 6)
     qfrc_bias: C(qpos,qvel)                                     (nworld, nv)
@@ -3113,7 +3119,7 @@ class Data:
     qH: modified mass matrix M + metric diagonals               (nworld, nC)
     qHDiagInv: reciprocal diagonal of qH                        (nworld, nv)
     qLU: sparse LU factorization of (M - dt*qDeriv)             (nworld, nD)
-    actuator_force: actuator force in actuation space           (nworld, nu)
+    actuator_force: actuator force in actuation space           (nworld, nout)
     qfrc_actuator: actuator force                               (nworld, nv)
     qfrc_smooth: net unconstrained force                        (nworld, nv)
     qacc_smooth: unconstrained acceleration                     (nworld, nv)
@@ -3259,9 +3265,9 @@ class Data:
   wrap_xpos: array("nworld", "nwrap", wp.spatial_vector)
   cap_beta: array("nworld", "ncap", float)
   cap_weight: array("nworld", "ncap", float)
-  actuator_length: array("nworld", "nactuator", float)
-  moment_rownnz: array("nworld", "nactuator", int)
-  moment_rowadr: array("nworld", "nactuator", int)
+  actuator_length: array("nworld", "nout", float)
+  moment_rownnz: array("nworld", "nout", int)
+  moment_rowadr: array("nworld", "nout", int)
   moment_colind: array("nworld", "nJmom", int)
   actuator_moment: array("nworld", "nJmom", float)
   crb: array("nworld", "nbody", vec10)
@@ -3274,7 +3280,7 @@ class Data:
   dof_awake_ind: array("nworld", "nv", int)
   flexedge_velocity: array("nworld", "nflexedge", float)
   ten_velocity: array("nworld", "ntendon", float)
-  actuator_velocity: array("nworld", "nactuator", float)
+  actuator_velocity: array("nworld", "nout", float)
   cvel: array("nworld", "nbody", wp.spatial_vector)
   cdof_dot: array("nworld", "nv", wp.spatial_vector)
   qfrc_bias: array("nworld", "nv", float)
@@ -3289,7 +3295,7 @@ class Data:
   qH: array("nworld", "nC", float)
   qHDiagInv: array("nworld", "nv", float)
   qLU: array("nworld", "nD", float)
-  actuator_force: array("nworld", "nactuator", float)
+  actuator_force: array("nworld", "nout", float)
   qfrc_actuator: array("nworld", "nv", float)
   qfrc_smooth: array("nworld", "nv", float)
   qacc_smooth: array("nworld", "nv", float)

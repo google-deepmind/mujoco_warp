@@ -4977,7 +4977,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def reset_capstan(
     # Model:
-    nactuator: int,
+    nout: int,
     ntendon: int,
     ncapblock: int,
     # In:
@@ -4994,7 +4994,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
       if not reset_in[worldid]:
         return
 
-    for i in range(nactuator):
+    for i in range(nout):
       actuator_force_out[worldid, i] = 0.0
     for i in range(ntendon):
       ten_tref_out[worldid, i] = 0.0
@@ -5156,7 +5156,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
     wp.launch(
       reset_capstan,
       dim=d.nworld,
-      inputs=[m.nactuator, m.ntendon, m.ncapblock, reset_input],
+      inputs=[m.nout, m.ntendon, m.ncapblock, reset_input],
       outputs=[d.actuator_force, d.ten_tref, d.capblock_efcadr, d.capblock_num],
     )
 

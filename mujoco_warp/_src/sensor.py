@@ -626,8 +626,8 @@ def _tendon_pos(ten_length_in: wp.array2d[float], worldid: int, objid: int) -> f
 
 
 @wp.func
-def _actuator_pos(actuator_length_in: wp.array2d[float], worldid: int, objid: int) -> float:
-  return actuator_length_in[worldid, objid]
+def _actuator_pos(actuator_length_in: wp.array2d[float], worldid: int, outid: int) -> float:
+  return actuator_length_in[worldid, outid]
 
 
 @wp.func
@@ -901,6 +901,7 @@ def _sensor_pos(
   cam_resolution: wp.array[wp.vec2i],
   cam_sensorsize: wp.array2d[wp.vec2],
   cam_intrinsic: wp.array2d[wp.vec4],
+  actuator_outadr: wp.array[int],
   sensor_type: wp.array[int],
   sensor_datatype: wp.array[int],
   sensor_objtype: wp.array[int],
@@ -964,7 +965,7 @@ def _sensor_pos(
     val = _tendon_pos(ten_length_in, worldid, objid)
     _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, out)
   elif sensortype == SensorType.ACTUATORPOS:
-    val = _actuator_pos(actuator_length_in, worldid, objid)
+    val = _actuator_pos(actuator_length_in, worldid, actuator_outadr[objid])
     _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, out)
   elif sensortype == SensorType.BALLQUAT:
     quat = _ball_quat(jnt_qposadr, qpos_in, worldid, objid)
@@ -1327,6 +1328,7 @@ def _compute_sensor_pos(
       m.cam_resolution,
       m.cam_sensorsize,
       m.cam_intrinsic,
+      m.actuator_outadr,
       m.sensor_type,
       m.sensor_datatype,
       m.sensor_objtype,
@@ -1486,8 +1488,8 @@ def _tendon_vel(ten_velocity_in: wp.array2d[float], worldid: int, objid: int) ->
 
 
 @wp.func
-def _actuator_vel(actuator_velocity_in: wp.array2d[float], worldid: int, objid: int) -> float:
-  return actuator_velocity_in[worldid, objid]
+def _actuator_vel(actuator_velocity_in: wp.array2d[float], worldid: int, outid: int) -> float:
+  return actuator_velocity_in[worldid, outid]
 
 
 @wp.func
@@ -1793,6 +1795,7 @@ def _sensor_vel(
   geom_bodyid: wp.array[int],
   site_bodyid: wp.array[int],
   cam_bodyid: wp.array[int],
+  actuator_outadr: wp.array[int],
   sensor_type: wp.array[int],
   sensor_datatype: wp.array[int],
   sensor_objtype: wp.array[int],
@@ -1848,7 +1851,7 @@ def _sensor_vel(
     val = _tendon_vel(ten_velocity_in, worldid, objid)
     _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, out)
   elif sensortype == SensorType.ACTUATORVEL:
-    val = _actuator_vel(actuator_velocity_in, worldid, objid)
+    val = _actuator_vel(actuator_velocity_in, worldid, actuator_outadr[objid])
     _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, out)
   elif sensortype == SensorType.BALLANGVEL:
     vec3 = _ball_ang_vel(jnt_dofadr, qvel_in, worldid, objid)
@@ -1954,6 +1957,7 @@ def _compute_sensor_vel(
       m.geom_bodyid,
       m.site_bodyid,
       m.cam_bodyid,
+      m.actuator_outadr,
       m.sensor_type,
       m.sensor_datatype,
       m.sensor_objtype,
@@ -2186,8 +2190,8 @@ def _torque(
 
 
 @wp.func
-def _actuator_force(actuator_force_in: wp.array2d[float], worldid: int, objid: int) -> float:
-  return actuator_force_in[worldid, objid]
+def _actuator_force(actuator_force_in: wp.array2d[float], worldid: int, outid: int) -> float:
+  return actuator_force_in[worldid, outid]
 
 
 @wp.func
@@ -2213,6 +2217,7 @@ def _tendon_actuator_force(deterministic: bool = False):
   def kernel(
     # Model:
     actuator_trntype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     sensor_objid: wp.array[int],
     sensor_tendonactfrc_adr: wp.array[int],
@@ -2232,7 +2237,7 @@ def _tendon_actuator_force(deterministic: bool = False):
 
     if actuator_trntype[actid] == TrnType.TENDON and actuator_trnid[actid][0] == sensor_objid[sensorid]:
       adr = sensor_adr[sensorid]
-      wp.atomic_add(sensordata_out, worldid, adr, actuator_force_in[worldid, actid])
+      wp.atomic_add(sensordata_out, worldid, adr, actuator_force_in[worldid, actuator_outadr[actid]])
 
   return kernel
 
@@ -2398,6 +2403,7 @@ def _sensor_acc(
   geom_bodyid: wp.array[int],
   site_bodyid: wp.array[int],
   cam_bodyid: wp.array[int],
+  actuator_outadr: wp.array[int],
   sensor_type: wp.array[int],
   sensor_datatype: wp.array[int],
   sensor_objtype: wp.array[int],
@@ -2445,7 +2451,7 @@ def _sensor_acc(
     vec3 = _torque(body_rootid, site_bodyid, site_xpos_in, site_xquat_in, subtree_com_in, cfrc_int_in, worldid, objid)
     _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, vec3, out)
   elif sensortype == SensorType.ACTUATORFRC:
-    val = _actuator_force(actuator_force_in, worldid, objid)
+    val = _actuator_force(actuator_force_in, worldid, actuator_outadr[objid])
     _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, out)
   elif sensortype == SensorType.JOINTACTFRC:
     val = _joint_actuator_force(jnt_dofadr, qfrc_actuator_in, worldid, objid)
@@ -3509,6 +3515,7 @@ def _compute_sensor_acc(
       m.geom_bodyid,
       m.site_bodyid,
       m.cam_bodyid,
+      m.actuator_outadr,
       m.sensor_type,
       m.sensor_datatype,
       m.sensor_objtype,
@@ -3545,6 +3552,7 @@ def _compute_sensor_acc(
     dim=(d.nworld, m.sensor_tendonactfrc_adr.size, m.nactuator),
     inputs=[
       m.actuator_trntype,
+      m.actuator_outadr,
       m.actuator_trnid,
       m.sensor_objid,
       m.sensor_tendonactfrc_adr,

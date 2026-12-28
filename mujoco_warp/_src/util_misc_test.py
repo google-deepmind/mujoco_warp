@@ -490,6 +490,7 @@ def _actuator_damping_armature(xml: str, objtype: int, objid: int) -> Tuple[floa
   def actuator_damping_armature(
     # Model:
     actuator_trntype: wp.array[int],
+    actuator_outadr: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_damping: wp.array2d[float],
     actuator_dampingpoly: wp.array2d[wp.vec2],
@@ -505,12 +506,21 @@ def _actuator_damping_armature(xml: str, objtype: int, objid: int) -> Tuple[floa
     armature_out: wp.array[float],
   ):
     damping, dpoly = util_misc.actuator_target_damping(
-      actuator_trntype, actuator_trnid, actuator_damping, actuator_dampingpoly, actuator_gear, 0, objtype, objid, actuatorid
+      actuator_trntype,
+      actuator_outadr,
+      actuator_trnid,
+      actuator_damping,
+      actuator_dampingpoly,
+      actuator_gear,
+      0,
+      objtype,
+      objid,
+      actuatorid,
     )
     damping_out[0] = damping
     dpoly_out[0] = dpoly
     armature_out[0] = util_misc.actuator_target_armature(
-      actuator_trntype, actuator_trnid, actuator_armature, actuator_gear, 0, objtype, objid, actuatorid
+      actuator_trntype, actuator_outadr, actuator_trnid, actuator_armature, actuator_gear, 0, objtype, objid, actuatorid
     )
 
   wp.launch(
@@ -518,6 +528,7 @@ def _actuator_damping_armature(xml: str, objtype: int, objid: int) -> Tuple[floa
     dim=(1,),
     inputs=[
       m.actuator_trntype,
+      m.actuator_outadr,
       m.actuator_trnid,
       m.actuator_damping,
       m.actuator_dampingpoly,

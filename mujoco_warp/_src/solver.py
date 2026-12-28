@@ -5719,6 +5719,8 @@ def _add_actuator_metric_dense(nv: int, enable_sleep: bool = False, permuted: bo
   def kernel(
     # Model:
     dof_treeid: wp.array[int],
+    actuator_outadr: wp.array[int],
+    actuator_outnum: wp.array[int],
     h_perm: wp.array[int],
     # Data in:
     moment_rownnz_in: wp.array2d[int],
@@ -5737,28 +5739,30 @@ def _add_actuator_metric_dense(nv: int, enable_sleep: bool = False, permuted: bo
       return
     as_val = efm_as_in[worldid, a]
     if as_val != 0.0:
-      radr = moment_rowadr_in[worldid, a]
-      rnnz = moment_rownnz_in[worldid, a]
-      for i in range(rnnz):
-        c1 = moment_colind_in[worldid, radr + i]
-        if wp.static(ENABLE_SLEEP):
-          if _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c1):
-            continue
-        v1 = actuator_moment_in[worldid, radr + i]
-        as_v1 = as_val * v1
-        p1 = h_perm[c1] if wp.static(PERMUTED) else c1
-        for j in range(rnnz):
-          c2 = moment_colind_in[worldid, radr + j]
-          if c2 > c1:
-            if wp.static(ENABLE_SLEEP):
-              if _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c2):
-                continue
-            v2 = actuator_moment_in[worldid, radr + j]
-            if wp.static(PERMUTED):
-              p2 = h_perm[c2]
-              wp.atomic_add(h_out, worldid, wp.min(p1, p2), wp.max(p1, p2), as_v1 * v2)
-            else:
-              wp.atomic_add(h_out, worldid, c1, c2, as_v1 * v2)
+      outadr = actuator_outadr[a]
+      for outid in range(outadr, outadr + actuator_outnum[a]):
+        radr = moment_rowadr_in[worldid, outid]
+        rnnz = moment_rownnz_in[worldid, outid]
+        for i in range(rnnz):
+          c1 = moment_colind_in[worldid, radr + i]
+          if wp.static(ENABLE_SLEEP):
+            if _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c1):
+              continue
+          v1 = actuator_moment_in[worldid, radr + i]
+          as_v1 = as_val * v1
+          p1 = h_perm[c1] if wp.static(PERMUTED) else c1
+          for j in range(rnnz):
+            c2 = moment_colind_in[worldid, radr + j]
+            if c2 > c1:
+              if wp.static(ENABLE_SLEEP):
+                if _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c2):
+                  continue
+              v2 = actuator_moment_in[worldid, radr + j]
+              if wp.static(PERMUTED):
+                p2 = h_perm[c2]
+                wp.atomic_add(h_out, worldid, wp.min(p1, p2), wp.max(p1, p2), as_v1 * v2)
+              else:
+                wp.atomic_add(h_out, worldid, c1, c2, as_v1 * v2)
 
   return kernel
 
@@ -8195,6 +8199,8 @@ def _add_discrete_metric_h(
     dim=(d.nworld, m.nactuator),
     inputs=[
       m.dof_treeid,
+      m.actuator_outadr,
+      m.actuator_outnum,
       m.h_perm,
       d.moment_rownnz,
       d.moment_rowadr,
