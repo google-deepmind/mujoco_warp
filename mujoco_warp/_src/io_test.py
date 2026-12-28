@@ -765,6 +765,34 @@ class IOTest(parameterized.TestCase):
       if isinstance(val, wp.array):
         self.assertEqual(val.shape, getattr(d, attr).shape, f"{attr} shape mismatch")
 
+  @parameterized.parameters(1, 2)
+  def test_put_data_efc_state(self, nworld):
+    """Preserve solved constraint states when importing and exporting a world."""
+    mjm, mjd, _, d = test_data.fixture("humanoid/humanoid.xml", keyframe=0, nworld=nworld)
+    self.assertIn(types.ConstraintState.SATISFIED, mjd.efc_state)
+    self.assertIn(types.ConstraintState.QUADRATIC, mjd.efc_state)
+    states = d.efc.state.numpy()
+    np.testing.assert_array_equal(states[:, : mjd.nefc], np.tile(mjd.efc_state, (nworld, 1)))
+    np.testing.assert_array_equal(states[:, mjd.nefc :], 0)
+
+    refs = [mjd]
+    if nworld == 2:
+      # A small upward velocity changes which constraints are active without moving the contacts.
+      mjd1 = mujoco.MjData(mjm)
+      mujoco.mj_resetDataKeyframe(mjm, mjd1, 0)
+      mjd1.qvel[2] += 0.5
+      mujoco.mj_forward(mjm, mjd1)
+      self.assertEqual(mjd1.nefc, mjd.nefc)
+      self.assertIn(types.ConstraintState.QUADRATIC, mjd1.efc_state)
+      self.assertFalse(np.array_equal(mjd.efc_state, mjd1.efc_state))
+      d.efc.state[1].assign(mjwarp.put_data(mjm, mjd1).efc.state[0])
+      refs.append(mjd1)
+
+    for world_id, ref in enumerate(refs):
+      result = mujoco.MjData(mjm)
+      mjwarp.get_data_into(result, mjm, d, world_id=world_id)
+      np.testing.assert_array_equal(result.efc_state, ref.efc_state)
+
   def test_put_data_builds_jtdaj_block_list(self):
     """put_data builds the sparse-Newton JTDAJ block list straight from the loaded efc.
 
