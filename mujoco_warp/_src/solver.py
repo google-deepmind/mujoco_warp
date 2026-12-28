@@ -10436,9 +10436,13 @@ def _solve_megakernel(
   return kernel
 
 
+# HIP is tested first, because AMD's Warp releases define __CUDA_ARCH__ too. HIP masks must name
+# exactly the running lanes: the block's 32 threads, also on wave64 GPUs.
 @wp.func_native(
   snippet="""
-#if defined(__CUDA_ARCH__)
+#if defined(__HIP_DEVICE_COMPILE__)
+return __shfl_sync(0xffffffffull, v, src);
+#elif defined(__CUDA_ARCH__)
 return __shfl_sync(0xffffffff, v, src);
 #else
 return v;

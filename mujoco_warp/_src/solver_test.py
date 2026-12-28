@@ -911,6 +911,23 @@ class SolverTest(parameterized.TestCase):
         x0, x1 = x0[active], x1[active]
       self.assertLess(np.abs(x1 - x0).max(), tol * np.abs(x0).max(), name)
 
+  @absltest.skipIf(not wp.get_device().is_cuda, "Warps need a GPU")
+  def test_warp_shuffle(self):
+    """Every thread of a warp gets the value of the source thread."""
+    nblock, nthread = 3, 32
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def shuffle_kernel(value_out: wp.array3d[float]):
+      blockid, tid = wp.tid()
+      for src in range(nthread):
+        value_out[blockid, tid, src] = solver._warp_shuffle(float(100 * blockid + tid), src)
+
+    value = wp.full((nblock, nthread, nthread), wp.inf, dtype=float)
+    wp.launch_tiled(shuffle_kernel, dim=nblock, outputs=[value], block_dim=nthread)
+
+    expected = 100 * np.arange(nblock)[:, None, None] + np.arange(nthread)[None, None, :]
+    np.testing.assert_array_equal(value.numpy(), np.broadcast_to(expected, value.shape))
+
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
   @parameterized.parameters(
     (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3),
