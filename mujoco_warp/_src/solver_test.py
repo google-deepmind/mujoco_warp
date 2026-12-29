@@ -1290,6 +1290,10 @@ class SolverTest(parameterized.TestCase):
     ctx.quad_changed_count.fill_(-1)
     ctx.state_changed_count.fill_(-1)
     ctx.search_unchanged.zero_()
+    ctx.h_downdate_count.zero_()
+    ctx.h_inc_count.fill_(-1)
+    ctx.h_skip_rebuild.zero_()
+    ctx.h_rebuild_any.zero_()
 
     wp.launch_tiled(
       solver._update_constraint_qfrc_gradient_sparse_tiled(m.nv),
@@ -1334,6 +1338,10 @@ class SolverTest(parameterized.TestCase):
         ctx.newton_decrement,
         ctx.grad_scale,
         ctx.search_unchanged,
+        ctx.h_downdate_count,
+        ctx.h_inc_count,
+        ctx.h_skip_rebuild,
+        ctx.h_rebuild_any,
       ],
       block_dim=m.block_dim.update_constraint_qfrc_gradient_sparse_tiled,
     )
@@ -1360,6 +1368,10 @@ class SolverTest(parameterized.TestCase):
     )
     np.testing.assert_array_equal(ctx.quad_changed_count.numpy(), [len(flipped), 0, 0, 0])
     np.testing.assert_array_equal(np.sort(ctx.quad_changed_ids.numpy()[0, : len(flipped)]), flipped)
+    np.testing.assert_array_equal(ctx.h_downdate_count.numpy(), [0, 0, 0, 0])
+    np.testing.assert_array_equal(ctx.h_inc_count.numpy(), [len(flipped), 0, 0, 0])
+    np.testing.assert_array_equal(ctx.h_skip_rebuild.numpy(), [True, True, True, True])
+    np.testing.assert_array_equal(ctx.h_rebuild_any.numpy(), [0])
     for worldid in (0, 1, 3):
       np.testing.assert_array_equal(d.efc.state.numpy()[worldid, : d.njmax], expected_state[worldid])
       np.testing.assert_allclose(d.efc.force.numpy()[worldid], expected_force[worldid])
@@ -3436,6 +3448,244 @@ class SolverTest(parameterized.TestCase):
       _assert_eq(qacc_inc, qacc_full, f"qacc keyframe={keyframe}")
 
     self.assertTrue(total_any_changes, "no state changes detected across any keyframe")
+
+  @staticmethod
+  def _downdate_model_xml(
+    n_capsules: int,
+    friction: float,
+    jacobian: str,
+    extra_hinges: int = 0,
+  ) -> str:
+    """Articulated limb with well-conditioned H0 whose active set drops sharply after iter 1."""
+    solimp = "0.9 0.98 0.001"
+    geoms = []
+    for k in range(n_capsules):
+      z_off = -0.025 if k < 2 else -0.005 * (1 + (k % 3))
+      x = -0.20 + 0.40 * ((k % 10) / 9.0)
+      y = -0.15 + 0.30 * ((k // 10) / max(1, (n_capsules - 1) // 10))
+      geoms.append(
+        f'<geom name="c_{k}" type="capsule" size="0.03" '
+        f'fromto="{x:.4f} {y:.4f} {z_off:.4f} {x + 0.03:.4f} {y + 0.02:.4f} {z_off + 0.001:.4f}" '
+        f'contype="1" conaffinity="2" condim="3" friction="{friction} 0.005 0.0001" solimp="{solimp}"/>'
+      )
+    capsules = "\n".join(geoms)
+    # Shallow stabilizing contacts on base, j1, j2 eliminate any iter-0 kinematic nullspace
+    # (cond(H0) ~ 4.6e4) and also lift off after iter 1.
+    base_geoms = (
+      f'<geom name="b_c0" type="capsule" size="0.03" fromto="-0.08 -0.06 -0.005 0.08 0.06 -0.005" '
+      f'contype="1" conaffinity="2" condim="3" friction="{friction} 0.005 0.0001" solimp="{solimp}"/>\n'
+      f'<geom name="b_c1" type="capsule" size="0.03" fromto="-0.08 0.06 -0.005 0.08 -0.06 -0.005" '
+      f'contype="1" conaffinity="2" condim="3" friction="{friction} 0.005 0.0001" solimp="{solimp}"/>'
+    )
+    j1_geom = (
+      f'<geom name="j1_c" type="capsule" size="0.03" fromto="-0.02 -0.04 -0.005 0.02 0.04 -0.005" '
+      f'contype="1" conaffinity="2" condim="3" friction="{friction} 0.005 0.0001" solimp="{solimp}"/>'
+    )
+    j2_geom = (
+      f'<geom name="j2_c" type="capsule" size="0.03" fromto="-0.02 -0.04 -0.005 0.02 0.04 -0.005" '
+      f'contype="1" conaffinity="2" condim="3" friction="{friction} 0.005 0.0001" solimp="{solimp}"/>'
+    )
+    hinges = "\n".join(
+      f'<body name="aux_{i}" pos="-0.2 {0.02 * (i - extra_hinges // 2):.3f} 0.2">'
+      f'<joint name="aux_j_{i}" type="hinge" axis="0 1 0" armature="0.05"/>'
+      f'<inertial pos="0 0 0" mass="0.05" diaginertia="1e-3 1e-3 1e-3"/>'
+      f"</body>"
+      for i in range(extra_hinges)
+    )
+    return f"""
+      <mujoco>
+        <option timestep="0.005" iterations="50" ls_iterations="50" integrator="implicitfast"
+                cone="pyramidal" impratio="1" solver="Newton" jacobian="{jacobian}">
+          <flag eulerdamp="disable"/>
+        </option>
+        <worldbody>
+          <geom name="floor" type="plane" size="10 10 0.1" contype="2" conaffinity="1"
+                condim="3" friction="{friction} 0.005 0.0001"/>
+          <body name="base" pos="0 0 0.02">
+            <freejoint/>
+            <inertial pos="0 0 0" mass="5.0" diaginertia="0.05 0.05 0.05"/>
+            {base_geoms}
+            {hinges}
+            <body name="j1" pos="0.1 0 0">
+              <joint name="hinge_x" type="hinge" axis="1 0 0" armature="0.004"/>
+              <inertial pos="0 0 0" mass="0.05" diaginertia="1e-4 1e-4 1e-4"/>
+              {j1_geom}
+              <body name="j2" pos="0.1 0 0">
+                <joint name="hinge_y" type="hinge" axis="0 1 0" armature="0.004"/>
+                <inertial pos="0 0 0" mass="0.05" diaginertia="1e-4 1e-4 1e-4"/>
+                {j2_geom}
+                <body name="heavy_limb" pos="0.2 0 0">
+                  <joint name="hinge_z" type="hinge" axis="0 0 1" armature="0.004"/>
+                  <inertial pos="0 0 0" mass="10.0" diaginertia="0.2 0.2 0.2"/>
+                  {capsules}
+                </body>
+              </body>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+    """
+
+  @parameterized.product(
+    jacobian=("sparse", "dense"),
+    megakernel=(True, False),
+    nworld=(1, 2),
+  )
+  def test_incremental_hessian_downdate_rebuild(self, jacobian, megakernel, nworld):
+    """Massive active-set drop at ordinary friction rebuilds H instead of going NaN."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=self._downdate_model_xml(80, 0.30, jacobian),
+      nworld=nworld,
+      nconmax=2000,
+      njmax=4000,
+    )
+    ref_qacc = [mjd.qacc.copy()]
+    if nworld == 2:
+      mjd1 = copy.copy(mjd)
+      mjd1.qpos[2] += 0.004
+      mujoco.mj_forward(mjm, mjd1)
+      ref_qacc.append(mjd1.qacc.copy())
+      qpos = d.qpos.numpy()
+      qpos[1] = mjd1.qpos
+      d.qpos.assign(qpos)
+      mjw.fwd_position(m, d)
+      mjw.fwd_velocity(m, d)
+      mjw.fwd_actuation(m, d)
+      mjw.fwd_acceleration(m, d)
+
+    d.qacc_warmstart.zero_()
+    d.qacc.fill_(wp.inf)
+    d.solver_niter.fill_(-1)
+    with contextlib.ExitStack() as stack:
+      if not megakernel:
+        stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
+      if nworld == 2 and not megakernel:
+        with wp.ScopedCapture() as capture:
+          mjw.solve(m, d)
+        wp.capture_launch(capture.graph)
+      else:
+        mjw.solve(m, d)
+
+    qacc = d.qacc.numpy()
+    self.assertTrue(np.isfinite(qacc).all(), f"NaN/Inf qacc for {jacobian=}, {megakernel=}, {nworld=}")
+    for w in range(nworld):
+      scale = max(1.0, float(np.linalg.norm(ref_qacc[w])))
+      rel_err = float(np.linalg.norm(qacc[w] - ref_qacc[w])) / scale
+      self.assertLess(rel_err, 1e-3, f"world {w} qacc diverged from MuJoCo C: rel_err={rel_err:.2e}")
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+  @parameterized.product(
+    jacobian=("sparse", "dense"),
+    megakernel=(True, False),
+  )
+  def test_incremental_hessian_downdate_rebuild_multiwarp(self, jacobian, megakernel):
+    """Blocked nv > H_ONE_TILE_MAX megakernel (block_dim > 32) and multi-launch rebuild cleanly."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=self._downdate_model_xml(80, 0.30, jacobian, extra_hinges=40),
+      nworld=2,
+      nconmax=2000,
+      njmax=4000,
+    )
+    self.assertGreater(m.nv, types.H_ONE_TILE_MAX)
+    if d.qacc.device.is_cuda:
+      self.assertGreater(solver._megakernel_block_dim(m, d), 32)
+    mjd1 = copy.copy(mjd)
+    mjd1.qpos[2] += 0.004
+    mujoco.mj_forward(mjm, mjd1)
+    ref_qacc = [mjd.qacc.copy(), mjd1.qacc.copy()]
+    qpos = d.qpos.numpy()
+    qpos[1] = mjd1.qpos
+    d.qpos.assign(qpos)
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+    mjw.fwd_actuation(m, d)
+    mjw.fwd_acceleration(m, d)
+
+    d.qacc_warmstart.zero_()
+    d.qacc.fill_(wp.inf)
+    with contextlib.ExitStack() as stack:
+      if not megakernel:
+        stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
+      mjw.solve(m, d)
+
+    qacc = d.qacc.numpy()
+    self.assertTrue(np.isfinite(qacc).all(), f"NaN/Inf qacc for multiwarp {jacobian=}, {megakernel=}")
+    for w in range(2):
+      scale = max(1.0, float(np.linalg.norm(ref_qacc[w])))
+      rel_err = float(np.linalg.norm(qacc[w] - ref_qacc[w])) / scale
+      self.assertLess(rel_err, 1e-3, f"world {w} qacc diverged from MuJoCo C: rel_err={rel_err:.2e}")
+    self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+  @parameterized.parameters("sparse", "dense")
+  def test_incremental_hessian_downdate_friction_sweep(self, jacobian):
+    """Ordinary friction sweep stays finite and matches MuJoCo C after active-set drops."""
+    for friction in (0.20, 0.22, 0.25, 0.27, 0.30, 0.33, 0.36):
+      mjm, mjd, m, d = test_data.fixture(
+        xml=self._downdate_model_xml(80, friction, jacobian),
+        nconmax=2000,
+        njmax=4000,
+      )
+      d.qacc_warmstart.zero_()
+      d.qacc.fill_(wp.inf)
+      mjw.solve(m, d)
+      qacc = d.qacc.numpy()[0]
+      self.assertTrue(np.isfinite(qacc).all(), f"NaN/Inf qacc at {jacobian=}, {friction=}")
+      rel_err = float(np.linalg.norm(qacc - mjd.qacc)) / max(1.0, float(np.linalg.norm(mjd.qacc)))
+      self.assertLess(rel_err, 1e-3, f"qacc diverged at {jacobian=}, {friction=}: rel_err={rel_err:.2e}")
+
+  @parameterized.product(jacobian=("sparse", "dense"), nworld=(1, 2))
+  def test_incremental_hessian_dirty_nonfinite_fallback(self, jacobian, nworld):
+    """A dirty downdated H that causes non-finite Cholesky triggers exact H rebuild fallback."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.005" cone="pyramidal" solver="Newton" jacobian="{jacobian}"/>
+        <worldbody>
+          <geom name="floor" type="plane" size="5 5 .1"/>
+          <body pos="0 0 .045">
+            <freejoint/>
+            <geom type="box" size=".05 .05 .05" mass="1.0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2] -= 0.005
+      d.qpos.assign(qpos)
+      mjw.fwd_position(m, d)
+      mjw.fwd_velocity(m, d)
+      mjw.fwd_actuation(m, d)
+      mjw.fwd_acceleration(m, d)
+
+    d.qacc.zero_()
+    ctx = solver.create_solver_context(m, d)
+    solver.init_context(m, d, ctx, grad=True)
+    search_ref = ctx.search.numpy().copy()
+
+    # Poison world 0's H with negative entries while marking it dirty (< PRIMAL_MAX_DOWNDATE).
+    h_np = ctx.h.numpy()
+    h_np[0] = -100.0
+    ctx.h.assign(h_np)
+    downdates = np.zeros(nworld, dtype=np.int32)
+    downdates[0] = 1
+    ctx.h_downdate_count.assign(downdates)
+    ctx.quad_changed_count.zero_()
+    ctx.state_changed_count.fill_(1)
+    ctx.search.fill_(wp.inf)
+
+    solver._update_gradient_incremental(m, d, ctx, stable_fast=True)
+
+    search_actual = ctx.search.numpy()
+    self.assertTrue(np.isfinite(search_actual).all())
+    self.assertEqual(int(ctx.h_downdate_count.numpy()[0]), 0)
+    for w in range(nworld):
+      np.testing.assert_allclose(search_actual[w], search_ref[w], rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(search_actual[0], search_actual[1]))
 
   def test_elliptic_incremental_hessian(self):
     """The incremental base Hessian plus the cone contacts solves like the rebuild."""

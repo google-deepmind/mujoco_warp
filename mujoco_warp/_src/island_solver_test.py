@@ -2165,6 +2165,113 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertEqual(list(g.group_nv.numpy()[0, :ngroup]), [12, 6])
     self.assertEqual(list(g.group_dense.numpy()[0, :ngroup, 0]), [12, 6])
 
+  @parameterized.product(dense=(True, False), nworld=(1, 2))
+  def test_incremental_hessian_downdate_rebuild(self, dense, nworld):
+    """Island megakernel rebuilds H after massive active-set drops instead of going NaN."""
+    solimp = "0.9 0.98 0.001"
+    geoms = []
+    for k in range(80):
+      z_off = -0.025 if k < 2 else -0.005 * (1 + (k % 3))
+      x = -0.20 + 0.40 * ((k % 10) / 9.0)
+      y = -0.15 + 0.30 * ((k // 10) / max(1, 79 // 10))
+      geoms.append(
+        f'<geom name="c_{k}" type="capsule" size="0.03" '
+        f'fromto="{x:.4f} {y:.4f} {z_off:.4f} {x + 0.03:.4f} {y + 0.02:.4f} {z_off + 0.001:.4f}" '
+        f'contype="1" conaffinity="2" condim="3" friction="0.30 0.005 0.0001" solimp="{solimp}"/>'
+      )
+    capsules = "\n".join(geoms)
+    base_geoms = (
+      f'<geom name="b_c0" type="capsule" size="0.03" fromto="-0.08 -0.06 -0.005 0.08 0.06 -0.005" '
+      f'contype="1" conaffinity="2" condim="3" friction="0.30 0.005 0.0001" solimp="{solimp}"/>\n'
+      f'<geom name="b_c1" type="capsule" size="0.03" fromto="-0.08 0.06 -0.005 0.08 -0.06 -0.005" '
+      f'contype="1" conaffinity="2" condim="3" friction="0.30 0.005 0.0001" solimp="{solimp}"/>'
+    )
+    j1_geom = (
+      f'<geom name="j1_c" type="capsule" size="0.03" fromto="-0.02 -0.04 -0.005 0.02 0.04 -0.005" '
+      f'contype="1" conaffinity="2" condim="3" friction="0.30 0.005 0.0001" solimp="{solimp}"/>'
+    )
+    j2_geom = (
+      f'<geom name="j2_c" type="capsule" size="0.03" fromto="-0.02 -0.04 -0.005 0.02 0.04 -0.005" '
+      f'contype="1" conaffinity="2" condim="3" friction="0.30 0.005 0.0001" solimp="{solimp}"/>'
+    )
+    n_trees = (island.MIN_NV // 6) + 2
+    extra = "\n".join(
+      f'<body name="t_{t}" pos="{2.0 + 0.5 * t:.2f} 0 0.04"><freejoint/>'
+      f'<geom type="sphere" size="0.05" mass="1.0" contype="1" conaffinity="2" '
+      f'condim="3" friction="0.30 0.005 0.0001"/></body>'
+      for t in range(n_trees)
+    )
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.005" iterations="50" ls_iterations="50" integrator="implicitfast"
+                cone="pyramidal" impratio="1" solver="Newton" jacobian="sparse">
+          <flag eulerdamp="disable"/>
+        </option>
+        <worldbody>
+          <geom name="floor" type="plane" size="20 20 0.1" contype="2" conaffinity="1"
+                condim="3" friction="0.30 0.005 0.0001"/>
+          <body name="base" pos="0 0 0.02">
+            <freejoint/>
+            <inertial pos="0 0 0" mass="5.0" diaginertia="0.05 0.05 0.05"/>
+            {base_geoms}
+            <body name="j1" pos="0.1 0 0">
+              <joint name="hinge_x" type="hinge" axis="1 0 0" armature="0.004"/>
+              <inertial pos="0 0 0" mass="0.05" diaginertia="1e-4 1e-4 1e-4"/>
+              {j1_geom}
+              <body name="j2" pos="0.1 0 0">
+                <joint name="hinge_y" type="hinge" axis="0 1 0" armature="0.004"/>
+                <inertial pos="0 0 0" mass="0.05" diaginertia="1e-4 1e-4 1e-4"/>
+                {j2_geom}
+                <body name="heavy_limb" pos="0.2 0 0">
+                  <joint name="hinge_z" type="hinge" axis="0 0 1" armature="0.004"/>
+                  <inertial pos="0 0 0" mass="10.0" diaginertia="0.2 0.2 0.2"/>
+                  {capsules}
+                </body>
+              </body>
+            </body>
+          </body>
+          {extra}
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=2000,
+      njmax=4000,
+    )
+    self.assertTrue(island.island_rows(m))
+
+    ref_qacc = [mjd.qacc.copy()]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      mjd1.qpos[:] = mjd.qpos
+      mjd1.qpos[2] += 0.004
+      mujoco.mj_forward(mjm, mjd1)
+      ref_qacc.append(mjd1.qacc.copy())
+      qpos = d.qpos.numpy()
+      qpos[1] = mjd1.qpos
+      d.qpos.assign(qpos)
+    with mock.patch.object(island, "_DENSE", dense):
+      mjw.fwd_position(m, d)
+      mjw.fwd_velocity(m, d)
+      mjw.fwd_actuation(m, d)
+      mjw.fwd_acceleration(m, d)
+    self.assertTrue(island.rows_in_island_order(d))
+
+    d.qacc_warmstart.zero_()
+    _prefill(d)
+    with _megakernel_groups():
+      island_solver.solve(m, d)
+
+    qacc = d.qacc.numpy()
+    self.assertTrue(np.isfinite(qacc).all())
+    for w in range(nworld):
+      scale = max(1.0, float(np.linalg.norm(ref_qacc[w])))
+      rel_err = float(np.linalg.norm(qacc[w] - ref_qacc[w])) / scale
+      self.assertLess(rel_err, 1e-3, f"world {w} qacc diverged from MuJoCo C: rel_err={rel_err:.2e}")
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
 
 if __name__ == "__main__":
   absltest.main()

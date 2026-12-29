@@ -3429,6 +3429,14 @@ class SolverContext:
   # sparse elliptic Newton: first rows of the contacts in the cone's middle zone per world, where
   # ctx.h is the incremental base Hessian without their curvature (None otherwise)
   cone_ids: Optional[wp.array] = None
+  # incremental Newton Hessian downdate tracking and per-world rebuild fallback buffers
+  quad_downdate_count: Optional[wp.array[int]] = None
+  h_downdate_count: Optional[wp.array[int]] = None
+  h_inc_count: Optional[wp.array[int]] = None
+  h_skip_rebuild: Optional[wp.array[bool]] = None
+  h_rebuild_any: Optional[wp.array[int]] = None
+  h_skip_fallback: Optional[wp.array[bool]] = None
+  h_fallback_any: Optional[wp.array[int]] = None
   # only allocated when the sparse-tile pattern is detected from the values of H
   h_tile_nz: Optional[wp.array3d[int]] = None
   h_row_mask: Optional[wp.array3d[wp.uint64]] = None
