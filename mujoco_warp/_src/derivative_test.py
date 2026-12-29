@@ -1288,6 +1288,177 @@ class DerivativeTest(parameterized.TestCase):
 
     _assert_eq(mjw_rne, -mjm.opt.timestep * mj_qDeriv, f"RNE {xml_name}")
 
+  @parameterized.product(nworld=(1, 2), enable_sleep=(False, True))
+  def test_rne_vel_idsva(self, nworld, enable_sleep):
+    """Tests IDSVA deriv_rne_vel across multi-joint, welded, free, sleep, and batching."""
+    sleep_attr = ' sleep="enable"' if enable_sleep else ""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.01">
+          <flag constraint="disable"{sleep_attr}/>
+        </option>
+        <worldbody>
+          <body mocap="true" pos="-0.5 0 0">
+            <geom size="0.03"/>
+          </body>
+          <body pos="0.2 -0.1 0.5">
+            <geom size="0.05"/>
+            <body name="multi" pos="0.1 0 0">
+              <joint type="slide" axis="1 0 0"/>
+              <joint axis="0 1 0" armature="0.01"/>
+              <joint axis="1 0 0" armature="0.01"/>
+              <joint type="ball"/>
+              <geom type="capsule" size="0.02" fromto="0 0 0 0.15 0 0" mass="0.6"/>
+              <body pos="0.15 0.04 -0.02">
+                <geom type="box" size="0.03 0.02 0.04" mass="0.4"/>
+              </body>
+              <body pos="0.2 0 0"/>
+            </body>
+            <body name="asleep_root" pos="-0.2 0.1 0">
+              <joint axis="0 1 0"/>
+              <geom size="0.04" mass="0.5"/>
+              <body pos="0 0 -0.12">
+                <joint type="ball"/>
+                <geom type="capsule" size="0.015" fromto="0 0 0 0 0 -0.1" mass="0.3"/>
+              </body>
+            </body>
+          </body>
+          <body name="free_root" pos="0 0.4 0.8">
+            <freejoint/>
+            <geom type="box" size="0.06 0.04 0.03" pos="0.02 -0.01 0.01" mass="1.2"/>
+            <body pos="0.08 0 0">
+              <joint type="ball"/>
+              <geom type="capsule" size="0.015" fromto="0 0 0 0.12 0 0" mass="0.35"/>
+              <body pos="0.12 0 0">
+                <joint axis="0 1 0"/>
+                <geom type="capsule" size="0.015" fromto="0 0 0 0 0.1 0" mass="0.25"/>
+                <body pos="0 0.1 0">
+                  <joint type="slide"/>
+                  <geom size="0.025" mass="0.2"/>
+                </body>
+              </body>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+
+    asleep_tid = int(mjm.body_treeid[mjm.body("asleep_root").id])
+    asleep_dofs = mjm.dof_treeid == asleep_tid
+
+    # Populate distinct closed-form states; leave the sleeping tree at rest when sleep is enabled.
+    qpos = np.repeat(mjm.qpos0[None, :], nworld, axis=0).astype(np.float32)
+    qvel = np.zeros((nworld, mjm.nv), dtype=np.float32)
+    for w in range(nworld):
+      s = 1.0 + 0.35 * w
+      qpos[w, 0] = 0.08 * s
+      qpos[w, 1] = 0.45 * s
+      qpos[w, 2] = -0.35 * s
+      q_ball = np.array([1.0, 0.2 * s, -0.3 * s, 0.15 * s], dtype=np.float32)
+      qpos[w, 3:7] = q_ball / np.linalg.norm(q_ball)
+      if not enable_sleep:
+        qpos[w, 7] = -0.5 * s
+        q_s = np.array([1.0, -0.15 * s, 0.25 * s, -0.2 * s], dtype=np.float32)
+        qpos[w, 8:12] = q_s / np.linalg.norm(q_s)
+      qpos[w, 12:15] = np.array([0.1 * s, 0.4 - 0.1 * s, 0.8 + 0.05 * s], dtype=np.float32)
+      q_f = np.array([1.0, 0.25 * s, 0.1 * s, -0.35 * s], dtype=np.float32)
+      qpos[w, 15:19] = q_f / np.linalg.norm(q_f)
+      q_fb = np.array([1.0, -0.2 * s, 0.3 * s, 0.1 * s], dtype=np.float32)
+      qpos[w, 19:23] = q_fb / np.linalg.norm(q_fb)
+      qpos[w, 23] = 0.6 * s
+      qpos[w, 24] = -0.04 * s
+
+      base_v = np.linspace(-2.4, 2.8, mjm.nv, dtype=np.float32) * s + 0.5 * w
+      if enable_sleep:
+        base_v[asleep_dofs] = 0.0
+      qvel[w] = base_v
+
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    mjw.forward(m, d)
+
+    di = m.qD_fullm_i.numpy()
+    asleep_elem = (mjm.dof_treeid[di] == asleep_tid) if enable_sleep else np.zeros(m.nD, dtype=bool)
+    if enable_sleep:
+      tree_awake = d.tree_awake.numpy()
+      tree_awake[:, asleep_tid] = 0
+      d.tree_awake.assign(tree_awake)
+      # Poison static, mocap, and sleeping kinematics so any accidental read triggers NaN/mismatch.
+      skip_bodies = (mjm.body_treeid < 0) | (mjm.body_treeid == asleep_tid)
+      for arr in (d.cinert, d.crb, d.cvel):
+        host = arr.numpy()
+        host[:, skip_bodies] = np.nan
+        arr.assign(host)
+      cdof_dot = d.cdof_dot.numpy()
+      cdof_dot[:, asleep_dofs] = np.nan
+      d.cdof_dot.assign(cdof_dot)
+
+    zero_out = np.zeros((nworld, m.nD), dtype=np.float32)
+    zero_out[:, asleep_elem] = np.inf
+
+    out = wp.array(zero_out, dtype=float)
+    m.opt.deterministic = types.DeterminismType.NONE
+    derivative.deriv_rne_vel(m, d, out)
+    actual = out.numpy()
+
+    out_det = wp.array(zero_out, dtype=float)
+    m.opt.deterministic = types.DeterminismType.ATOMICS
+    derivative.deriv_rne_vel(m, d, out_det)
+    np.testing.assert_array_equal(actual, out_det.numpy())
+
+    # Verify accumulation onto a nonzero buffer separately so base_out cannot mask parity error.
+    base_out = np.broadcast_to((0.125 + 0.005 * np.arange(m.nD, dtype=np.float32))[None, :], (nworld, m.nD)).copy()
+    base_out[:, asleep_elem] = np.inf
+    out_acc = wp.array(base_out, dtype=float)
+    m.opt.deterministic = types.DeterminismType.NONE
+    derivative.deriv_rne_vel(m, d, out_acc)
+    actual_acc = out_acc.numpy()
+    np.testing.assert_allclose(
+      actual_acc[:, ~asleep_elem],
+      base_out[:, ~asleep_elem] + actual[:, ~asleep_elem],
+      rtol=1e-6,
+      atol=1e-6,
+    )
+    if enable_sleep:
+      self.assertTrue(np.all(np.isposinf(actual_acc[:, asleep_elem])))
+
+    mjm.opt.integrator = mujoco.mjtIntegrator.mjINT_IMPLICIT
+    for w in range(nworld):
+      mjd = mujoco.MjData(mjm)
+      mjd.qpos[:] = qpos[w]
+      mjd.qvel[:] = qvel[w]
+      mujoco.mj_forward(mjm, mjd)
+      mujoco.mj_implicit(mjm, mjd)
+      np.testing.assert_allclose(actual[w, ~asleep_elem], -mjm.opt.timestep * mjd.qDeriv[~asleep_elem], rtol=1e-5, atol=1e-5)
+      if enable_sleep:
+        self.assertTrue(np.all(np.isposinf(actual[w, asleep_elem])))
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(actual[0, ~asleep_elem], actual[1, ~asleep_elem]))
+
+  def test_rne_vel_no_dofs(self):
+    """Tests deriv_rne_vel is a safe no-op on models with zero DOFs."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body pos="0 0 1">
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nconmax=0,
+      njmax=0,
+    )
+    out = wp.empty((1, 0), dtype=float)
+    derivative.deriv_rne_vel(m, d, out)
+
   def test_passive_derivatives(self):
     """Tests derivatives for passive forces (joint and tendon stiffness/damping)."""
     xml = """

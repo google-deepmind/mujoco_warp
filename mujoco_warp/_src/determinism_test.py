@@ -264,8 +264,6 @@ _TREE_CASES = (
       "derivative._qderiv_box_fluid",
       "derivative._qderiv_ellipsoid_fluid",
       "derivative._qderiv_tendon_damping",
-      "derivative.deriv_rne_body2jnt_sparse",
-      "derivative.deriv_rne_cfrcbody_backward",
     ),
   ),
   dict(testcase_name="implicitfast", overrides={"opt.integrator": "IMPLICITFAST"}, covers=()),
