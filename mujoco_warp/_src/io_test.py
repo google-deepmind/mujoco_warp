@@ -3067,6 +3067,26 @@ class IOTest(parameterized.TestCase):
         f"Kernels were re-created on a subsequent step call: {created_kernels}",
       )
 
+  def test_reset_and_state_kernel_recompilation(self):
+    """Test that subsequent resets and state copies do not trigger kernel recompilation."""
+    # with sleep, reset_data also clears the island groups
+    mjm, _, m, d = test_data.fixture("pendula.xml", overrides={"opt.enableflags": types.EnableBit.SLEEP})
+    mask = wp.ones(d.nworld, dtype=bool)
+    state = wp.zeros((d.nworld, mujoco.mj_stateSize(mjm, mujoco.mjtState.mjSTATE_INTEGRATION)), dtype=float)
+
+    def reset_and_copy():
+      mjwarp.reset_data(m, d)
+      mjwarp.reset_data(m, d, reset=mask)
+      mjwarp.reset_data_keyframe(m, d, 0)
+      for active in (None, mask):
+        mjwarp.get_state(m, d, state, types.State.INTEGRATION, active=active)
+        mjwarp.set_state(m, d, state, types.State.INTEGRATION, active=active)
+
+    reset_and_copy()
+    with mock.patch.object(wp.Kernel, "__init__", autospec=True, side_effect=wp.Kernel.__init__) as init:
+      reset_and_copy()
+    init.assert_not_called()
+
   def test_flex_equality_sleep_error(self):
     """Verify loading flex equality with sleep raises NotImplementedError."""
     xml = """

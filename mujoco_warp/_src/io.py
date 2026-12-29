@@ -4666,50 +4666,53 @@ def get_data_into(
     result.map_iefc2efc[:niefc] = old_to_new[d.map_iefc2efc.numpy()[world_id, :niefc]]
 
 
-def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
-  """Clear data, set defaults; optionally by world.
-
-  Args:
-    m: The model containing kinematic and dynamic information (device).
-    d: The data object containing the current state and output arrays (device).
-    reset: Per-world bitmask (bool or integer array). Reset if nonzero/True.
-
-  Raises:
-    ValueError: If reset is specified but its shape is not (d.nworld,) or its
-      dtype is not bool or integer.
-  """
-  sleep_enabled = bool(m.opt.enableflags & types.EnableBit.SLEEP)
-
+@warp_util.cache_kernel
+def _reset_xfrc_applied(check_reset: bool):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def reset_xfrc_applied(reset_in: wp.array[bool], xfrc_applied_out: wp.array2d[wp.spatial_vector]):
     worldid, bodyid, elemid = wp.tid()
 
-    if wp.static(reset is not None):
+    if wp.static(check_reset):
       if not reset_in[worldid]:
         return
 
     xfrc_applied_out[worldid, bodyid][elemid] = 0.0
 
+  return reset_xfrc_applied
+
+
+@warp_util.cache_kernel
+def _reset_ngroup(check_reset: bool):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def reset_ngroup(reset_in: wp.array[bool], ngroup_out: wp.array[int]):
     worldid = wp.tid()
 
-    if wp.static(reset is not None):
+    if wp.static(check_reset):
       if not reset_in[worldid]:
         return
 
     ngroup_out[worldid] = 0
 
+  return reset_ngroup
+
+
+@warp_util.cache_kernel
+def _reset_M(check_reset: bool):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def reset_M(reset_in: wp.array[bool], M_out: wp.array2d[float]):
     worldid, elemid = wp.tid()
 
-    if wp.static(reset is not None):
+    if wp.static(check_reset):
       if not reset_in[worldid]:
         return
 
     M_out[worldid, elemid] = 0.0
 
+  return reset_M
+
+
+@warp_util.cache_kernel
+def _reset_nworld(check_reset: bool):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def reset_nworld(
     # Model:
@@ -4760,7 +4763,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
   ):
     worldid = wp.tid()
 
-    if wp.static(reset is not None):
+    if wp.static(check_reset):
       if not reset_in[worldid]:
         return
 
@@ -4802,6 +4805,11 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
       userdata_out[worldid, i] = 0.0
     overflow_out[worldid] = 0
 
+  return reset_nworld
+
+
+@warp_util.cache_kernel
+def _reset_mocap(check_reset: bool):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def reset_mocap(
     # Model:
@@ -4816,7 +4824,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
   ):
     worldid, bodyid = wp.tid()
 
-    if wp.static(reset is not None):
+    if wp.static(check_reset):
       if not reset_in[worldid]:
         return
 
@@ -4826,6 +4834,11 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
       mocap_pos_out[worldid, mocapid] = body_pos[worldid % body_pos.shape[0], bodyid]
       mocap_quat_out[worldid, mocapid] = body_quat[worldid % body_quat.shape[0], bodyid]
 
+  return reset_mocap
+
+
+@warp_util.cache_kernel
+def _reset_contact(check_reset: bool):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def reset_contact(
     # Data in:
@@ -4860,7 +4873,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
       return
 
     worldid = contact_worldid_out[conid]
-    if wp.static(reset is not None):
+    if wp.static(check_reset):
       if worldid >= 0:
         if not reset_in[worldid]:
           return
@@ -4889,6 +4902,11 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
     contact_adhesion_out[conid] = 0.0
     contact_surfacevel_out[conid] = wp.vec3(0.0)
 
+  return reset_contact
+
+
+@warp_util.cache_kernel
+def _reset_sleep(check_reset: bool):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def reset_sleep(
     # Model:
@@ -4909,7 +4927,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
   ):
     worldid, elemid = wp.tid()
 
-    if wp.static(reset is not None):
+    if wp.static(check_reset):
       if not reset_in[worldid]:
         return
 
@@ -4930,6 +4948,11 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
     if elemid < nv:
       dof_awake_ind_out[worldid, elemid] = elemid
 
+  return reset_sleep
+
+
+@warp_util.cache_kernel
+def _reset_plastic(check_reset: bool):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def reset_plastic(
     # Model:
@@ -4949,7 +4972,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
   ):
     worldid = wp.tid()
 
-    if wp.static(reset is not None):
+    if wp.static(check_reset):
       if not reset_in[worldid]:
         return
 
@@ -4974,6 +4997,11 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
         plastic_out[worldid, padr + 0] = lengthspring[0]
         plastic_out[worldid, padr + 1] = lengthspring[1]
 
+  return reset_plastic
+
+
+@warp_util.cache_kernel
+def _reset_capstan(check_reset: bool):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def reset_capstan(
     # Model:
@@ -4990,7 +5018,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
   ):
     worldid = wp.tid()
 
-    if wp.static(reset is not None):
+    if wp.static(check_reset):
       if not reset_in[worldid]:
         return
 
@@ -5001,6 +5029,24 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
     for i in range(ncapblock):
       capblock_efcadr_out[worldid, i] = -1
       capblock_num_out[worldid, i] = 0
+
+  return reset_capstan
+
+
+def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
+  """Clear data, set defaults; optionally by world.
+
+  Args:
+    m: The model containing kinematic and dynamic information (device).
+    d: The data object containing the current state and output arrays (device).
+    reset: Per-world bitmask (bool or integer array). Reset if nonzero/True.
+
+  Raises:
+    ValueError: If reset is specified but its shape is not (d.nworld,) or its
+      dtype is not bool or integer.
+  """
+  sleep_enabled = bool(m.opt.enableflags & types.EnableBit.SLEEP)
+  check_reset = reset is not None
 
   if reset is None:
     reset_input = wp.ones(d.nworld, dtype=bool)
@@ -5017,9 +5063,9 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
   else:
     raise ValueError(f"reset must be None or a wp.array, got {type(reset)}.")
 
-  wp.launch(reset_xfrc_applied, dim=(d.nworld, m.nbody, 6), inputs=[reset_input], outputs=[d.xfrc_applied])
+  wp.launch(_reset_xfrc_applied(check_reset), dim=(d.nworld, m.nbody, 6), inputs=[reset_input], outputs=[d.xfrc_applied])
   wp.launch(
-    reset_M,
+    _reset_M(check_reset),
     dim=(d.nworld, d.M.shape[1]),
     inputs=[reset_input],
     outputs=[d.M],
@@ -5027,7 +5073,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
 
   # set mocap_pos/quat = body_pos/quat for mocap bodies
   wp.launch(
-    reset_mocap,
+    _reset_mocap(check_reset),
     dim=(d.nworld, m.nbody),
     inputs=[m.body_mocapid, m.body_pos, m.body_quat, reset_input],
     outputs=[d.mocap_pos, d.mocap_quat],
@@ -5035,7 +5081,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
 
   # clear contacts
   wp.launch(
-    reset_contact,
+    _reset_contact(check_reset),
     dim=d.naconmax,
     inputs=[d.nacon, reset_input, d.contact.efc_address.shape[1]],
     outputs=[
@@ -5062,7 +5108,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
   )
 
   wp.launch(
-    reset_sleep,
+    _reset_sleep(check_reset),
     dim=(d.nworld, max(m.ntree, m.nbody, m.nv)),
     inputs=[m.nv, m.nbody, m.ntree, m.body_mocapid, m.body_treeid, types.MJ_MINAWAKE, reset_input],
     outputs=[
@@ -5075,7 +5121,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
   )
 
   wp.launch(
-    reset_nworld,
+    _reset_nworld(check_reset),
     dim=d.nworld,
     inputs=[
       m.nq,
@@ -5129,7 +5175,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
 
   if m.nplastic > 0:
     wp.launch(
-      reset_plastic,
+      _reset_plastic(check_reset),
       dim=d.nworld,
       inputs=[
         m.njnt,
@@ -5150,11 +5196,11 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
   if reset is None:
     d.island_order = False
   if d.island_groups.ngroup.shape[0] == d.nworld:
-    wp.launch(reset_ngroup, dim=d.nworld, inputs=[reset_input], outputs=[d.island_groups.ngroup])
+    wp.launch(_reset_ngroup(check_reset), dim=d.nworld, inputs=[reset_input], outputs=[d.island_groups.ngroup])
 
   if m.ncap > 0:
     wp.launch(
-      reset_capstan,
+      _reset_capstan(check_reset),
       dim=d.nworld,
       inputs=[m.nactuator, m.ntendon, m.ncapblock, reset_input],
       outputs=[d.actuator_force, d.ten_tref, d.capblock_efcadr, d.capblock_num],
@@ -5197,6 +5243,53 @@ def reset_data_keyframe(m: types.Model, d: types.Data, key: int | wp.array):
   else:
     raise ValueError(f"key must be an int or a wp.array, got {type(key)}.")
 
+  reset_mask = wp.empty(d.nworld, dtype=bool)
+  wp.launch(
+    _valid_key_mask(),
+    dim=d.nworld,
+    inputs=[m.nkey, key_input],
+    outputs=[reset_mask],
+  )
+
+  # Call normal reset using the mask
+  reset_data(m, d, reset_mask)
+
+  wp.launch(
+    _reset_keyframe_data(),
+    dim=d.nworld,
+    inputs=[
+      m.nq,
+      m.nv,
+      m.nu,
+      m.na,
+      m.nmocap,
+      m.nplastic,
+      m.key_time,
+      m.key_qpos,
+      m.key_qvel,
+      m.key_act,
+      m.key_mpos,
+      m.key_mquat,
+      m.key_ctrl,
+      m.key_plastic,
+      key_input,
+      reset_mask,
+    ],
+    outputs=[
+      d.time,
+      d.qpos,
+      d.qvel,
+      d.act,
+      d.plastic,
+      d.ctrl,
+      d.mocap_pos,
+      d.mocap_quat,
+    ],
+  )
+
+
+@warp_util.cache_kernel
+def _valid_key_mask():
   # Worlds whose keyframe index is out of bounds are left untouched.
   @wp.kernel(module="unique", enable_backward=False)
   def valid_key_mask(
@@ -5211,17 +5304,11 @@ def reset_data_keyframe(m: types.Model, d: types.Data, key: int | wp.array):
     key = key_in[worldid]
     mask_out[worldid] = key >= 0 and key < nkey
 
-  reset_mask = wp.empty(d.nworld, dtype=bool)
-  wp.launch(
-    valid_key_mask,
-    dim=d.nworld,
-    inputs=[m.nkey, key_input],
-    outputs=[reset_mask],
-  )
+  return valid_key_mask
 
-  # Call normal reset using the mask
-  reset_data(m, d, reset_mask)
 
+@warp_util.cache_kernel
+def _reset_keyframe_data():
   # Set time, qpos, qvel, act, ctrl, mocap_pos, mocap_quat, plastic from the keyframe.
   @wp.kernel(module="unique", enable_backward=False)
   def reset_keyframe_data(
@@ -5274,38 +5361,7 @@ def reset_data_keyframe(m: types.Model, d: types.Data, key: int | wp.array):
     for i in range(nplastic):
       plastic_out[worldid, i] = key_plastic[key, i]
 
-  wp.launch(
-    reset_keyframe_data,
-    dim=d.nworld,
-    inputs=[
-      m.nq,
-      m.nv,
-      m.nu,
-      m.na,
-      m.nmocap,
-      m.nplastic,
-      m.key_time,
-      m.key_qpos,
-      m.key_qvel,
-      m.key_act,
-      m.key_mpos,
-      m.key_mquat,
-      m.key_ctrl,
-      m.key_plastic,
-      key_input,
-      reset_mask,
-    ],
-    outputs=[
-      d.time,
-      d.qpos,
-      d.qvel,
-      d.act,
-      d.plastic,
-      d.ctrl,
-      d.mocap_pos,
-      d.mocap_quat,
-    ],
-  )
+  return reset_keyframe_data
 
 
 def override_model(model: types.Model | mujoco.MjModel, overrides: dict[str, Any] | Sequence[str]):
