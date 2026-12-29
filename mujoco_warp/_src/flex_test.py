@@ -7455,12 +7455,215 @@ class FlexContactParityTest(parameterized.TestCase):
     mjw.collision(m, d)
 
     self.assertTrue(np.all(d.overflow.numpy() == 0))
-    _run_c_flex_collision(mjm, mjd)
-    self.assertEqual(mjd.ncon, 1)
-
     w_contacts = self._get_sorted_contacts(d, int(d.nacon.numpy()[0]), world_idx=0, is_warp=True)
-    m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
-    self._assert_contact_parity(w_contacts, m_contacts, atol=1e-4)
+    # Box half-thickness 0.012 puts elem 1 within the 0.008 combined margin too.
+    expected_ncon = 2 if section == "box" else 1
+    self.assertEqual(len(w_contacts), expected_ncon)
+    # TODO(team): remove once mujoco >= 4.2.1 is required.
+    if section != "box" or util_pkg.check_version("mujoco>=4.2.1"):
+      _run_c_flex_collision(mjm, mjd)
+      self.assertEqual(mjd.ncon, expected_ncon)
+      m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
+      if section == "box":
+        # Each box top edge is parallel to y in [0.014, 0.026], so 1-pt CCD pos[1] is non-unique.
+        for i, (wc, mc) in enumerate(zip(w_contacts, m_contacts)):
+          msg = f"Contact {i}"
+          np.testing.assert_allclose(wc["dist"], mc["dist"], atol=1e-4, err_msg=msg)
+          np.testing.assert_allclose(wc["includemargin"], mc["includemargin"], atol=1e-4, err_msg=msg)
+          np.testing.assert_allclose(wc["pos"][[0, 2]], mc["pos"][[0, 2]], atol=1e-4, err_msg=msg)
+          self.assertLessEqual(abs(float(wc["pos"][1]) - 0.02), 0.006 + 1e-4, msg=msg)
+          np.testing.assert_allclose(wc["frame"], mc["frame"], atol=1e-3, err_msg=msg)
+          for key in ("geom", "flex", "elem", "vert"):
+            np.testing.assert_equal(wc[key], mc[key], err_msg=f"{msg} {key}")
+      else:
+        self._assert_contact_parity(w_contacts, m_contacts, atol=1e-4)
+
+  @parameterized.parameters(1, 2)
+  def test_rod_box_ccd_uses_oriented_box(self, nworld):
+    """Box-section 1D flex rods collide as oriented boxes in CCD and dedup."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="bar"
+                vertex="-0.02 -0.004 -0.004  0.02 -0.004 -0.004
+                        -0.02  0.004 -0.004  0.02  0.004 -0.004
+                        -0.02 -0.004  0.004  0.02 -0.004  0.004
+                        -0.02  0.004  0.004  0.02  0.004  0.004"/>
+          <mesh name="tiny"
+                vertex="-0.004 -0.004 -0.004  0.004 -0.004 -0.004
+                        -0.004  0.004 -0.004  0.004  0.004 -0.004
+                        -0.004 -0.004  0.004  0.004 -0.004  0.004
+                        -0.004  0.004  0.004  0.004  0.004  0.004"/>
+        </asset>
+        <worldbody>
+          <geom name="cyl0" type="cylinder" size="0.004 0.02" pos="-0.05 0.015 0.006" euler="0 90 0"/>
+          <geom name="ell0" type="ellipsoid" size="0.02 0.004 0.004" pos="0.05 0.015 0.006"/>
+          <geom name="msh0" type="mesh" mesh="bar" pos="-0.05 -0.015 0.006"/>
+          <geom name="cyl_m" type="cylinder" size="0.004 0.02" pos="0.05 -0.015 0.009" euler="0 90 0" margin="0.005"/>
+          <geom name="ell_m" type="ellipsoid" size="0.02 0.004 0.004" pos="-0.05 0.015 -0.009" margin="0.005"/>
+          <geom name="msh_m" type="mesh" mesh="bar" pos="0.05 0.015 -0.009" margin="0.005"/>
+          <geom name="twist_ell" type="ellipsoid" size="0.004 0.004 0.004" pos="-0.05 0 0.023"/>
+          <geom name="wide_ell" type="ellipsoid" size="0.004 0.004 0.004" pos="0.99 0.075 0.006"/>
+          <geom name="wide_msh" type="mesh" mesh="tiny" pos="1.01 -0.075 0.006"/>
+          <geom name="seam_ell" type="ellipsoid" size="0.004 0.004 0.004" pos="0 0.015 0.006"/>
+          <geom name="bent_ell" type="ellipsoid" size="0.008 0.2 0.02" pos="2 0 -0.0355"/>
+          <flexcomp name="ft_before" type="direct" dim="3" radius="0.003" mass="1"
+                    point="2.92 0.012 0.005  2.98 0.012 0.005  2.95 0.030 0.005  2.95 0.018 0.005"
+                    element="0 1 2 3">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="rod" type="grid" count="3 1 1" spacing="0.1 0.1 0.1" radius="0.003" dim="1" mass="100">
+            <contact selfcollide="none"/>
+            <elasticity young="1e7" shear="4e6" section="box" sectionsize="0.02 0.003"/>
+          </flexcomp>
+          <flexcomp name="wide_rod" type="grid" count="3 1 1" spacing="0.02 0.02 0.02" pos="1 0 0"
+                    radius="0.003" dim="1" mass="100">
+            <contact selfcollide="none"/>
+            <elasticity young="1e7" shear="4e6" section="box" sectionsize="0.08 0.003"/>
+          </flexcomp>
+          <flexcomp name="seam_rod" type="grid" count="3 1 1" spacing="0.1 0.1 0.1" pos="2 0 0"
+                    radius="0.003" dim="1" mass="100">
+            <contact selfcollide="none"/>
+            <elasticity young="1e7" shear="4e6" section="box" sectionsize="0.02 0.003"/>
+          </flexcomp>
+          <flexcomp name="rod_3d1d" type="grid" count="3 1 1" spacing="0.1 0.1 0.1" pos="3 0 0"
+                    radius="0.003" dim="1" mass="100">
+            <contact selfcollide="none"/>
+            <elasticity young="1e7" shear="4e6" section="box" sectionsize="0.02 0.003"/>
+          </flexcomp>
+          <flexcomp name="rod_1d3d" type="grid" count="3 1 1" spacing="0.1 0.1 0.1" pos="4 0 0"
+                    radius="0.003" dim="1" mass="100">
+            <contact selfcollide="none"/>
+            <elasticity young="1e7" shear="4e6" section="box" sectionsize="0.02 0.003"/>
+          </flexcomp>
+          <flexcomp name="ft_after" type="direct" dim="3" radius="0.003" mass="1"
+                    point="3.92 0.012 0.005  3.98 0.012 0.005  3.95 0.030 0.005  3.95 0.018 0.005"
+                    element="0 1 2 3">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=64,
+    )
+
+    def vert_qadr(flex_name, v):
+      fid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, flex_name)
+      bid = int(mjm.flex_vertbodyid[int(mjm.flex_vertadr[fid]) + v])
+      return int(mjm.jnt_qposadr[int(mjm.body_jntadr[bid])])
+
+    def run_warp(qp):
+      d.qpos.assign(qp)
+      _reset_flex_contacts(d)
+      d.contact.flex.fill_(-1)
+      d.contact.includemargin.fill_(wp.inf)
+      d.overflow.zero_()
+      mjw.kinematics(m, d)
+      mjw.flex(m, d)
+      mjw.collision(m, d)
+      self.assertTrue(np.all(d.overflow.numpy() == 0))
+      return self._get_sorted_contacts_per_world(d, nworld)
+
+    qpos = d.qpos.numpy().copy()
+    dz1 = 0.0005
+    if nworld == 2:
+      for rname in ("rod", "wide_rod", "seam_rod", "rod_3d1d", "rod_1d3d"):
+        for v in range(3):
+          qpos[1, vert_qadr(rname, v) + 2] += dz1
+
+    wc_all = run_warp(qpos)
+    geom_specs = {
+      "cyl0": (-0.001, -1.0),
+      "ell0": (-0.001, -1.0),
+      "msh0": (-0.001, -1.0),
+      "cyl_m": (0.002, -1.0),
+      "ell_m": (0.002, 1.0),
+      "msh_m": (0.002, 1.0),
+      "wide_ell": (-0.001, -1.0),
+      "wide_msh": (-0.001, -1.0),
+      "seam_ell": (-0.001, -1.0),
+    }
+    gids = {k: mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, k) for k in (*geom_specs, "twist_ell", "bent_ell")}
+    f_ft_b = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "ft_before")
+    f_r_b = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "rod_3d1d")
+    f_r_a = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "rod_1d3d")
+    f_ft_a = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "ft_after")
+
+    dists_by_world = []
+    for w in range(nworld):
+      dz = dz1 if w == 1 else 0.0
+      wc = wc_all[w]
+      self.assertEqual(len(wc), 11, msg=f"w={w} {[(int(c['geom'][0]), tuple(c['flex']), tuple(c['elem'])) for c in wc]}")
+      by_geom = {c["geom"][0]: c for c in wc if c["geom"][0] >= 0}
+      self.assertEqual(len(by_geom), 9)
+      for name, (d0, nz) in geom_specs.items():
+        c = by_geom[gids[name]]
+        np.testing.assert_allclose(c["dist"], d0 + nz * dz, atol=1e-4, err_msg=f"{name} w={w}")
+        self.assertGreater(float(c["frame"][0][2]) * nz, 0.99, msg=f"{name} w={w}")
+      by_flex = {tuple(c["flex"]): c for c in wc if c["geom"][0] < 0}
+      self.assertEqual(set(by_flex), {(f_ft_b, f_r_b), (f_r_a, f_ft_a)})
+      np.testing.assert_allclose(by_flex[(f_ft_b, f_r_b)]["dist"], -0.001 - dz, atol=1e-4)
+      self.assertLess(float(by_flex[(f_ft_b, f_r_b)]["frame"][0][2]), -0.99)
+      np.testing.assert_allclose(by_flex[(f_r_a, f_ft_a)]["dist"], -0.001 - dz, atol=1e-4)
+      self.assertGreater(float(by_flex[(f_r_a, f_ft_a)]["frame"][0][2]), 0.99)
+
+      # TODO(team): remove once mujoco >= 4.2.1 is required.
+      if util_pkg.check_version("mujoco>=4.2.1"):
+        _run_c_flex_collision(mjm, mjd, qpos[w])
+        mc = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
+        self.assertEqual(len(mc), 11)
+        mc_geom = {c["geom"][0]: c for c in mc if c["geom"][0] >= 0}
+        for name in geom_specs:
+          gid = gids[name]
+          np.testing.assert_allclose(by_geom[gid]["dist"], mc_geom[gid]["dist"], atol=1e-4, err_msg=name)
+          if name == "seam_ell":
+            # R=0.004 on the sharp x=0 edge has O(sqrt(ccd_tol / (R - d))) ~ 0.03 rad EPA tilt.
+            self.assertGreater(float(np.dot(by_geom[gid]["frame"][0], mc_geom[gid]["frame"][0])), 0.99, msg=name)
+          else:
+            np.testing.assert_allclose(by_geom[gid]["frame"][0], mc_geom[gid]["frame"][0], atol=1e-3, err_msg=name)
+        mc_flex = {tuple(c["flex"]): c for c in mc if c["geom"][0] < 0}
+        for pair in ((f_ft_b, f_r_b), (f_r_a, f_ft_a)):
+          np.testing.assert_allclose(by_flex[pair]["dist"], mc_flex[pair]["dist"], atol=1e-4)
+          np.testing.assert_allclose(by_flex[pair]["frame"][0], mc_flex[pair]["frame"][0], atol=1e-3)
+      dists_by_world.append([by_geom[gids[name]]["dist"] for name in geom_specs])
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(dists_by_world[0], dists_by_world[1]))
+    else:
+      # Twist rod by pi/2 (wide axis y -> z) and counter-twist seam_rod (two seam corners at x=2).
+      for jname, angle in (
+        ("rod_twist_0", 0.5 * np.pi),
+        ("rod_twist", 0.5 * np.pi),
+        ("seam_rod_twist_0", 0.25 * np.pi),
+        ("seam_rod_twist", -0.25 * np.pi),
+      ):
+        jid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, jname)
+        self.assertGreaterEqual(jid, 0, msg=jname)
+        qpos[0, int(mjm.jnt_qposadr[jid])] = angle
+
+      wc = run_warp(qpos)[0]
+      rod_gids = {gids[k] for k in ("cyl0", "ell0", "msh0", "cyl_m", "ell_m", "msh_m", "seam_ell")}
+      self.assertEqual([c for c in wc if c["geom"][0] in rod_gids], [])
+      tw = [c for c in wc if c["geom"][0] == gids["twist_ell"]]
+      self.assertEqual(len(tw), 1)
+      np.testing.assert_allclose(tw[0]["dist"], -0.001, atol=1e-4)
+      self.assertLess(float(tw[0]["frame"][0][2]), -0.99)
+      seam = [c for c in wc if c["geom"][0] == gids["bent_ell"]]
+      self.assertEqual(len(seam), 2)
+      self.assertEqual({int(c["elem"][1]) for c in seam}, {0, 1})
+      for c in seam:
+        self.assertLess(abs(float(c["pos"][0]) - 2.0), 2e-4)
+      self.assertGreater(float(np.dot(seam[0]["frame"][0], seam[1]["frame"][0])), 0.99)
+      self.assertGreater(abs(float(seam[0]["pos"][1] - seam[1]["pos"][1])), 0.02)
+      # TODO(team): remove once mujoco >= 4.2.1 is required.
+      if util_pkg.check_version("mujoco>=4.2.1"):
+        _run_c_flex_collision(mjm, mjd, qpos[0])
+        mc = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
+        mc_seam = [c for c in mc if c["geom"][0] == gids["bent_ell"]]
+        self.assertEqual(len(mc_seam), 2)
+        self.assertEqual({int(c["elem"][1]) for c in mc_seam}, {0, 1})
 
   @parameterized.parameters(1, 2)
   def test_contact_2d_flex_triangle_triangle(self, nworld):
