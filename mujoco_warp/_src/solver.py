@@ -54,6 +54,60 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 _SPARSE_BLOCK_CHOLESKY_DIM = types.SPARSE_BLOCK_CHOLESKY_DIM
 # Threadblocks per launch of the multi-block sparse-tile Cholesky, shared by the worlds.
 _CHOLESKY_MULTIBLOCK_THREADBLOCKS = 1024
+# Maximum accumulated float32 Hessian downdates (rows leaving QUADRATIC) before rebuilding H from
+# M + J' D J, matching MuJoCo C's single-precision PRIMAL_MAX_DOWNDATE.
+PRIMAL_MAX_DOWNDATE = 8
+
+
+@wp.func
+def _plan_h_world(
+  # In:
+  worldid: int,
+  done: bool,
+  n_changes: int,
+  ndowndate_step: int,
+  # Out:
+  h_downdate_count_out: wp.array[int],
+  h_inc_count_out: wp.array[int],
+  h_skip_rebuild_out: wp.array[bool],
+  h_rebuild_any_out: wp.array[int],
+):
+  """Plan per-world incremental H update vs full H rebuild from step downdate count."""
+  if done:
+    h_inc_count_out[worldid] = 0
+    h_skip_rebuild_out[worldid] = True
+    return
+
+  downdates = h_downdate_count_out[worldid] + ndowndate_step
+  if ndowndate_step > 0 and downdates >= wp.static(PRIMAL_MAX_DOWNDATE):
+    h_downdate_count_out[worldid] = 0
+    h_inc_count_out[worldid] = 0
+    h_skip_rebuild_out[worldid] = False
+    wp.atomic_max(h_rebuild_any_out, 0, 1)  # kernel_analyzer: ignore[atomic]
+  else:
+    h_downdate_count_out[worldid] = downdates
+    h_inc_count_out[worldid] = n_changes
+    h_skip_rebuild_out[worldid] = True
+
+
+@wp.func
+def _mark_dirty_nonfinite(
+  # In:
+  worldid: int,
+  search_dot: float,
+  newton_decrement: float,
+  h_downdate_count_in: wp.array[int],
+  # Out:
+  h_skip_fallback_out: wp.array[bool],
+  h_fallback_any_out: wp.array[int],
+):
+  """Flag a dirty downdated world whose Cholesky solve produced a non-finite direction."""
+  dirty = h_downdate_count_in[worldid] > 0
+  nonfinite = not (wp.isfinite(search_dot) and wp.isfinite(newton_decrement))
+  rebuild = dirty and nonfinite
+  h_skip_fallback_out[worldid] = not rebuild
+  if rebuild:
+    wp.atomic_max(h_fallback_any_out, 0, 1)  # kernel_analyzer: ignore[atomic]
 
 
 def _use_h_perm(m: types.Model) -> bool:
@@ -218,6 +272,13 @@ def create_solver_context(
     quad_changed_ids=wp.empty((nworld, njmax), dtype=int) if alloc_incremental else wp.empty((nworld, 0), dtype=int),
     quad_changed_count=wp.empty((nworld,), dtype=int) if alloc_incremental else wp.empty((0,), dtype=int),
     state_changed_count=wp.empty((nworld,), dtype=int) if alloc_incremental else wp.empty((0,), dtype=int),
+    quad_downdate_count=wp.zeros((nworld,), dtype=int) if alloc_incremental else None,
+    h_downdate_count=wp.zeros((nworld,), dtype=int) if alloc_incremental else None,
+    h_inc_count=wp.empty((nworld,), dtype=int) if alloc_incremental else None,
+    h_skip_rebuild=wp.empty((nworld,), dtype=bool) if alloc_incremental else None,
+    h_rebuild_any=wp.zeros((1,), dtype=int) if alloc_incremental else None,
+    h_skip_fallback=wp.empty((nworld,), dtype=bool) if alloc_incremental else None,
+    h_fallback_any=wp.zeros((1,), dtype=int) if alloc_incremental else None,
     solve_ld_scratch=wp.empty((nworld, nv_pad), dtype=float) if alloc_solve_ld_scratch else None,
     tw_diag=wp.empty((nworld, nv), dtype=float) if alloc_tw_diag else None,
     tree_blk_val=wp.empty((nworld, m.nefm_tree_val), dtype=float) if alloc_tree_blk else None,
@@ -3652,11 +3713,19 @@ def _solve_init_efc(
   # Out:
   ctx_search_dot_out: wp.array[float],
   ctx_done_out: wp.array[bool],
+  h_downdate_count_out: wp.array[int],
+  h_rebuild_any_out: wp.array[int],
+  h_fallback_any_out: wp.array[int],
 ):
   worldid = wp.tid()
   solver_niter_out[worldid] = 0
   ctx_done_out[worldid] = False
   ctx_search_dot_out[worldid] = 0.0
+  if h_downdate_count_out.shape[0] > 0:
+    h_downdate_count_out[worldid] = 0
+    if worldid == 0:
+      h_rebuild_any_out[0] = 0
+      h_fallback_any_out[0] = 0
 
 
 @wp.kernel(grid_stride=True)
@@ -3668,14 +3737,22 @@ def _solve_init_efc_skip(
   # Out:
   ctx_search_dot_out: wp.array[float],
   ctx_done_out: wp.array[bool],
+  h_downdate_count_out: wp.array[int],
+  h_rebuild_any_out: wp.array[int],
+  h_fallback_any_out: wp.array[int],
 ):
   worldid = wp.tid()
   ctx_search_dot_out[worldid] = 0.0
+  if h_downdate_count_out.shape[0] > 0 and worldid == 0:
+    h_rebuild_any_out[0] = 0
+    h_fallback_any_out[0] = 0
   if skip_in[worldid] != 0:
     ctx_done_out[worldid] = True
   else:
     solver_niter_out[worldid] = 0
     ctx_done_out[worldid] = False
+    if h_downdate_count_out.shape[0] > 0:
+      h_downdate_count_out[worldid] = 0
 
 
 @wp.kernel
@@ -3986,10 +4063,15 @@ def _elliptic_row_terms_func(is_discrete: bool):
 
 @functools.lru_cache(maxsize=None)
 def _update_constraint_efc_func(
-  track_changes: bool, cone_rows: bool = False, is_discrete: bool = False, cone_changes: bool = False
+  track_changes: bool,
+  cone_rows: bool = False,
+  is_discrete: bool = False,
+  cone_changes: bool = False,
+  track_downdates: bool = False,
 ):
   TRACK_CHANGES = track_changes
   CONE_CHANGES = cone_changes
+  TRACK_DOWNDATES = track_downdates
   ROW = constraint_row(cone_rows, is_discrete)
 
   @wp.func
@@ -4021,6 +4103,7 @@ def _update_constraint_efc_func(
     # Out:
     quad_changed_ids_out: wp.array2d[int],
     quad_changed_count_out: wp.array[int],
+    quad_downdate_count_out: wp.array[int],
     state_changed_count_out: wp.array[int],
     ctx_cone_coef_out: wp.array2d[types.vec6],
     ctx_cone_weight_out: wp.array2d[float],
@@ -4032,6 +4115,7 @@ def _update_constraint_efc_func(
     ne = ne_in[worldid]
     nf = nf_in[worldid]
     changed = int(0)
+    local_down = int(0)
     if wp.static(TRACK_CHANGES):
       if tid == 0 and ctx_ls_exhausted_in[worldid]:
         changed = 1
@@ -4064,10 +4148,15 @@ def _update_constraint_efc_func(
       )
 
       if wp.static(TRACK_CHANGES):
-        if (old_state == types.ConstraintState.QUADRATIC.value) != (new_state == types.ConstraintState.QUADRATIC.value):
+        was_quad = old_state == types.ConstraintState.QUADRATIC.value
+        is_quad = new_state == types.ConstraintState.QUADRATIC.value
+        if was_quad != is_quad:
           # the calling kernel's module options decide determinism
           changeid = wp.atomic_add(quad_changed_count_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
           quad_changed_ids_out[worldid, changeid] = efcid
+          if wp.static(TRACK_DOWNDATES):
+            if was_quad:
+              local_down += 1
         # LINEARNEG <-> LINEARPOS friction transitions change the force without
         # changing the quadratic flag (or H); the fast path must still see them.
         if old_state != new_state:
@@ -4078,6 +4167,9 @@ def _update_constraint_efc_func(
             changed += 1
 
     if wp.static(TRACK_CHANGES):
+      if wp.static(TRACK_DOWNDATES):
+        if local_down:
+          wp.atomic_add(quad_downdate_count_out, worldid, local_down)  # kernel_analyzer: ignore[atomic]
       if changed:
         wp.atomic_add(state_changed_count_out, worldid, changed)  # kernel_analyzer: ignore[atomic]
 
@@ -4096,9 +4188,9 @@ def _update_constraint_efc(
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
     # a deterministic launch gives each thread one row (see _update_efc_force): one atomic per row
-    # for the quadratic change list, one for the state change count
-    module_options["deterministic_max_records"] = 2
-  update_constraint_efc_fn = _update_constraint_efc_func(track_changes, cone_rows, is_discrete, cone_changes)
+    # for the quadratic change list, one for the downdate count, one for the state change count
+    module_options["deterministic_max_records"] = 3
+  update_constraint_efc_fn = _update_constraint_efc_func(track_changes, cone_rows, is_discrete, cone_changes, track_changes)
 
   @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
   def kernel(
@@ -4127,6 +4219,7 @@ def _update_constraint_efc(
     # Out:
     quad_changed_ids_out: wp.array2d[int],
     quad_changed_count_out: wp.array[int],
+    quad_downdate_count_out: wp.array[int],
     state_changed_count_out: wp.array[int],
     ctx_cone_coef_out: wp.array2d[types.vec6],
     ctx_cone_weight_out: wp.array2d[float],
@@ -4156,6 +4249,7 @@ def _update_constraint_efc(
       efc_state_out,
       quad_changed_ids_out,
       quad_changed_count_out,
+      quad_downdate_count_out,
       state_changed_count_out,
       ctx_cone_coef_out,
       ctx_cone_weight_out,
@@ -4371,8 +4465,9 @@ def _update_constraint_init_qfrc_constraint_sparse(max_records: int, determinist
 
 
 @functools.lru_cache(maxsize=None)
-def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int, elliptic: bool = False):
+def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int, elliptic: bool = False, plan_h: bool = False):
   ELLIPTIC = elliptic
+  PLAN_H = plan_h
   elliptic_row_terms = _elliptic_row_terms_func(False)
   scatter = _scatter_qfrc_blocks()
 
@@ -4422,12 +4517,19 @@ def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int, elliptic: bool =
     ctx_newton_decrement_out: wp.array[float],
     ctx_grad_scale_out: wp.array[float],
     ctx_search_unchanged_out: wp.array[bool],
+    h_downdate_count_out: wp.array[int],
+    h_inc_count_out: wp.array[int],
+    h_skip_rebuild_out: wp.array[bool],
+    h_rebuild_any_out: wp.array[int],
   ):
     if ctx_done_in[worldid]:
       if tid == 0:
         quad_changed_count_out[worldid] = 0
         state_changed_count_out[worldid] = 0
         ctx_search_unchanged_out[worldid] = True
+        if wp.static(PLAN_H):
+          h_inc_count_out[worldid] = 0
+          h_skip_rebuild_out[worldid] = True
       return
 
     if tid == 0:
@@ -4437,9 +4539,9 @@ def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int, elliptic: bool =
     ne = ne_in[worldid]
     nf = nf_in[worldid]
     nefc = wp.min(nefc_in[worldid], njmax_in)
-    changed = int(0)
+    changed_and_down = wp.vec2i(0, 0)
     if tid == 0 and ctx_ls_exhausted_in[worldid]:
-      changed = 1
+      changed_and_down[0] = 1
     for efcid in range(tid, nefc, wp.block_dim()):
       old_state = efc_state_out[worldid, efcid]
       is_equality = efcid < ne
@@ -4474,20 +4576,37 @@ def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int, elliptic: bool =
       new_state = int(res[1])
       efc_force_out[worldid, efcid] = res[0]
       efc_state_out[worldid, efcid] = new_state
-      if (old_state == types.ConstraintState.QUADRATIC.value) != (new_state == types.ConstraintState.QUADRATIC.value):
+      was_quad = old_state == types.ConstraintState.QUADRATIC.value
+      is_quad = new_state == types.ConstraintState.QUADRATIC.value
+      if was_quad != is_quad:
         slot = wp.atomic_add(quad_changed_count_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
         quad_changed_ids_out[worldid, slot] = efcid
+        if wp.static(PLAN_H):
+          if was_quad:
+            changed_and_down[1] += 1
       if old_state != new_state:
-        changed += 1
+        changed_and_down[0] += 1
       elif wp.static(ELLIPTIC):
         # the curvature of a contact in the cone's middle zone changes with every iterate
         if new_state == types.ConstraintState.CONE.value:
-          changed += 1
+          changed_and_down[0] += 1
 
-    changed_sum = wp.tile_reduce(wp.add, wp.tile(changed, preserve_type=True))[0]
+    totals = wp.tile_reduce(wp.add, wp.tile(changed_and_down, preserve_type=True))[0]
+    changed_sum = totals[0]
     if tid == 0:
       state_changed_count_out[worldid] = changed_sum
       ctx_search_unchanged_out[worldid] = changed_sum == 0
+      if wp.static(PLAN_H):
+        _plan_h_world(
+          worldid,
+          False,
+          quad_changed_count_out[worldid],
+          totals[1],
+          h_downdate_count_out,
+          h_inc_count_out,
+          h_skip_rebuild_out,
+          h_rebuild_any_out,
+        )
 
     # Stable worlds retain their force/gradient buffers and stay on the existing ray.
     if changed_sum == 0:
@@ -4544,7 +4663,7 @@ def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int, elliptic: bool =
 
 @cache_kernel
 def _update_constraint_qfrc_gradient_sparse_tiled(nv: int, elliptic: bool = False):
-  update_constraint_qfrc_gradient_sparse_tiled_fn = _update_constraint_qfrc_gradient_sparse_tiled_func(nv, elliptic)
+  update_constraint_qfrc_gradient_sparse_tiled_fn = _update_constraint_qfrc_gradient_sparse_tiled_func(nv, elliptic, True)
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -4590,6 +4709,10 @@ def _update_constraint_qfrc_gradient_sparse_tiled(nv: int, elliptic: bool = Fals
     ctx_newton_decrement_out: wp.array[float],
     ctx_grad_scale_out: wp.array[float],
     ctx_search_unchanged_out: wp.array[bool],
+    h_downdate_count_out: wp.array[int],
+    h_inc_count_out: wp.array[int],
+    h_skip_rebuild_out: wp.array[bool],
+    h_rebuild_any_out: wp.array[int],
   ):
     worldid, tid = wp.tid()
     update_constraint_qfrc_gradient_sparse_tiled_fn(
@@ -4632,6 +4755,10 @@ def _update_constraint_qfrc_gradient_sparse_tiled(nv: int, elliptic: bool = Fals
       ctx_newton_decrement_out,
       ctx_grad_scale_out,
       ctx_search_unchanged_out,
+      h_downdate_count_out,
+      h_inc_count_out,
+      h_skip_rebuild_out,
+      h_rebuild_any_out,
     )
 
   return kernel
@@ -4819,6 +4946,79 @@ def _update_gradient_h_incremental(
 
     if delta != 0.0:
       ctx_h_out[worldid, row, col] += delta
+
+
+@wp.kernel
+def _update_gradient_h_incremental_or_rebuild(
+  # Model:
+  nv: int,
+  M_elemid: wp.array2d[int],
+  # Data in:
+  nefc_in: wp.array[int],
+  M_in: wp.array2d[float],
+  efc_J_in: wp.array3d[float],
+  efc_D_in: wp.array2d[float],
+  efc_state_in: wp.array2d[int],
+  njmax_in: int,
+  # In:
+  quad_changed_ids_in: wp.array2d[int],
+  h_inc_count_in: wp.array[int],
+  h_skip_rebuild_in: wp.array[bool],
+  threads_per_world: int,
+  # Out:
+  ctx_h_out: wp.array3d[float],
+):
+  """Incrementally update upper triangle of H, or rebuild in place when flagged."""
+  worldid, threadid = wp.tid()
+
+  if h_skip_rebuild_in[worldid]:
+    n_changes = h_inc_count_in[worldid]
+    if n_changes == 0:
+      return
+
+    for elementid in range(threadid, nv * (nv + 1) // 2, threads_per_world):
+      col = (int(wp.sqrt(float(1 + 8 * elementid))) - 1) // 2
+      row = elementid - (col * (col + 1)) // 2
+
+      delta = float(0.0)
+      for change_idx in range(n_changes):
+        efcid = quad_changed_ids_in[worldid, change_idx]
+        Jrow = efc_J_in[worldid, efcid, row]
+        if Jrow == 0.0:
+          continue
+        Jcol = efc_J_in[worldid, efcid, col]
+        if Jcol == 0.0:
+          continue
+
+        D = efc_D_in[worldid, efcid]
+        if efc_state_in[worldid, efcid] == types.ConstraintState.QUADRATIC.value:
+          delta += D * Jrow * Jcol
+        else:
+          delta -= D * Jrow * Jcol
+
+      if delta != 0.0:
+        ctx_h_out[worldid, row, col] += delta
+    return
+
+  nefc = wp.min(nefc_in[worldid], njmax_in)
+  for elementid in range(threadid, nv * (nv + 1) // 2, threads_per_world):
+    col = (int(wp.sqrt(float(1 + 8 * elementid))) - 1) // 2
+    row = elementid - (col * (col + 1)) // 2
+
+    val = float(0.0)
+    elemid = M_elemid[col, row]
+    if elemid >= 0:
+      val = M_in[worldid, elemid]
+
+    for efcid in range(nefc):
+      if efc_state_in[worldid, efcid] == types.ConstraintState.QUADRATIC.value:
+        Jrow = efc_J_in[worldid, efcid, row]
+        if Jrow != 0.0:
+          Jcol = efc_J_in[worldid, efcid, col]
+          if Jcol != 0.0:
+            val += efc_D_in[worldid, efcid] * Jrow * Jcol
+
+    ctx_h_out[worldid, row, col] = val
 
 
 @functools.lru_cache(maxsize=None)
@@ -5108,6 +5308,9 @@ def _update_efc_force(m: types.Model, d: types.Data, ctx: SolverContext | Invers
       d.efc.state,
       ctx.quad_changed_ids,
       ctx.quad_changed_count,
+      ctx.quad_downdate_count
+      if (track_changes and isinstance(ctx, SolverContext) and ctx.quad_downdate_count is not None)
+      else ctx.quad_changed_count,
       ctx.state_changed_count,
       ctx.cone_coef if cone_rows else None,
       ctx.cone_weight if cone_rows else None,
@@ -5335,6 +5538,53 @@ def _update_gradient_zero_grad_dot(stable_fast: bool):
     ctx_search_unchanged_out: wp.array[bool],
   ):
     worldid = wp.tid()
+    update_gradient_zero_grad_dot_fn(
+      worldid,
+      state_changed_count_in,
+      ctx_ls_remaining_in,
+      ctx_done_in,
+      ctx_grad_dot_out,
+      ctx_newton_decrement_out,
+      ctx_grad_scale_out,
+      ctx_search_unchanged_out,
+    )
+
+  return kernel
+
+
+@cache_kernel
+def _update_gradient_zero_grad_dot_plan(stable_fast: bool):
+  update_gradient_zero_grad_dot_fn = _update_gradient_zero_grad_dot_func(stable_fast)
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    # In:
+    state_changed_count_in: wp.array[int],
+    ctx_ls_remaining_in: wp.array[float],
+    ctx_done_in: wp.array[bool],
+    quad_changed_count_in: wp.array[int],
+    quad_downdate_count_in: wp.array[int],
+    # Out:
+    ctx_grad_dot_out: wp.array[float],
+    ctx_newton_decrement_out: wp.array[float],
+    ctx_grad_scale_out: wp.array[float],
+    ctx_search_unchanged_out: wp.array[bool],
+    h_downdate_count_out: wp.array[int],
+    h_inc_count_out: wp.array[int],
+    h_skip_rebuild_out: wp.array[bool],
+    h_rebuild_any_out: wp.array[int],
+  ):
+    worldid = wp.tid()
+    _plan_h_world(
+      worldid,
+      ctx_done_in[worldid],
+      quad_changed_count_in[worldid],
+      quad_downdate_count_in[worldid],
+      h_downdate_count_out,
+      h_inc_count_out,
+      h_skip_rebuild_out,
+      h_rebuild_any_out,
+    )
     update_gradient_zero_grad_dot_fn(
       worldid,
       state_changed_count_in,
@@ -6376,8 +6626,10 @@ def _update_gradient_cholesky_func(tile_size: int, skip_noflip: bool = False):
 
 
 @cache_kernel
-def _update_gradient_cholesky(tile_size: int, skip_noflip: bool = False):
-  update_gradient_cholesky_fn = _update_gradient_cholesky_func(tile_size, skip_noflip)
+def _update_gradient_cholesky(tile_size: int, skip_noflip: bool = False, check_dirty: bool = False):
+  SKIP_NOFLIP = skip_noflip
+  CHECK_DIRTY = check_dirty
+  newton_tile = create_newton_tile_func(tile_size)
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -6386,22 +6638,31 @@ def _update_gradient_cholesky(tile_size: int, skip_noflip: bool = False):
     h_in: wp.array3d[float],
     state_changed_count_in: wp.array[int],
     ctx_done_in: wp.array[bool],
+    h_downdate_count_in: wp.array[int],
     # Out:
     ctx_search_out: wp.array2d[float],
     ctx_search_dot_out: wp.array[float],
     ctx_newton_decrement_out: wp.array[float],
+    h_skip_fallback_out: wp.array[bool],
+    h_fallback_any_out: wp.array[int],
   ):
     worldid = wp.tid()
-    update_gradient_cholesky_fn(
-      worldid,
-      ctx_grad_in,
-      h_in,
-      state_changed_count_in,
-      ctx_done_in,
-      ctx_search_out,
-      ctx_search_dot_out,
-      ctx_newton_decrement_out,
-    )
+    if ctx_done_in[worldid]:
+      if wp.static(CHECK_DIRTY):
+        h_skip_fallback_out[worldid] = True
+      return
+
+    if wp.static(SKIP_NOFLIP):
+      if state_changed_count_in[worldid] == 0:
+        if wp.static(CHECK_DIRTY):
+          h_skip_fallback_out[worldid] = True
+        return
+
+    sums = newton_tile(h_in[worldid], 0, ctx_grad_in[worldid], 0, ctx_search_out[worldid])
+    ctx_search_dot_out[worldid] = sums[0]
+    ctx_newton_decrement_out[worldid] = sums[1]
+    if wp.static(CHECK_DIRTY):
+      _mark_dirty_nonfinite(worldid, sums[0], sums[1], h_downdate_count_in, h_skip_fallback_out, h_fallback_any_out)
 
   return kernel
 
@@ -7069,8 +7330,9 @@ def _prepare_h_rhs_work(
 
 
 @cache_kernel
-def _unpermute_h_solution_newton(skip_noflip: bool = False):
+def _unpermute_h_solution_newton(skip_noflip: bool = False, check_dirty: bool = False):
   SKIP_NOFLIP = skip_noflip
+  CHECK_DIRTY = check_dirty
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -7082,16 +7344,25 @@ def _unpermute_h_solution_newton(skip_noflip: bool = False):
     state_changed_count_in: wp.array[int],
     ctx_grad_in: wp.array2d[float],
     sol_perm_in: wp.array3d[float],
+    h_downdate_count_in: wp.array[int],
     # Out:
     ctx_search_out: wp.array2d[float],
     ctx_search_dot_out: wp.array[float],
     ctx_newton_decrement_out: wp.array[float],
+    h_skip_fallback_out: wp.array[bool],
+    h_fallback_any_out: wp.array[int],
   ):
     worldid, tid = wp.tid()
     if ctx_done_in[worldid]:
+      if wp.static(CHECK_DIRTY):
+        if tid == 0:
+          h_skip_fallback_out[worldid] = True
       return
     if wp.static(SKIP_NOFLIP):
       if state_changed_count_in[worldid] == 0:
+        if wp.static(CHECK_DIRTY):
+          if tid == 0:
+            h_skip_fallback_out[worldid] = True
         return
     local_sums = wp.vec2(0.0, 0.0)
     nthread = wp.block_dim()
@@ -7103,6 +7374,8 @@ def _unpermute_h_solution_newton(skip_noflip: bool = False):
     if tid == 0:
       ctx_search_dot_out[worldid] = sums[0]
       ctx_newton_decrement_out[worldid] = sums[1]
+      if wp.static(CHECK_DIRTY):
+        _mark_dirty_nonfinite(worldid, sums[0], sums[1], h_downdate_count_in, h_skip_fallback_out, h_fallback_any_out)
 
   return kernel
 
@@ -7269,10 +7542,12 @@ def _cholesky_sparse_backward(
   vector_size: int,
   skip_noflip: bool = False,
   with_newton_decrement: bool = False,
+  check_dirty: bool = False,
 ):
   """Back substitution with factored sparse tiles (optionally computing Newton decrement)."""
   SKIP_NOFLIP = skip_noflip
   WITH_NEWTON = with_newton_decrement
+  CHECK_DIRTY = check_dirty and with_newton_decrement
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False, module_options={"enable_mathdx_gemm": False})
   def kernel(
@@ -7285,16 +7560,23 @@ def _cholesky_sparse_backward(
     ctx_tile_is_diag_in: wp.array2d[int],
     state_changed_count_in: wp.array[int],
     ctx_hfactor_in: wp.array3d[float],
+    h_downdate_count_in: wp.array[int],
     # Out:
     ctx_search_out: wp.array3d[float],
     ctx_search_dot_out: wp.array[float],
     ctx_newton_decrement_out: wp.array[float],
+    h_skip_fallback_out: wp.array[bool],
+    h_fallback_any_out: wp.array[int],
   ):
     worldid = wp.tid()
     if ctx_done_in[worldid]:
+      if wp.static(CHECK_DIRTY):
+        h_skip_fallback_out[worldid] = True
       return
     if wp.static(SKIP_NOFLIP):
       if state_changed_count_in[worldid] == 0:
+        if wp.static(CHECK_DIRTY):
+          h_skip_fallback_out[worldid] = True
         return
     sums = wp.static(
       create_blocked_cholesky_sparse_tiles_solve_func(tile_size, matrix_size, vector_size, with_newton_decrement, False)
@@ -7311,6 +7593,8 @@ def _cholesky_sparse_backward(
     if wp.static(WITH_NEWTON):
       ctx_search_dot_out[worldid] = sums[0]
       ctx_newton_decrement_out[worldid] = sums[1]
+      if wp.static(CHECK_DIRTY):
+        _mark_dirty_nonfinite(worldid, sums[0], sums[1], h_downdate_count_in, h_skip_fallback_out, h_fallback_any_out)
 
   return kernel
 
@@ -7335,6 +7619,10 @@ def _factor_solve_cholesky_sparse_tiles_multiblock(
   skip_noflip: bool = False,
   search_dot_out: Optional[wp.array[float]] = None,
   newton_decrement_out: Optional[wp.array[float]] = None,
+  check_dirty: bool = False,
+  h_downdate_count: Optional[wp.array[int]] = None,
+  h_skip_fallback: Optional[wp.array[bool]] = None,
+  h_fallback_any: Optional[wp.array[int]] = None,
 ):
   """Left-looking multi-block 32x32 reverse sparse-tile Cholesky factorization and solve."""
   if quad_changed is None:
@@ -7361,11 +7649,28 @@ def _factor_solve_cholesky_sparse_tiles_multiblock(
     empty_f = wp.empty((0,), dtype=float)
     search_dot_out = empty_f
     newton_decrement_out = empty_f
+  dirty = check_dirty and with_newton
   wp.launch_tiled(
-    _cholesky_sparse_backward(m.M_tile_size, m.nv_pad, m.nv, skip_noflip, with_newton),
+    _cholesky_sparse_backward(m.M_tile_size, m.nv_pad, m.nv, skip_noflip, with_newton, dirty),
     dim=d.nworld,
-    inputs=[done, rhs, h_rhs_work, h_row_mask, h_col_mask, h_tile_is_diag, state_changed, hfactor],
-    outputs=[res_out, search_dot_out, newton_decrement_out],
+    inputs=[
+      done,
+      rhs,
+      h_rhs_work,
+      h_row_mask,
+      h_col_mask,
+      h_tile_is_diag,
+      state_changed,
+      hfactor,
+      h_downdate_count if dirty else None,
+    ],
+    outputs=[
+      res_out,
+      search_dot_out,
+      newton_decrement_out,
+      h_skip_fallback if dirty else None,
+      h_fallback_any if dirty else None,
+    ],
     block_dim=128,
   )
 
@@ -7432,10 +7737,12 @@ def _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
   vector_size: int,
   skip_noflip: bool = False,
   compute_sums: bool = True,
+  check_dirty: bool = False,
 ):
   """Blocked sparse-tile Cholesky that skips factorization when no constraints changed."""
   SKIP_NOFLIP = skip_noflip
   COMPUTE_SUMS = compute_sums
+  CHECK_DIRTY = check_dirty and compute_sums
   factor_solve = (
     create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(tile_size, matrix_size, vector_size)
     if compute_sums
@@ -7465,18 +7772,25 @@ def _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
     quad_changed_count_in: wp.array[int],
     state_changed_count_in: wp.array[int],
     ctx_hfactor: wp.array3d[float],
+    h_downdate_count_in: wp.array[int],
     # Out:
     ctx_search_out: wp.array3d[float],
     ctx_search_dot_out: wp.array[float],
     ctx_newton_decrement_out: wp.array[float],
+    h_skip_fallback_out: wp.array[bool],
+    h_fallback_any_out: wp.array[int],
   ):
     worldid = wp.tid()
 
     if ctx_done_in[worldid]:
+      if wp.static(CHECK_DIRTY):
+        h_skip_fallback_out[worldid] = True
       return
 
     if wp.static(SKIP_NOFLIP):
       if state_changed_count_in[worldid] == 0:
+        if wp.static(CHECK_DIRTY):
+          h_skip_fallback_out[worldid] = True
         return
 
     if quad_changed_count_in[worldid] > 0:
@@ -7505,6 +7819,8 @@ def _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
     if wp.static(COMPUTE_SUMS):
       ctx_search_dot_out[worldid] = sums[0]
       ctx_newton_decrement_out[worldid] = sums[1]
+      if wp.static(CHECK_DIRTY):
+        _mark_dirty_nonfinite(worldid, sums[0], sums[1], h_downdate_count_in, h_skip_fallback_out, h_fallback_any_out)
 
   return kernel
 
@@ -7632,11 +7948,10 @@ def _update_gradient_cholesky_blocked_skip_unchanged_func(
 
 @cache_kernel
 def _update_gradient_cholesky_blocked_skip_unchanged(
-  tile_size: int, matrix_size: int, vector_size: int, skip_noflip: bool = False
+  tile_size: int, matrix_size: int, vector_size: int, skip_noflip: bool = False, check_dirty: bool = False
 ):
-  update_gradient_cholesky_blocked_skip_unchanged_fn = _update_gradient_cholesky_blocked_skip_unchanged_func(
-    tile_size, matrix_size, vector_size, skip_noflip
-  )
+  SKIP_NOFLIP = skip_noflip
+  CHECK_DIRTY = check_dirty
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False, module_options={"enable_mathdx_gemm": False})
   def kernel(
@@ -7647,24 +7962,48 @@ def _update_gradient_cholesky_blocked_skip_unchanged(
     quad_changed_count_in: wp.array[int],
     state_changed_count_in: wp.array[int],
     ctx_hfactor: wp.array3d[float],
+    h_downdate_count_in: wp.array[int],
     # Out:
     ctx_search_out: wp.array3d[float],
     ctx_search_dot_out: wp.array[float],
     ctx_newton_decrement_out: wp.array[float],
+    h_skip_fallback_out: wp.array[bool],
+    h_fallback_any_out: wp.array[int],
   ):
     worldid = wp.tid()
-    update_gradient_cholesky_blocked_skip_unchanged_fn(
-      worldid,
-      ctx_done_in,
-      ctx_grad_in,
-      ctx_h_in,
-      quad_changed_count_in,
-      state_changed_count_in,
-      ctx_hfactor,
-      ctx_search_out,
-      ctx_search_dot_out,
-      ctx_newton_decrement_out,
-    )
+    TILE_SIZE = wp.static(tile_size)
+
+    if ctx_done_in[worldid]:
+      if wp.static(CHECK_DIRTY):
+        h_skip_fallback_out[worldid] = True
+      return
+
+    if wp.static(SKIP_NOFLIP):
+      if state_changed_count_in[worldid] == 0:
+        if wp.static(CHECK_DIRTY):
+          h_skip_fallback_out[worldid] = True
+        return
+
+    if quad_changed_count_in[worldid] > 0:
+      sums = wp.static(create_blocked_cholesky_augmented_factorize_solve_newton_func(TILE_SIZE, matrix_size, vector_size))(
+        ctx_h_in[worldid],
+        ctx_grad_in[worldid],
+        matrix_size,
+        ctx_hfactor[worldid],
+        ctx_search_out[worldid],
+      )
+    else:
+      sums = wp.static(create_blocked_cholesky_solve_newton_func(TILE_SIZE, matrix_size, vector_size))(
+        ctx_hfactor[worldid],
+        ctx_grad_in[worldid],
+        matrix_size,
+        ctx_search_out[worldid],
+      )
+
+    ctx_search_dot_out[worldid] = sums[0]
+    ctx_newton_decrement_out[worldid] = sums[1]
+    if wp.static(CHECK_DIRTY):
+      _mark_dirty_nonfinite(worldid, sums[0], sums[1], h_downdate_count_in, h_skip_fallback_out, h_fallback_any_out)
 
   return kernel
 
@@ -7945,6 +8284,7 @@ def _cholesky_factorize_solve(
   skip_unchanged: bool = False,
   skip_noflip: bool = False,
   sym_stream: Optional[wp.Stream] = None,
+  check_dirty: bool = False,
 ):
   """Cholesky factorize ctx.h and form the Newton search direction.
 
@@ -7961,12 +8301,27 @@ def _cholesky_factorize_solve(
       outputs=[ctx.h],
     )
 
+  dirty = (
+    check_dirty and ctx.h_downdate_count is not None and ctx.h_skip_fallback is not None and ctx.h_fallback_any is not None
+  )
   if m.nv <= types.H_ONE_TILE_MAX:
     wp.launch_tiled(
-      _update_gradient_cholesky(m.nv_pad, skip_noflip),
+      _update_gradient_cholesky(m.nv_pad, skip_noflip, dirty),
       dim=d.nworld,
-      inputs=[ctx.grad, ctx.h, ctx.state_changed_count if skip_noflip else d.nefc, ctx.done],
-      outputs=[ctx.search, ctx.search_dot, ctx.newton_decrement],
+      inputs=[
+        ctx.grad,
+        ctx.h,
+        ctx.state_changed_count if skip_noflip else d.nefc,
+        ctx.done,
+        ctx.h_downdate_count if dirty else None,
+      ],
+      outputs=[
+        ctx.search,
+        ctx.search_dot,
+        ctx.newton_decrement,
+        ctx.h_skip_fallback if dirty else None,
+        ctx.h_fallback_any if dirty else None,
+      ],
       block_dim=m.block_dim.update_gradient_cholesky,
     )
   elif m.nv <= _SPARSE_BLOCK_CHOLESKY_DIM or m.M_tile_full:
@@ -7974,7 +8329,7 @@ def _cholesky_factorize_solve(
       if ctx.hfactor.ptr == ctx.h.ptr:
         raise ValueError("skip_unchanged requires separate h and hfactor buffers")
       wp.launch_tiled(
-        _update_gradient_cholesky_blocked_skip_unchanged(types.TILE_SIZE_JTDAJ_DENSE, m.nv_pad, m.nv, skip_noflip),
+        _update_gradient_cholesky_blocked_skip_unchanged(types.TILE_SIZE_JTDAJ_DENSE, m.nv_pad, m.nv, skip_noflip, dirty),
         dim=d.nworld,
         inputs=[
           ctx.done,
@@ -7983,11 +8338,14 @@ def _cholesky_factorize_solve(
           ctx.quad_changed_count,
           ctx.state_changed_count if skip_noflip else ctx.quad_changed_count,
           ctx.hfactor,
+          ctx.h_downdate_count if dirty else None,
         ],
         outputs=[
           ctx.search.reshape(shape=(d.nworld, m.nv, 1)),
           ctx.search_dot,
           ctx.newton_decrement,
+          ctx.h_skip_fallback if dirty else None,
+          ctx.h_fallback_any if dirty else None,
         ],
         block_dim=m.block_dim.update_gradient_cholesky_blocked,
       )
@@ -8053,12 +8411,19 @@ def _cholesky_factorize_solve(
         skip_noflip,
         None if permuted else ctx.search_dot,
         None if permuted else ctx.newton_decrement,
+        check_dirty=dirty and not permuted,
+        h_downdate_count=ctx.h_downdate_count,
+        h_skip_fallback=ctx.h_skip_fallback,
+        h_fallback_any=ctx.h_fallback_any,
       )
     elif skip_unchanged:
       if ctx.hfactor.ptr == ctx.h.ptr:
         raise ValueError("skip_unchanged requires separate h and hfactor buffers")
+      dirty_unperm = dirty and not permuted
       wp.launch_tiled(
-        _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(m.M_tile_size, m.nv_pad, m.nv, skip_noflip, not permuted),
+        _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
+          m.M_tile_size, m.nv_pad, m.nv, skip_noflip, not permuted, dirty_unperm
+        ),
         dim=d.nworld,
         inputs=[
           ctx.done,
@@ -8071,11 +8436,14 @@ def _cholesky_factorize_solve(
           ctx.quad_changed_count,
           state_changed,
           ctx.hfactor,
+          ctx.h_downdate_count if dirty_unperm else None,
         ],
         outputs=[
           sol_out,
           ctx.search_dot,
           ctx.newton_decrement,
+          ctx.h_skip_fallback if dirty_unperm else None,
+          ctx.h_fallback_any if dirty_unperm else None,
         ],
         block_dim=m.block_dim.update_gradient_cholesky_blocked,
       )
@@ -8102,10 +8470,24 @@ def _cholesky_factorize_solve(
       )
     if permuted:
       wp.launch_tiled(
-        _unpermute_h_solution_newton(skip_noflip),
+        _unpermute_h_solution_newton(skip_noflip, dirty),
         dim=d.nworld,
-        inputs=[m.nv, m.h_perm, ctx.done, state_changed, ctx.grad, ctx.h_rhs_work],
-        outputs=[ctx.search, ctx.search_dot, ctx.newton_decrement],
+        inputs=[
+          m.nv,
+          m.h_perm,
+          ctx.done,
+          state_changed,
+          ctx.grad,
+          ctx.h_rhs_work,
+          ctx.h_downdate_count if dirty else None,
+        ],
+        outputs=[
+          ctx.search,
+          ctx.search_dot,
+          ctx.newton_decrement,
+          ctx.h_skip_fallback if dirty else None,
+          ctx.h_fallback_any if dirty else None,
+        ],
         block_dim=m.block_dim.update_gradient_grad,
       )
 
@@ -8941,7 +9323,9 @@ def _update_gradient_cone_cholesky_sparse_func(nv_pad: int, skip_noflip: bool, m
 
 
 @cache_kernel
-def _update_gradient_newton_elliptic_sparse(nv_pad: int, skip_noflip: bool, max_condim: int):
+def _update_gradient_newton_elliptic_sparse(nv_pad: int, skip_noflip: bool, max_condim: int, check_dirty: bool = False):
+  SKIP_NOFLIP = skip_noflip
+  CHECK_DIRTY = check_dirty
   update_gradient_cone_cholesky_sparse_fn = _update_gradient_cone_cholesky_sparse_func(nv_pad, skip_noflip, max_condim)
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -8966,13 +9350,27 @@ def _update_gradient_newton_elliptic_sparse(nv_pad: int, skip_noflip: bool, max_
     ctx_h_in: wp.array3d[float],
     state_changed_count_in: wp.array[int],
     ctx_done_in: wp.array[bool],
+    h_downdate_count_in: wp.array[int],
     # Out:
     ctx_cone_ids_out: wp.array2d[int],
     ctx_search_out: wp.array2d[float],
     ctx_search_dot_out: wp.array[float],
     ctx_newton_decrement_out: wp.array[float],
+    h_skip_fallback_out: wp.array[bool],
+    h_fallback_any_out: wp.array[int],
   ):
     worldid, rank = wp.tid()
+    if ctx_done_in[worldid]:
+      if wp.static(CHECK_DIRTY):
+        if rank == 0:
+          h_skip_fallback_out[worldid] = True
+      return
+    if wp.static(SKIP_NOFLIP):
+      if state_changed_count_in[worldid] == 0:
+        if wp.static(CHECK_DIRTY):
+          if rank == 0:
+            h_skip_fallback_out[worldid] = True
+        return
     update_gradient_cone_cholesky_sparse_fn(
       opt_impratio_invsqrt,
       contact_friction_in,
@@ -8998,15 +9396,30 @@ def _update_gradient_newton_elliptic_sparse(nv_pad: int, skip_noflip: bool, max_
       ctx_search_dot_out,
       ctx_newton_decrement_out,
     )
+    if wp.static(CHECK_DIRTY):
+      if rank == 0:
+        _mark_dirty_nonfinite(
+          worldid,
+          ctx_search_dot_out[worldid],
+          ctx_newton_decrement_out[worldid],
+          h_downdate_count_in,
+          h_skip_fallback_out,
+          h_fallback_any_out,
+        )
 
   return kernel
 
 
-def _newton_direction_elliptic_sparse(m: types.Model, d: types.Data, ctx: SolverContext, skip_noflip: bool):
+def _newton_direction_elliptic_sparse(
+  m: types.Model, d: types.Data, ctx: SolverContext, skip_noflip: bool, check_dirty: bool = False
+):
   """Newton direction from the base Hessian in ctx.h plus the cone contacts (sparse Jacobian)."""
   max_condim = max(3, int(m.nmaxcondim))
+  dirty = (
+    check_dirty and ctx.h_downdate_count is not None and ctx.h_skip_fallback is not None and ctx.h_fallback_any is not None
+  )
   wp.launch_tiled(
-    _update_gradient_newton_elliptic_sparse(m.nv_pad, skip_noflip, max_condim),
+    _update_gradient_newton_elliptic_sparse(m.nv_pad, skip_noflip, max_condim, dirty),
     dim=d.nworld,
     inputs=[
       m.opt.impratio_invsqrt,
@@ -9026,8 +9439,16 @@ def _newton_direction_elliptic_sparse(m: types.Model, d: types.Data, ctx: Solver
       ctx.h,
       ctx.state_changed_count if skip_noflip else d.nefc,
       ctx.done,
+      ctx.h_downdate_count if dirty else None,
     ],
-    outputs=[ctx.cone_ids, ctx.search, ctx.search_dot, ctx.newton_decrement],
+    outputs=[
+      ctx.cone_ids,
+      ctx.search,
+      ctx.search_dot,
+      ctx.newton_decrement,
+      ctx.h_skip_fallback if dirty else None,
+      ctx.h_fallback_any if dirty else None,
+    ],
     block_dim=m.block_dim.update_gradient_cholesky,
   )
 
@@ -9202,31 +9623,272 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, grad: bo
     )
 
 
-def solve_hessian(m: types.Model, d: types.Data, ctx: SolverContext):
-  """Assembles Newton's Hessian and solves H * ctx.search = -ctx.grad."""
-  if m.opt.solver != types.SolverType.NEWTON:
-    raise ValueError("Hessian solve requires the Newton solver")
-  if island.rows_in_island_order(d):
-    _island_solver().solve_hessian(m, d, ctx)
+@wp.kernel(module="unique", enable_backward=False)
+def _reset_h_downdate_count(
+  # In:
+  ctx_done_in: wp.array[bool],
+  # Out:
+  h_downdate_count_out: wp.array[int],
+):
+  worldid = wp.tid()
+  if not ctx_done_in[worldid]:
+    h_downdate_count_out[worldid] = 0
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _plan_h_update(
+  # Data in:
+  efc_state_in: wp.array2d[int],
+  # In:
+  quad_changed_ids_in: wp.array2d[int],
+  quad_changed_count_in: wp.array[int],
+  ctx_done_in: wp.array[bool],
+  # Out:
+  h_downdate_count_out: wp.array[int],
+  h_inc_count_out: wp.array[int],
+  h_skip_rebuild_out: wp.array[bool],
+  h_rebuild_any_out: wp.array[int],
+):
+  """Decide per world between incremental H update and full H rebuild."""
+  worldid, tid = wp.tid()
+  if ctx_done_in[worldid]:
+    if tid == 0:
+      h_inc_count_out[worldid] = 0
+      h_skip_rebuild_out[worldid] = True
     return
+
+  n_changes = quad_changed_count_in[worldid]
+  local_down = int(0)
+  for c in range(tid, n_changes, wp.block_dim()):
+    efcid = quad_changed_ids_in[worldid, c]
+    if efc_state_in[worldid, efcid] != types.ConstraintState.QUADRATIC.value:
+      local_down += 1
+  ndowndate_step = wp.tile_reduce(wp.add, wp.tile(local_down))[0]
+  if tid == 0:
+    _plan_h_world(
+      worldid,
+      False,
+      n_changes,
+      ndowndate_step,
+      h_downdate_count_out,
+      h_inc_count_out,
+      h_skip_rebuild_out,
+      h_rebuild_any_out,
+    )
+
+
+@cache_kernel
+def _update_gradient_cholesky_inline_dense(nv: int, nv_pad: int, skip_noflip: bool = False):
+  """Cholesky solve for dense 1-tile incremental H with inline non-finite rebuild retry."""
+  SKIP_NOFLIP = skip_noflip
+  newton_tile = create_newton_tile_func(nv_pad)
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    # Model:
+    M_elemid: wp.array2d[int],
+    # Data in:
+    nefc_in: wp.array[int],
+    M_in: wp.array2d[float],
+    efc_J_in: wp.array3d[float],
+    efc_D_in: wp.array2d[float],
+    efc_state_in: wp.array2d[int],
+    njmax_in: int,
+    # In:
+    ctx_grad_in: wp.array2d[float],
+    state_changed_count_in: wp.array[int],
+    ctx_done_in: wp.array[bool],
+    # Out:
+    ctx_h_out: wp.array3d[float],
+    h_downdate_count_out: wp.array[int],
+    ctx_search_out: wp.array2d[float],
+    ctx_search_dot_out: wp.array[float],
+    ctx_newton_decrement_out: wp.array[float],
+  ):
+    worldid, tid = wp.tid()
+    if ctx_done_in[worldid]:
+      return
+    if wp.static(SKIP_NOFLIP):
+      if state_changed_count_in[worldid] == 0:
+        return
+
+    sums = newton_tile(ctx_h_out[worldid], 0, ctx_grad_in[worldid], 0, ctx_search_out[worldid])
+    downdates = h_downdate_count_out[worldid]
+    if downdates > 0 and not (wp.isfinite(sums[0]) and wp.isfinite(sums[1])):
+      nefc = wp.min(nefc_in[worldid], njmax_in)
+      for elementid in range(tid, wp.static(nv_pad * (nv_pad + 1) // 2), wp.block_dim()):
+        col = (int(wp.sqrt(float(1 + 8 * elementid))) - 1) // 2
+        row = elementid - (col * (col + 1)) // 2
+        val = float(0.0)
+        if col >= wp.static(nv):
+          val = 1.0 if row == col else 0.0
+        else:
+          elemid = M_elemid[col, row]
+          if elemid >= 0:
+            val = M_in[worldid, elemid]
+          for efcid in range(nefc):
+            if efc_state_in[worldid, efcid] == types.ConstraintState.QUADRATIC.value:
+              Jrow = efc_J_in[worldid, efcid, row]
+              if Jrow != 0.0:
+                Jcol = efc_J_in[worldid, efcid, col]
+                if Jcol != 0.0:
+                  val += efc_D_in[worldid, efcid] * Jrow * Jcol
+        ctx_h_out[worldid, row, col] = val
+      tile_sync()
+      if tid == 0:
+        h_downdate_count_out[worldid] = 0
+      sums = newton_tile(ctx_h_out[worldid], 0, ctx_grad_in[worldid], 0, ctx_search_out[worldid])
+
+    if tid == 0:
+      ctx_search_dot_out[worldid] = sums[0]
+      ctx_newton_decrement_out[worldid] = sums[1]
+
+  return kernel
+
+
+@cache_kernel
+def _update_gradient_cholesky_inline_sparse(nv: int, nv_pad: int, skip_noflip: bool = False):
+  """Cholesky solve for sparse 1-tile incremental H with inline proactive & non-finite rebuild."""
+  SKIP_NOFLIP = skip_noflip
+  newton_tile = create_newton_tile_func(nv_pad)
+  rebuild_h_sparse = _rebuild_h_megakernel_sparse_func(nv, nv_pad)
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    # Model:
+    M_colind: wp.array[int],
+    M_hinit_i: wp.array[int],
+    # Data in:
+    nf_in: wp.array[int],
+    M_in: wp.array2d[float],
+    efc_jtdaj_adr_in: wp.array2d[int],
+    efc_jtdaj_nrow_in: wp.array2d[int],
+    efc_jtdaj_nblock_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_D_in: wp.array2d[float],
+    efc_state_in: wp.array2d[int],
+    dof_frictionadr_in: wp.array2d[int],
+    # In:
+    ctx_grad_in: wp.array2d[float],
+    state_changed_count_in: wp.array[int],
+    ctx_done_in: wp.array[bool],
+    h_skip_rebuild_in: wp.array[bool],
+    # Out:
+    ctx_h_out: wp.array3d[float],
+    h_downdate_count_out: wp.array[int],
+    ctx_search_out: wp.array2d[float],
+    ctx_search_dot_out: wp.array[float],
+    ctx_newton_decrement_out: wp.array[float],
+  ):
+    worldid, tid = wp.tid()
+    if ctx_done_in[worldid]:
+      return
+    if wp.static(SKIP_NOFLIP):
+      if state_changed_count_in[worldid] == 0:
+        return
+
+    if not h_skip_rebuild_in[worldid]:
+      rebuild_h_sparse(
+        M_colind,
+        M_hinit_i,
+        nf_in,
+        M_in,
+        efc_jtdaj_adr_in,
+        efc_jtdaj_nrow_in,
+        efc_jtdaj_nblock_in,
+        efc_J_rownnz_in,
+        efc_J_rowadr_in,
+        efc_J_colind_in,
+        efc_J_in,
+        efc_D_in,
+        efc_state_in,
+        dof_frictionadr_in,
+        worldid,
+        tid,
+        ctx_h_out,
+      )
+      tile_sync()
+
+    sums = newton_tile(ctx_h_out[worldid], 0, ctx_grad_in[worldid], 0, ctx_search_out[worldid])
+    downdates = h_downdate_count_out[worldid]
+    if downdates > 0 and not (wp.isfinite(sums[0]) and wp.isfinite(sums[1])):
+      rebuild_h_sparse(
+        M_colind,
+        M_hinit_i,
+        nf_in,
+        M_in,
+        efc_jtdaj_adr_in,
+        efc_jtdaj_nrow_in,
+        efc_jtdaj_nblock_in,
+        efc_J_rownnz_in,
+        efc_J_rowadr_in,
+        efc_J_colind_in,
+        efc_J_in,
+        efc_D_in,
+        efc_state_in,
+        dof_frictionadr_in,
+        worldid,
+        tid,
+        ctx_h_out,
+      )
+      tile_sync()
+      if tid == 0:
+        h_downdate_count_out[worldid] = 0
+      sums = newton_tile(ctx_h_out[worldid], 0, ctx_grad_in[worldid], 0, ctx_search_out[worldid])
+
+    if tid == 0:
+      ctx_search_dot_out[worldid] = sums[0]
+      ctx_newton_decrement_out[worldid] = sums[1]
+
+  return kernel
+
+
+def _use_inline_cholesky_rebuild(m: types.Model, ctx: SolverContext) -> bool:
+  """Whether 1-tile Cholesky handles proactive and reactive H rebuild inline."""
+  return (
+    m.nv <= types.H_ONE_TILE_MAX
+    and m.opt.integrator != types.IntegratorType.DISCRETE
+    and not (m.opt.enableflags & types.EnableBit.SLEEP)
+    and not _has_capstan(m)
+    and ctx.cone_ids is None
+    and ctx.h_downdate_count is not None
+    and ctx.h_skip_rebuild is not None
+    and not (m.is_sparse and bool(m.opt.deterministic & types.DeterminismType.ATOMICS))
+  )
+
+
+def _run_if_h_rebuild(m: types.Model, d: types.Data, cond: wp.array[int], fn):
+  """Run fn conditionally via wp.capture_if on CPU or during conditional CUDA graph capture."""
+  device = d.qacc.device
+  if (not device.is_cuda) or (bool(m.opt.graph_conditional) and device.captures.get(device.stream) is not None):
+
+    def _run_and_reset():
+      fn()
+      cond.zero_()
+
+    wp.capture_if(cond, on_true=_run_and_reset)
+  else:
+    fn()
+
+
+def _use_dense_inline_h_rebuild(m: types.Model) -> bool:
+  """Whether dense incremental H can rebuild in place without a separate JTDAJ launch."""
+  return (
+    not m.is_sparse
+    and m.opt.integrator != types.IntegratorType.DISCRETE
+    and not (m.opt.enableflags & types.EnableBit.SLEEP)
+    and not _has_capstan(m)
+  )
+
+
+def _assemble_h(m: types.Model, d: types.Data, ctx: SolverContext):
+  """Assembles the upper triangle of Newton's Hessian H = M + J' D J for active worlds."""
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
   enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
   permuted = _use_h_perm(m)
-  # Overlap structural symbolic Cholesky with Hessian assembly on a side stream
-  sym_stream = None
-  if _is_structural_h_tiles(m) and ctx.h_tile_nz is None:
-    sym_stream = _launch_symbolic_cholesky_stream(
-      m,
-      d,
-      ctx.done,
-      ctx.h_row_mask,
-      ctx.h_col_mask,
-      ctx.h_tile_is_diag,
-      ctx.h_col_list,
-      ctx.h_col_cnt,
-      ctx.efm_con,
-      permuted=permuted,
-    )
   # h = M + (efc_J.T * efc_D * active) @ efc_J
   if m.is_sparse:
     m_mat = d.qH if is_discrete else d.M
@@ -9361,14 +10023,68 @@ def solve_hessian(m: types.Model, d: types.Data, ctx: SolverContext):
       outputs=[ctx.h],
     )
 
+
+def solve_hessian(m: types.Model, d: types.Data, ctx: SolverContext):
+  """Assembles Newton's Hessian and solves H * ctx.search = -ctx.grad."""
+  if m.opt.solver != types.SolverType.NEWTON:
+    raise ValueError("Hessian solve requires the Newton solver")
+  if island.rows_in_island_order(d):
+    _island_solver().solve_hessian(m, d, ctx)
+    return
+  permuted = _use_h_perm(m)
+  # Overlap structural symbolic Cholesky with Hessian assembly on a side stream
+  sym_stream = None
+  if _is_structural_h_tiles(m) and ctx.h_tile_nz is None:
+    sym_stream = _launch_symbolic_cholesky_stream(
+      m,
+      d,
+      ctx.done,
+      ctx.h_row_mask,
+      ctx.h_col_mask,
+      ctx.h_tile_is_diag,
+      ctx.h_col_list,
+      ctx.h_col_cnt,
+      ctx.efm_con,
+      permuted=permuted,
+    )
+  _assemble_h(m, d, ctx)
+
   if ctx.cone_ids is not None:
     _newton_direction_elliptic_sparse(m, d, ctx, False)
   else:
     _cholesky_factorize_solve(m, d, ctx, sym_stream=sym_stream)
 
 
-def _update_h_incremental(m: types.Model, d: types.Data, ctx: SolverContext):
+def _finish_h_rebuild(m: types.Model, d: types.Data, ctx: SolverContext):
+  """Rebuild ctx.h from scratch for worlds flagged by H update planning."""
+  if ctx.h_rebuild_any is None or ctx.h_skip_rebuild is None or _use_dense_inline_h_rebuild(m):
+    return
+  rebuild_ctx = dataclasses.replace(ctx, done=ctx.h_skip_rebuild)
+  _run_if_h_rebuild(m, d, ctx.h_rebuild_any, lambda: _assemble_h(m, d, rebuild_ctx))
+
+
+def _update_h_incremental(
+  m: types.Model,
+  d: types.Data,
+  ctx: SolverContext,
+  defer_rebuild: bool = False,
+  plan_ready: bool = False,
+):
   """Update upper triangle of H with delta from constraints that changed QUADRATIC state."""
+  has_plan = ctx.h_downdate_count is not None and ctx.h_inc_count is not None and ctx.h_skip_rebuild is not None
+  inc_count = ctx.quad_changed_count
+  if has_plan:
+    if not plan_ready:
+      ctx.h_rebuild_any.zero_()
+      wp.launch_tiled(
+        _plan_h_update,
+        dim=d.nworld,
+        inputs=[d.efc.state, ctx.quad_changed_ids, ctx.quad_changed_count, ctx.done],
+        outputs=[ctx.h_downdate_count, ctx.h_inc_count, ctx.h_skip_rebuild, ctx.h_rebuild_any],
+        block_dim=32,
+      )
+    inc_count = ctx.h_inc_count
+
   det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
   if m.is_sparse:
     permuted = _use_h_perm(m)
@@ -9391,8 +10107,34 @@ def _update_h_incremental(m: types.Model, d: types.Data, ctx: SolverContext):
         d.efc.D,
         d.efc.state,
         ctx.quad_changed_ids,
-        ctx.quad_changed_count,
+        inc_count,
         slots,
+      ],
+      outputs=[ctx.h],
+    )
+  elif has_plan and _use_dense_inline_h_rebuild(m):
+    # two groups per world keep busy iterations at large nworld as fast as one thread per element
+    ntri = m.nv * (m.nv + 1) // 2
+    groups = jtdaj_groups_per_world(
+      d.nworld, ceil(ntri / JTDAJ_THREADS_PER_GROUP), _update_gradient_h_incremental_or_rebuild, 2
+    )
+    threads_per_world = min(groups * JTDAJ_THREADS_PER_GROUP, ntri)
+    wp.launch(
+      _update_gradient_h_incremental_or_rebuild,
+      dim=(d.nworld, threads_per_world),
+      inputs=[
+        m.nv,
+        m.M_elemid,
+        d.nefc,
+        d.M,
+        d.efc.J,
+        d.efc.D,
+        d.efc.state,
+        d.njmax,
+        ctx.quad_changed_ids,
+        inc_count,
+        ctx.h_skip_rebuild,
+        threads_per_world,
       ],
       outputs=[ctx.h],
     )
@@ -9410,11 +10152,14 @@ def _update_h_incremental(m: types.Model, d: types.Data, ctx: SolverContext):
         d.efc.D,
         d.efc.state,
         ctx.quad_changed_ids,
-        ctx.quad_changed_count,
+        inc_count,
         threads_per_world,
       ],
       outputs=[ctx.h],
     )
+
+  if not defer_rebuild:
+    _finish_h_rebuild(m, d, ctx)
 
 
 def _update_gradient_incremental(
@@ -9424,6 +10169,8 @@ def _update_gradient_incremental(
   stable_fast: bool = False,
   h_stream: wp.Stream | None = None,
   gradient_ready: bool = False,
+  zero_grad_ready: bool = False,
+  plan_ready: bool = False,
 ):
   """Incremental gradient update: update H for changed constraints + re-factorize.
 
@@ -9434,12 +10181,13 @@ def _update_gradient_incremental(
   """
   if not gradient_ready:
     changed = ctx.state_changed_count if stable_fast else d.nefc
-    wp.launch(
-      _update_gradient_zero_grad_dot(stable_fast),
-      dim=d.nworld,
-      inputs=[changed, ctx.ls_remaining, ctx.done],
-      outputs=[ctx.grad_dot, ctx.newton_decrement, ctx.grad_scale, ctx.search_unchanged],
-    )
+    if not zero_grad_ready:
+      wp.launch(
+        _update_gradient_zero_grad_dot(stable_fast),
+        dim=d.nworld,
+        inputs=[changed, ctx.ls_remaining, ctx.done],
+        outputs=[ctx.grad_dot, ctx.newton_decrement, ctx.grad_scale, ctx.search_unchanged],
+      )
 
     det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
     mask_sleep = _hold_sleeping(m)
@@ -9450,15 +10198,102 @@ def _update_gradient_incremental(
       outputs=[ctx.grad, ctx.grad_dot],
     )
 
+  inline_cholesky = _use_inline_cholesky_rebuild(m, ctx)
   if h_stream is None:
-    _update_h_incremental(m, d, ctx)
+    _update_h_incremental(m, d, ctx, defer_rebuild=inline_cholesky, plan_ready=plan_ready)
   else:
     wp.wait_stream(h_stream)
+    if not inline_cholesky:
+      _finish_h_rebuild(m, d, ctx)
 
-  if ctx.cone_ids is not None:
-    _newton_direction_elliptic_sparse(m, d, ctx, stable_fast)
+  if inline_cholesky:
+    state_changed = ctx.state_changed_count if stable_fast else d.nefc
+    if m.is_sparse:
+      wp.launch_tiled(
+        _update_gradient_cholesky_inline_sparse(m.nv, m.nv_pad, stable_fast),
+        dim=d.nworld,
+        inputs=[
+          m.M_colind,
+          m.M_hinit_i,
+          d.nf,
+          d.M,
+          d.efc.jtdaj_adr,
+          d.efc.jtdaj_nrow,
+          d.efc.jtdaj_nblock,
+          d.efc.J_rownnz,
+          d.efc.J_rowadr,
+          d.efc.J_colind,
+          d.efc.J,
+          d.efc.D,
+          d.efc.state,
+          d.dof_frictionadr,
+          ctx.grad,
+          state_changed,
+          ctx.done,
+          ctx.h_skip_rebuild,
+        ],
+        outputs=[
+          ctx.h,
+          ctx.h_downdate_count,
+          ctx.search,
+          ctx.search_dot,
+          ctx.newton_decrement,
+        ],
+        block_dim=m.block_dim.update_gradient_cholesky,
+      )
+    else:
+      wp.launch_tiled(
+        _update_gradient_cholesky_inline_dense(m.nv, m.nv_pad, stable_fast),
+        dim=d.nworld,
+        inputs=[
+          m.M_elemid,
+          d.nefc,
+          d.M,
+          d.efc.J,
+          d.efc.D,
+          d.efc.state,
+          d.njmax,
+          ctx.grad,
+          state_changed,
+          ctx.done,
+        ],
+        outputs=[
+          ctx.h,
+          ctx.h_downdate_count,
+          ctx.search,
+          ctx.search_dot,
+          ctx.newton_decrement,
+        ],
+        block_dim=m.block_dim.update_gradient_cholesky,
+      )
   else:
-    _cholesky_factorize_solve(m, d, ctx, skip_unchanged=True, skip_noflip=stable_fast)
+    has_dirty_check = ctx.h_downdate_count is not None and ctx.h_skip_fallback is not None and ctx.h_fallback_any is not None
+    if has_dirty_check and not plan_ready:
+      ctx.h_fallback_any.zero_()
+
+    if ctx.cone_ids is not None:
+      _newton_direction_elliptic_sparse(m, d, ctx, stable_fast, check_dirty=has_dirty_check)
+    else:
+      _cholesky_factorize_solve(m, d, ctx, skip_unchanged=True, skip_noflip=stable_fast, check_dirty=has_dirty_check)
+
+    if has_dirty_check:
+
+      def _fallback_rebuild_and_solve():
+        rebuild_ctx = dataclasses.replace(ctx, done=ctx.h_skip_fallback)
+        wp.launch(
+          _reset_h_downdate_count,
+          dim=d.nworld,
+          inputs=[ctx.h_skip_fallback],
+          outputs=[ctx.h_downdate_count],
+        )
+        _assemble_h(m, d, rebuild_ctx)
+        if ctx.cone_ids is not None:
+          _newton_direction_elliptic_sparse(m, d, rebuild_ctx, False)
+        else:
+          _cholesky_factorize_solve(m, d, rebuild_ctx, skip_unchanged=False, skip_noflip=False)
+
+      _run_if_h_rebuild(m, d, ctx.h_fallback_any, _fallback_rebuild_and_solve)
+
   if _hold_sleeping(m):
     wp.launch(
       derivative.zero_sleeping_dofs,
@@ -9803,9 +10638,16 @@ def _zero_change_counters(
   # Out:
   quad_changed_count_out: wp.array[int],
   state_changed_count_out: wp.array[int],
+  quad_downdate_count_out: wp.array[int],
+  h_rebuild_any_out: wp.array[int],
+  h_fallback_any_out: wp.array[int],
 ):
   worldid = wp.tid()
   _zero_change_counters_fn(worldid, quad_changed_count_out, state_changed_count_out)
+  quad_downdate_count_out[worldid] = 0
+  if worldid == 0:
+    h_rebuild_any_out[0] = 0
+    h_fallback_any_out[0] = 0
 
 
 # Threads of the megakernel that must fit an SM: 16 blocks of 32 bound it at 128 registers per
@@ -9901,6 +10743,146 @@ def _megakernel_supported(m: types.Model) -> bool:
   )
 
 
+@functools.lru_cache(maxsize=None)
+def _rebuild_h_megakernel_sparse_func(nv: int, nv_pad: int):
+  NV = nv
+  NV_PAD = nv_pad
+
+  @wp.func
+  def rebuild_h_megakernel_sparse_fn(
+    # Model:
+    M_colind: wp.array[int],
+    M_hinit_i: wp.array[int],
+    # Data in:
+    nf_in: wp.array[int],
+    M_in: wp.array2d[float],
+    efc_jtdaj_adr_in: wp.array2d[int],
+    efc_jtdaj_nrow_in: wp.array2d[int],
+    efc_jtdaj_nblock_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_D_in: wp.array2d[float],
+    efc_state_in: wp.array2d[int],
+    dof_frictionadr_in: wp.array2d[int],
+    # In:
+    worldid: int,
+    tid: int,
+    # Out:
+    ctx_h_out: wp.array3d[float],
+  ):
+    """Rebuild upper triangle of ctx.h = M + J' D J for a sparse world inside _solve_megakernel."""
+    for idx in range(tid, wp.static(NV_PAD * NV_PAD), wp.block_dim()):
+      r = idx // wp.static(NV_PAD)
+      c = idx - r * wp.static(NV_PAD)
+      if c >= r:
+        ctx_h_out[worldid, r, c] = wp.where(r == c and r >= wp.static(NV), 1.0, 0.0)
+    tile_sync()
+    for e in range(tid, M_colind.shape[0], wp.block_dim()):
+      ctx_h_out[worldid, M_colind[e], M_hinit_i[e]] = M_in[worldid, e]
+    tile_sync()
+    if nf_in[worldid] > 0:
+      for dofid in range(tid, wp.static(NV), wp.block_dim()):
+        efcid = dof_frictionadr_in[worldid, dofid]
+        if efcid >= 0 and efc_state_in[worldid, efcid] == types.ConstraintState.QUADRATIC.value:
+          ctx_h_out[worldid, dofid, dofid] += efc_D_in[worldid, efcid]
+    tile_sync()
+    groups = wp.max(wp.block_dim() // wp.static(JTDAJ_THREADS_PER_GROUP), 1)
+    lane_stride = wp.min(wp.block_dim(), wp.static(JTDAJ_THREADS_PER_GROUP))
+    nblock = efc_jtdaj_nblock_in[worldid]
+    for groupid in range(tid // wp.static(JTDAJ_THREADS_PER_GROUP), nblock, groups):
+      head_row = efc_jtdaj_adr_in[worldid, groupid]
+      block_rows = efc_jtdaj_nrow_in[worldid, groupid]
+      head_adr = efc_J_rowadr_in[worldid, head_row]
+      support = efc_J_rownnz_in[worldid, head_row]
+      n_entries = support * (support + 1) // 2
+      for entry in range(tid % wp.static(JTDAJ_THREADS_PER_GROUP), n_entries, lane_stride):
+        block_col = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
+        block_row = entry - block_col * (block_col + 1) // 2
+        dof_row = efc_J_colind_in[worldid, 0, head_adr + block_row]
+        dof_col = efc_J_colind_in[worldid, 0, head_adr + block_col]
+        hval = float(0.0)
+        for member in range(block_rows):
+          member_row = head_row + member
+          if efc_state_in[worldid, member_row] == types.ConstraintState.QUADRATIC.value:
+            member_adr = efc_J_rowadr_in[worldid, member_row]
+            j_row = efc_J_in[worldid, 0, member_adr + block_row]
+            j_col = efc_J_in[worldid, 0, member_adr + block_col]
+            hval += j_row * efc_D_in[worldid, member_row] * j_col
+        if hval != 0.0:
+          wp.atomic_add(
+            ctx_h_out[worldid, wp.min(dof_row, dof_col)], wp.max(dof_row, dof_col), hval
+          )  # kernel_analyzer: ignore[atomic]
+
+  return rebuild_h_megakernel_sparse_fn
+
+
+@functools.lru_cache(maxsize=None)
+def _rebuild_h_megakernel_dense_func(nv: int, nv_pad: int, stage_width: int):
+  NV = nv
+  NV_PAD = nv_pad
+  STAGE_ROWS = MEGAKERNEL_STAGE_ROWS
+  STAGE_WIDTH = stage_width
+
+  @wp.func
+  def rebuild_h_megakernel_dense_fn(
+    # Model:
+    M_colind: wp.array[int],
+    M_hinit_i: wp.array[int],
+    # Data in:
+    nefc_in: wp.array[int],
+    M_in: wp.array2d[float],
+    efc_J_in: wp.array3d[float],
+    efc_D_in: wp.array2d[float],
+    efc_state_in: wp.array2d[int],
+    njmax_in: int,
+    # In:
+    worldid: int,
+    tid: int,
+    stage_rows: Any,
+    stage_sign: Any,
+    # Out:
+    ctx_h_out: wp.array3d[float],
+  ):
+    """Rebuild upper triangle of ctx.h = M + J' D J for one dense world inside _solve_megakernel."""
+    for idx in range(tid, wp.static(NV_PAD * NV_PAD), wp.block_dim()):
+      r = idx // wp.static(NV_PAD)
+      c = idx - r * wp.static(NV_PAD)
+      if c >= r:
+        ctx_h_out[worldid, r, c] = wp.where(r == c and r >= wp.static(NV), 1.0, 0.0)
+    tile_sync()
+    for e in range(tid, M_colind.shape[0], wp.block_dim()):
+      ctx_h_out[worldid, M_colind[e], M_hinit_i[e]] = M_in[worldid, e]
+    tile_sync()
+    nefc = wp.min(nefc_in[worldid], njmax_in)
+    nstage = int(0)
+    for r in range(nefc):
+      if efc_state_in[worldid, r] == types.ConstraintState.QUADRATIC.value:
+        stage_sign[nstage] = efc_D_in[worldid, r]
+        for dofid in range(tid, wp.static(STAGE_WIDTH), wp.block_dim()):
+          value = float(0.0)
+          if dofid < wp.static(NV):
+            value = efc_J_in[worldid, r, dofid]
+          stage_rows[nstage, dofid] = value
+        nstage += 1
+      if nstage == wp.static(STAGE_ROWS) or (r == nefc - 1 and nstage > 0):
+        tile_sync()
+        for elementid in range(tid, wp.static(NV * (NV + 1) // 2), wp.block_dim()):
+          col = (int(wp.sqrt(float(1 + 8 * elementid))) - 1) // 2
+          row = elementid - (col * (col + 1)) // 2
+          delta = float(0.0)
+          for k in range(wp.static(STAGE_ROWS)):
+            if k < nstage:
+              delta += stage_sign[k] * stage_rows[k, row] * stage_rows[k, col]
+          if delta != 0.0:
+            ctx_h_out[worldid, row, col] += delta
+        tile_sync()
+        nstage = 0
+
+  return rebuild_h_megakernel_dense_fn
+
+
 @cache_kernel
 def _solve_megakernel(
   nv: int,
@@ -9932,6 +10914,8 @@ def _solve_megakernel(
   constraint_gradient = _update_constraint_qfrc_gradient_sparse_tiled_func(nv, CONE_SPARSE)
   cone_cholesky_sparse = _update_gradient_cone_cholesky_sparse_func(nv_pad, True, max_condim)
   h_incremental_sparse = _update_gradient_h_incremental_sparse_func()
+  rebuild_h_sparse = _rebuild_h_megakernel_sparse_func(nv, nv_pad)
+  rebuild_h_dense = _rebuild_h_megakernel_dense_func(nv, nv_pad, STAGE_WIDTH)
   constraint_efc = _update_constraint_efc_func(True, False, False)
   qfrc_dense = _update_constraint_init_qfrc_constraint_dense_func(True, False)
   zero_grad_dot = _update_gradient_zero_grad_dot_func(True)
@@ -10024,6 +11008,7 @@ def _solve_megakernel(
     quad_changed_ids_out: wp.array2d[int],
     quad_changed_count_out: wp.array[int],
     state_changed_count_out: wp.array[int],
+    h_downdate_count_out: wp.array[int],
     ctx_cone_coef_out: wp.array2d[types.vec6],
     ctx_cone_weight_out: wp.array2d[float],
     ctx_cone_base_out: wp.array2d[int],
@@ -10037,6 +11022,12 @@ def _solve_megakernel(
     if wp.static(INCREMENTAL and not IS_SPARSE):
       stage_rows = wp.tile_zeros(shape=(wp.static(STAGE_ROWS), wp.static(STAGE_WIDTH)), dtype=float, storage="shared")
       stage_sign = wp.tile_zeros(shape=(wp.static(STAGE_ROWS),), dtype=float, storage="shared")
+
+    # Keep the per-world downdate counter in a per-thread register so every warp in the block
+    # observes identical branch decisions across iterations without a global-memory WAR race.
+    downdate_count = int(0)
+    if wp.static(INCREMENTAL):
+      downdate_count = h_downdate_count_out[worlds_in[slot]]
 
     for _iter in range(opt_iterations):
       # Read again in the loop: with a loop-invariant world index the compiler keeps every array's
@@ -10123,6 +11114,7 @@ def _solve_megakernel(
           efc_force_out,
           efc_state_out,
           quad_changed_ids_out,
+          quad_changed_count_out,
           quad_changed_count_out,
           state_changed_count_out,
           ctx_cone_coef_out,
@@ -10234,28 +11226,62 @@ def _solve_megakernel(
           ctx_newton_decrement_out,
           ctx_grad_scale_out,
           ctx_search_unchanged_out,
+          h_downdate_count_out,
+          quad_changed_count_out,
+          ctx_done_out,
+          nsolving_out,
         )
         tile_sync()
-        # a group of lanes per changed row, as in the separate launch; a block has one group or more
-        groups = wp.max(wp.block_dim() // wp.static(JTDAJ_THREADS_PER_GROUP), 1)
-        lane_stride = wp.min(wp.block_dim(), wp.static(JTDAJ_THREADS_PER_GROUP))
-        for lane in range(tid % wp.static(JTDAJ_THREADS_PER_GROUP), wp.static(JTDAJ_THREADS_PER_GROUP), lane_stride):
-          h_incremental_sparse(
-            h_perm,
+        n_changes = quad_changed_count_out[worldid]
+        local_down = int(0)
+        for c in range(tid, n_changes, wp.block_dim()):
+          if efc_state_out[worldid, quad_changed_ids_out[worldid, c]] != types.ConstraintState.QUADRATIC.value:
+            local_down += 1
+        ndowndate_step = wp.tile_reduce(wp.add, wp.tile(local_down))[0]
+        downdates = downdate_count + ndowndate_step
+        if ndowndate_step > 0 and downdates >= wp.static(PRIMAL_MAX_DOWNDATE):
+          rebuild_h_sparse(
+            M_colind,
+            M_hinit_i,
+            nf_in,
+            M_in,
+            efc_jtdaj_adr_in,
+            efc_jtdaj_nrow_in,
+            efc_jtdaj_nblock_in,
             efc_J_rownnz_in,
             efc_J_rowadr_in,
             efc_J_colind_in,
             efc_J_in,
             efc_D_in,
             efc_state_out,
+            dof_frictionadr_in,
             worldid,
-            tid // wp.static(JTDAJ_THREADS_PER_GROUP),
-            lane,
-            quad_changed_ids_out,
-            quad_changed_count_out,
-            groups,
+            tid,
             ctx_h_out,
           )
+          downdate_count = 0
+        else:
+          # a group of lanes per changed row, as in the separate launch (one group or more)
+          groups = wp.max(wp.block_dim() // wp.static(JTDAJ_THREADS_PER_GROUP), 1)
+          lane_stride = wp.min(wp.block_dim(), wp.static(JTDAJ_THREADS_PER_GROUP))
+          for lane in range(tid % wp.static(JTDAJ_THREADS_PER_GROUP), wp.static(JTDAJ_THREADS_PER_GROUP), lane_stride):
+            h_incremental_sparse(
+              h_perm,
+              efc_J_rownnz_in,
+              efc_J_rowadr_in,
+              efc_J_colind_in,
+              efc_J_in,
+              efc_D_in,
+              efc_state_out,
+              worldid,
+              tid // wp.static(JTDAJ_THREADS_PER_GROUP),
+              lane,
+              quad_changed_ids_out,
+              quad_changed_count_out,
+              groups,
+              ctx_h_out,
+            )
+          downdate_count = downdates
       else:
         if tid == 0:
           _zero_change_counters_fn(worldid, quad_changed_count_out, state_changed_count_out)
@@ -10283,6 +11309,7 @@ def _solve_megakernel(
           efc_state_out,
           quad_changed_ids_out,
           quad_changed_count_out,
+          quad_changed_count_out,
           state_changed_count_out,
           ctx_cone_coef_out,
           ctx_cone_weight_out,
@@ -10290,35 +11317,61 @@ def _solve_megakernel(
         )
         tile_sync()
         # The Hessian update of _update_gradient_h_incremental, with the changed rows going through
-        # shared memory once, a few at a time.
+        # shared memory once, a few at a time. Rebuild H from scratch if accumulated downdates
+        # reach PRIMAL_MAX_DOWNDATE.
         n_changes = quad_changed_count_out[worldid]
-        for c0 in range(0, n_changes, wp.static(STAGE_ROWS)):
-          for k in range(wp.static(STAGE_ROWS)):
-            c = c0 + k
-            # every thread makes the same tile assignments: a block deadlocks otherwise
-            sgn = float(0.0)
-            efcid = int(0)
-            if c < n_changes:
-              efcid = quad_changed_ids_out[worldid, c]
-              sgn = efc_D_in[worldid, efcid]
-              if efc_state_out[worldid, efcid] != types.ConstraintState.QUADRATIC.value:
-                sgn = -sgn
-            stage_sign[k] = sgn
-            for dofid in range(tid, wp.static(STAGE_WIDTH), wp.block_dim()):
-              value = float(0.0)
-              if c < n_changes and dofid < wp.static(NV):
-                value = efc_J_in[worldid, efcid, dofid]
-              stage_rows[k, dofid] = value
-          tile_sync()
-          for elementid in range(tid, wp.static(NV * (NV + 1) // 2), wp.block_dim()):
-            col = (int(wp.sqrt(float(1 + 8 * elementid))) - 1) // 2
-            row = elementid - (col * (col + 1)) // 2
-            delta = float(0.0)
+        local_down = int(0)
+        for c in range(tid, n_changes, wp.block_dim()):
+          if efc_state_out[worldid, quad_changed_ids_out[worldid, c]] != types.ConstraintState.QUADRATIC.value:
+            local_down += 1
+        ndowndate_step = wp.tile_reduce(wp.add, wp.tile(local_down))[0]
+        downdates = downdate_count + ndowndate_step
+        if ndowndate_step > 0 and downdates >= wp.static(PRIMAL_MAX_DOWNDATE):
+          rebuild_h_dense(
+            M_colind,
+            M_hinit_i,
+            nefc_in,
+            M_in,
+            efc_J_in,
+            efc_D_in,
+            efc_state_out,
+            njmax_in,
+            worldid,
+            tid,
+            stage_rows,
+            stage_sign,
+            ctx_h_out,
+          )
+          downdate_count = 0
+        else:
+          for c0 in range(0, n_changes, wp.static(STAGE_ROWS)):
             for k in range(wp.static(STAGE_ROWS)):
-              delta += stage_sign[k] * stage_rows[k, row] * stage_rows[k, col]
-            if delta != 0.0:
-              ctx_h_out[worldid, row, col] += delta
-          tile_sync()
+              c = c0 + k
+              # every thread makes the same tile assignments: a block deadlocks otherwise
+              sgn = float(0.0)
+              efcid = int(0)
+              if c < n_changes:
+                efcid = quad_changed_ids_out[worldid, c]
+                sgn = efc_D_in[worldid, efcid]
+                if efc_state_out[worldid, efcid] != types.ConstraintState.QUADRATIC.value:
+                  sgn = -sgn
+              stage_sign[k] = sgn
+              for dofid in range(tid, wp.static(STAGE_WIDTH), wp.block_dim()):
+                value = float(0.0)
+                if c < n_changes and dofid < wp.static(NV):
+                  value = efc_J_in[worldid, efcid, dofid]
+                stage_rows[k, dofid] = value
+            tile_sync()
+            for elementid in range(tid, wp.static(NV * (NV + 1) // 2), wp.block_dim()):
+              col = (int(wp.sqrt(float(1 + 8 * elementid))) - 1) // 2
+              row = elementid - (col * (col + 1)) // 2
+              delta = float(0.0)
+              for k in range(wp.static(STAGE_ROWS)):
+                delta += stage_sign[k] * stage_rows[k, row] * stage_rows[k, col]
+              if delta != 0.0:
+                ctx_h_out[worldid, row, col] += delta
+            tile_sync()
+          downdate_count = downdates
         for dofid in range(tid, wp.static(NV), wp.block_dim()):
           qfrc_dense(
             nefc_in,
@@ -10360,58 +11413,110 @@ def _solve_megakernel(
           )
       tile_sync()
 
-      # Newton direction; without tracked state changes the rebuild above ends with it
-      if wp.static(CONE_SPARSE):
-        cone_cholesky_sparse(
-          opt_impratio_invsqrt,
-          contact_friction_in,
-          contact_dim_in,
-          efc_id_in,
-          efc_jtdaj_adr_in,
-          efc_jtdaj_nblock_in,
-          efc_J_rownnz_in,
-          efc_J_rowadr_in,
-          efc_J_colind_in,
-          efc_J_in,
-          efc_D_in,
-          efc_state_out,
-          worldid,
-          tid,
-          ctx_Jaref_out,
-          ctx_grad_out,
-          ctx_h_out,
-          state_changed_count_out,
-          ctx_done_out,
-          ctx_cone_ids_out,
-          ctx_search_out,
-          ctx_search_dot_out,
-          ctx_newton_decrement_out,
-        )
-      elif wp.static(INCREMENTAL and ONE_TILE):
-        cholesky(
-          worldid,
-          ctx_grad_out,
-          ctx_h_out,
-          state_changed_count_out,
-          ctx_done_out,
-          ctx_search_out,
-          ctx_search_dot_out,
-          ctx_newton_decrement_out,
-        )
-      elif wp.static(INCREMENTAL):
-        cholesky_blocked(
-          worldid,
-          ctx_done_out,
-          ctx_grad3_out,
-          ctx_h_out,
-          quad_changed_count_out,
-          state_changed_count_out,
-          ctx_hfactor_out,
-          ctx_search3_out,
-          ctx_search_dot_out,
-          ctx_newton_decrement_out,
-        )
-      tile_sync()
+      # Newton direction; without tracked state changes the rebuild above ends with it.
+      # If an incrementally downdated Hessian loses definiteness (non-finite Cholesky),
+      # rebuild H from scratch and retry once.
+      if wp.static(INCREMENTAL):
+        max_attempts = int(2)
+        for _attempt in range(max_attempts):
+          if wp.static(CONE_SPARSE):
+            cone_cholesky_sparse(
+              opt_impratio_invsqrt,
+              contact_friction_in,
+              contact_dim_in,
+              efc_id_in,
+              efc_jtdaj_adr_in,
+              efc_jtdaj_nblock_in,
+              efc_J_rownnz_in,
+              efc_J_rowadr_in,
+              efc_J_colind_in,
+              efc_J_in,
+              efc_D_in,
+              efc_state_out,
+              worldid,
+              tid,
+              ctx_Jaref_out,
+              ctx_grad_out,
+              ctx_h_out,
+              state_changed_count_out,
+              ctx_done_out,
+              ctx_cone_ids_out,
+              ctx_search_out,
+              ctx_search_dot_out,
+              ctx_newton_decrement_out,
+            )
+          elif wp.static(ONE_TILE):
+            cholesky(
+              worldid,
+              ctx_grad_out,
+              ctx_h_out,
+              state_changed_count_out,
+              ctx_done_out,
+              ctx_search_out,
+              ctx_search_dot_out,
+              ctx_newton_decrement_out,
+            )
+          else:
+            cholesky_blocked(
+              worldid,
+              ctx_done_out,
+              ctx_grad3_out,
+              ctx_h_out,
+              quad_changed_count_out,
+              state_changed_count_out,
+              ctx_hfactor_out,
+              ctx_search3_out,
+              ctx_search_dot_out,
+              ctx_newton_decrement_out,
+            )
+          tile_sync()
+          if downdate_count == 0 or (
+            wp.isfinite(ctx_search_dot_out[worldid]) and wp.isfinite(ctx_newton_decrement_out[worldid])
+          ):
+            break
+          if wp.static(IS_SPARSE):
+            rebuild_h_sparse(
+              M_colind,
+              M_hinit_i,
+              nf_in,
+              M_in,
+              efc_jtdaj_adr_in,
+              efc_jtdaj_nrow_in,
+              efc_jtdaj_nblock_in,
+              efc_J_rownnz_in,
+              efc_J_rowadr_in,
+              efc_J_colind_in,
+              efc_J_in,
+              efc_D_in,
+              efc_state_out,
+              dof_frictionadr_in,
+              worldid,
+              tid,
+              ctx_h_out,
+            )
+          else:
+            rebuild_h_dense(
+              M_colind,
+              M_hinit_i,
+              nefc_in,
+              M_in,
+              efc_J_in,
+              efc_D_in,
+              efc_state_out,
+              njmax_in,
+              worldid,
+              tid,
+              stage_rows,
+              stage_sign,
+              ctx_h_out,
+            )
+          downdate_count = 0
+          if tid == 0:
+            quad_changed_count_out[worldid] = wp.max(quad_changed_count_out[worldid], 1)
+            state_changed_count_out[worldid] = wp.max(state_changed_count_out[worldid], 1)
+          tile_sync()
+      else:
+        tile_sync()
 
       if tid == 0:
         solve_done(
@@ -10432,6 +11537,10 @@ def _solve_megakernel(
       tile_sync()
       if ctx_done_out[worldid]:
         break
+
+    if wp.static(INCREMENTAL):
+      if tid == 0:
+        h_downdate_count_out[worlds_in[slot]] = downdate_count
 
   return kernel
 
@@ -12193,6 +13302,7 @@ def _solve_megakernel_launch(m: types.Model, d: types.Data, ctx: SolverContext, 
       ctx.quad_changed_ids,
       ctx.quad_changed_count,
       ctx.state_changed_count,
+      ctx.h_downdate_count,
       ctx.cone_coef,
       ctx.cone_weight,
       ctx.cone_base,
@@ -12275,33 +13385,66 @@ def _solver_iteration(
         ctx.newton_decrement,
         ctx.grad_scale,
         ctx.search_unchanged,
+        ctx.h_downdate_count,
+        ctx.h_inc_count,
+        ctx.h_skip_rebuild,
+        ctx.h_rebuild_any,
       ],
       block_dim=m.block_dim.update_constraint_qfrc_gradient_sparse_tiled,
     )
-    _update_gradient_incremental(m, d, ctx, stable_fast=True, gradient_ready=True)
+    _update_gradient_incremental(m, d, ctx, stable_fast=True, gradient_ready=True, plan_ready=True)
   elif incremental:
     # Must complete before _update_constraint_efc which atomically increments.
     wp.launch(
       _zero_change_counters,
       dim=d.nworld,
-      outputs=[ctx.quad_changed_count, ctx.state_changed_count],
+      outputs=[
+        ctx.quad_changed_count,
+        ctx.state_changed_count,
+        ctx.quad_downdate_count,
+        ctx.h_rebuild_any,
+        ctx.h_fallback_any,
+      ],
     )
 
     _update_efc_force(m, d, ctx, track_changes=True)
+
+    # Plan incremental H update vs full rebuild and reset/rescale grad_dot before h_stream.
+    wp.launch(
+      _update_gradient_zero_grad_dot_plan(True),
+      dim=d.nworld,
+      inputs=[
+        ctx.state_changed_count,
+        ctx.ls_remaining,
+        ctx.done,
+        ctx.quad_changed_count,
+        ctx.quad_downdate_count,
+      ],
+      outputs=[
+        ctx.grad_dot,
+        ctx.newton_decrement,
+        ctx.grad_scale,
+        ctx.search_unchanged,
+        ctx.h_downdate_count,
+        ctx.h_inc_count,
+        ctx.h_skip_rebuild,
+        ctx.h_rebuild_any,
+      ],
+    )
 
     # The H update only needs the state changes recorded above, so it can run beside
     # qfrc_constraint and the gradient.
     h_stream = side_stream(d.qacc.device)
     if h_stream is not None:
       with wp.ScopedStream(h_stream):
-        _update_h_incremental(m, d, ctx)
+        _update_h_incremental(m, d, ctx, defer_rebuild=True, plan_ready=True)
 
     # The tracking also enables the stable-state fast path: worlds with no state
     # flips this iteration were exactly quadratic over the step, so grad/search
     # only changed by a scalar along the same ray. Skip their qfrc/grad/
     # solve/search updates and track the scalar in ctx.grad_scale.
     _update_qfrc_constraint(m, d, ctx, stable_fast=True)
-    _update_gradient_incremental(m, d, ctx, stable_fast=True, h_stream=h_stream)
+    _update_gradient_incremental(m, d, ctx, stable_fast=True, h_stream=h_stream, zero_grad_ready=True, plan_ready=True)
   else:
     if not _linesearch_update_efc(m, d):
       _update_efc_force(m, d, ctx)
@@ -12821,18 +13964,21 @@ def init_context(
     launch_inertia_scale(m, d.M, ctx.inertia_scale, d.tree_awake if _hold_sleeping(m) else None)
 
   # initialize some efc arrays
+  h_downdate_count = ctx.h_downdate_count if isinstance(ctx, SolverContext) else None
+  h_rebuild_any = ctx.h_rebuild_any if isinstance(ctx, SolverContext) else None
+  h_fallback_any = ctx.h_fallback_any if isinstance(ctx, SolverContext) else None
   if skip is not None:
     wp.launch(
       _solve_init_efc_skip,
       dim=d.nworld,
       inputs=[skip],
-      outputs=[d.solver_niter, ctx.search_dot, ctx.done],
+      outputs=[d.solver_niter, ctx.search_dot, ctx.done, h_downdate_count, h_rebuild_any, h_fallback_any],
     )
   else:
     wp.launch(
       _solve_init_efc,
       dim=d.nworld,
-      outputs=[d.solver_niter, ctx.search_dot, ctx.done],
+      outputs=[d.solver_niter, ctx.search_dot, ctx.done, h_downdate_count, h_rebuild_any, h_fallback_any],
     )
 
   # jaref = d.efc_J @ d.qacc - d.efc_aref
@@ -13364,7 +14510,13 @@ def _prox_outer_pass(
     wp.launch(
       _zero_change_counters,
       dim=d.nworld,
-      outputs=[ctx.quad_changed_count, ctx.state_changed_count],
+      outputs=[
+        ctx.quad_changed_count,
+        ctx.state_changed_count,
+        ctx.quad_downdate_count,
+        ctx.h_rebuild_any,
+        ctx.h_fallback_any,
+      ],
     )
   shifted_ctx = dataclasses.replace(ctx, done=pctx.skip_mask)
   _update_constraint(m, d, shifted_ctx, track_changes=incremental, stable_fast=False)
