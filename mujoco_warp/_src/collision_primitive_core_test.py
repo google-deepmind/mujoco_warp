@@ -2020,6 +2020,32 @@ class CapsuleTetrahedronTest(parameterized.TestCase):
       np.testing.assert_allclose(dist.numpy()[0], -0.1, atol=1e-4)
       np.testing.assert_allclose(normal.numpy()[0], -np.full(3, self._SQRT1_3), atol=1e-4)
 
+  def test_large_scale_distances(self):
+    """Core separations beyond sqrt(MJ_MAXVAL) are not clamped to 1e5."""
+    tet = [wp.vec3(0.0, 0.0, 0.0), wp.vec3(1e5, 0.0, 0.0), wp.vec3(0.0, 1e5, 0.0), wp.vec3(0.0, 0.0, 1e5)]
+    cases = (
+      ([0.0, 0.0, -2.5e5], [0.0, 0.0, -2.5e5], 2e5, 5e4, [0.0, 0.0, 1.0]),
+      ([-1.2e5, -1.2e5, -1.2e5], [-1.2e5, -1.2e5, -1.2e5], 2e5, 1.2e5 * np.sqrt(3.0) - 2e5, [self._SQRT1_3] * 3),
+      ([0.0, 0.0, -2.5e5], [0.0, 0.0, -2.5e5], 3e5, -5e4, [0.0, 0.0, 1.0]),
+      ([0.0, 0.0, -3.0e5], [0.0, 0.0, -2.5e5], 3e5, -5e4, [0.0, 0.0, 1.0]),
+    )
+    for a, b, radius, expected_dist, expected_normal in cases:
+      valid = wp.zeros(1, dtype=bool)
+      dist = wp.full(1, wp.inf, dtype=float)
+      pos = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+      normal = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+      wp.launch(
+        capsule_tetrahedron_kernel,
+        dim=1,
+        inputs=[wp.vec3(a), wp.vec3(b), radius, *tet, 0.0],
+        outputs=[valid, dist, pos, normal],
+      )
+      self.assertTrue(valid.numpy()[0])
+      np.testing.assert_allclose(dist.numpy()[0], expected_dist, rtol=1e-6, atol=1e-2)
+      nrm = normal.numpy()[0]
+      np.testing.assert_allclose(nrm, expected_normal, atol=1e-6)
+      np.testing.assert_allclose(np.linalg.norm(nrm), 1.0, atol=1e-6)
+
   def test_degenerate_tetrahedron(self):
     valid = wp.ones(1, dtype=bool)
     dist = wp.full(1, wp.inf, dtype=float)
@@ -2106,6 +2132,52 @@ class BoxTetrahedronTest(parameterized.TestCase):
   """Tests for box_tetrahedron collision with the unit tetrahedron."""
 
   _SQRT1_3 = np.sqrt(1.0 / 3.0)
+
+  def test_large_scale_distances(self):
+    """Box-tet KKT and _segment_triangle paths stay accurate beyond sqrt(MJ_MAXVAL)."""
+
+    def run(pts, tet_radius):
+      valid = wp.zeros(1, dtype=bool)
+      dist = wp.full(1, wp.inf, dtype=float)
+      pos = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+      normal = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+      wp.launch(
+        box_tetrahedron_kernel,
+        dim=1,
+        inputs=[
+          wp.vec3(0.0, 0.0, 0.0),
+          wp.mat33(np.eye(3)),
+          wp.vec3(1e6, 1e6, 1e6),
+          *[wp.vec3(v) for v in pts],
+          tet_radius,
+          0.0,
+        ],
+        outputs=[valid, dist, pos, normal],
+      )
+      return bool(valid.numpy()[0]), float(dist.numpy()[0]), pos.numpy()[0], normal.numpy()[0]
+
+    # Vertex KKT path with core distance 2e5 * sqrt(2).
+    s2 = np.sqrt(2.0)
+    kkt_pts = ([0.0, 1.2e6, 1.2e6], [1e6, 2.2e6, 1.2e6], [0.0, 1.2e6, 2.2e6], [0.0, 2.2e6, 2.2e6])
+    ok, d, _, nrm = run(kkt_pts, 5e5)
+    self.assertTrue(ok)
+    np.testing.assert_allclose(d, 2e5 * s2 - 5e5, rtol=1e-6)
+    np.testing.assert_allclose(nrm, [0.0, 1.0 / s2, 1.0 / s2], atol=1e-6)
+    np.testing.assert_allclose(np.linalg.norm(nrm), 1.0, atol=1e-6)
+
+    # Asymmetric skewed box-edge vs tet-edge pair entering _segment_triangle fallback.
+    s5 = np.sqrt(5.0)
+    edge_pts = ([0.8e6, 2e6, 0.2e6], [1.8e6, 0.0, 0.2e6], [2.2e6, 1.8e6, 0.8e6], [2e6, 2.2e6, -0.4e6])
+    ok, d, _, _ = run(edge_pts, 2e5)
+    self.assertTrue(ok)
+    self.assertEqual(d, collision_primitive_core.MJ_MAXVAL)
+
+    ok, d, p, nrm = run(edge_pts, 5e5)
+    self.assertTrue(ok)
+    np.testing.assert_allclose(d, 1.2e5 * s5 - 5e5, rtol=1e-6)
+    np.testing.assert_allclose(nrm, [2.0 / s5, 1.0 / s5, 0.0], atol=5e-6)
+    np.testing.assert_allclose(p[2], 2e5, rtol=1e-5)
+    np.testing.assert_allclose(np.linalg.norm(nrm), 1.0, atol=1e-6)
 
   @parameterized.named_parameters(
     # box face pressing into bottom tet face z = 0 by 0.02

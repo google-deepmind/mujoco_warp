@@ -8182,19 +8182,356 @@ class FlexContactParityTest(parameterized.TestCase):
         normal_out: wp.array[wp.vec3],
       ):
         i = wp.tid()
-        # gsize=(1, 10): dst1=10 >= 4*dst2=4 so only the r < MJ_MINVAL guard preserves the input normal.
+        # gsize=(1, 10): dst1=10 >= 4*dst2=4 and nrm is in-plane with positive dot at [1e-20, 0, 0],
+        # so only the r < MJ_MINVAL guard preserves the input normal there.
         normal_out[i] = collision_flex._fix_cylinder_normal(
           wp.vec3(0.0),
           wp.identity(n=3, dtype=float),
           wp.vec3(1.0, 10.0, 0.0),
           pos_in[i],
-          wp.vec3(0.0, 0.0, 1.0),
+          wp.vec3(0.6, 0.8, 0.0),
         )
 
       pts = wp.array([[0.0, 0.0, 0.0], [1e-20, 0.0, 0.0]], dtype=wp.vec3)
       out = wp.full(2, wp.vec3(wp.nan), dtype=wp.vec3)
       wp.launch(_cyl_axis_kernel, dim=2, inputs=[pts], outputs=[out])
-      np.testing.assert_allclose(out.numpy(), [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], atol=1e-6)
+      np.testing.assert_allclose(out.numpy(), [[0.6, 0.8, 0.0], [0.6, 0.8, 0.0]], atol=1e-6)
+
+  @parameterized.parameters(1, 2)
+  def test_flex_2d_cylinder_cap_rim_normal(self, nworld):
+    """Cylinder normal fix keeps cap-rim and axis-crossing deep side normals."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom name="rim0" type="cylinder" size="0.06 0.04" pos="0 0 0.04" euler="0 0.01 0"/>
+          <geom name="rim_m" type="cylinder" size="0.06 0.04" pos="2 0 0.04" euler="0 0.01 0" margin="0.01"/>
+          <geom name="tilted" type="cylinder" size="0.09 0.025" pos="4 0 0" euler="6 -8 0"/>
+          <geom name="deep" type="cylinder" size="0.02 0.5" pos="6 0 0"/>
+          <flexcomp name="t_rim0" type="direct" dim="2" radius="0.005" mass="1"
+                    point="-0.2 -0.2 0  0.2 -0.2 0  0 0.2 0" element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="t_rim_m" type="direct" dim="2" radius="0.005" mass="1"
+                    point="1.8 -0.2 0  2.2 -0.2 0  2 0.2 0" element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="t_tilted" type="direct" dim="2" radius="0.004" mass="1"
+                    point="3.75 -0.25 0.039  4.25 -0.25 0.039  4 0.25 0.039" element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="t_deep" type="direct" dim="2" radius="0.03" mass="1"
+                    point="5.995 -0.2 -0.2  5.995 0.2 -0.2  5.995 0 0.2" element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    qpos = d.qpos.numpy().copy()
+    if nworld == 2:
+      qpos[1, 2:9:3] += 0.001
+      qpos[1, 11:18:3] += 0.001
+      qpos[1, 20:27:3] -= 0.001
+      qpos[1, 27:36:3] += 0.002
+    d.qpos.assign(qpos)
+
+    _reset_flex_contacts(d)
+    d.contact.flex.fill_(-1)
+    d.contact.includemargin.fill_(wp.inf)
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.collision(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertEqual(nacon, nworld * 4)
+    expected = {
+      "rim0": [0.0, 0.0, -1.0],
+      "rim_m": [0.0, 0.0, -1.0],
+      "tilted": [0.0, 0.0, 1.0],
+      "deep": [-1.0, 0.0, 0.0],
+    }
+    gids = {name: mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, name) for name in expected}
+    geom_xpos = mjd.geom_xpos.copy()
+    geom_xmat = mjd.geom_xmat.reshape(-1, 3, 3).copy()
+    wc_all = self._get_sorted_contacts_per_world(d, nworld)
+    dists_by_world = []
+    for w in range(nworld):
+      wc = wc_all[w]
+      self.assertEqual(len(wc), 4)
+      by_geom = {c["geom"][0]: c for c in wc}
+      for name, want_nrm in expected.items():
+        gid = gids[name]
+        c = by_geom[gid]
+        pos1 = geom_xmat[gid].T @ (c["pos"] - geom_xpos[gid])
+        size = mjm.geom_size[gid]
+        r = float(np.hypot(pos1[0], pos1[1]))
+        dst_flat = abs(float(size[1]) - abs(float(pos1[2])))
+        dst_round = abs(float(size[0]) - r)
+        self.assertLess(abs(float(pos1[2])), 0.95 * float(size[1]), msg=f"{name} w={w}")
+        self.assertGreaterEqual(dst_flat, 4.0 * dst_round, msg=f"{name} w={w}")
+        self.assertLess(c["dist"], -0.004, msg=f"{name} w={w}")
+        np.testing.assert_allclose(c["frame"][0], want_nrm, atol=1e-4, err_msg=f"{name} w={w}")
+        if name == "deep":
+          self.assertGreater(float(pos1[0]), 0.0)
+          np.testing.assert_allclose(c["dist"], -0.045 if w == 0 else -0.047, atol=1e-4)
+
+      # TODO(team): remove once mujoco >= 4.2.1 is required.
+      if util_pkg.check_version("mujoco>=4.2.1"):
+        _run_c_flex_collision(mjm, mjd, qpos[w])
+        mc = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
+        self.assertEqual(len(mc), 4)
+        mc_by_geom = {c["geom"][0]: c for c in mc}
+        for name, want_nrm in expected.items():
+          wc_i = by_geom[gids[name]]
+          mc_i = mc_by_geom[gids[name]]
+          msg = f"{name} w={w}"
+          np.testing.assert_allclose(wc_i["dist"], mc_i["dist"], atol=1e-4, err_msg=msg)
+          np.testing.assert_allclose(wc_i["includemargin"], mc_i["includemargin"], atol=1e-4, err_msg=msg)
+          np.testing.assert_allclose(wc_i["frame"], mc_i["frame"], atol=1e-3, err_msg=msg)
+          # 1-pt CCD pos drifts tangentially as O(sqrt(R * ccd_tol)); deep is flat along z.
+          np.testing.assert_allclose(np.dot(wc_i["pos"], want_nrm), np.dot(mc_i["pos"], want_nrm), atol=1e-4, err_msg=msg)
+          pos_atol = {"tilted": 1e-3, "deep": 5e-4}.get(name, 2e-3)
+          np.testing.assert_allclose(wc_i["pos"][:2], mc_i["pos"][:2], atol=pos_atol, err_msg=msg)
+          if name == "deep":
+            self.assertLessEqual(abs(float(wc_i["pos"][2])), 0.2, msg=msg)
+          for key in ("geom", "flex", "elem", "vert"):
+            np.testing.assert_equal(wc_i[key], mc_i[key], err_msg=f"{msg} {key}")
+      dists_by_world.append([by_geom[gids[name]]["dist"] for name in expected])
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(dists_by_world[0], dists_by_world[1]))
+    else:
+
+      @wp.kernel(module="unique", enable_backward=False)
+      def _cyl_guard_kernel(
+        # In:
+        gpos_in: wp.array[wp.vec3],
+        grot_in: wp.array[wp.mat33],
+        pos_in: wp.array[wp.vec3],
+        nrm_in: wp.array[wp.vec3],
+        # Out:
+        normal_out: wp.array[wp.vec3],
+      ):
+        i = wp.tid()
+        normal_out[i] = collision_flex._fix_cylinder_normal(
+          gpos_in[i], grot_in[i], wp.vec3(1.0, 1.0, 0.0), pos_in[i], nrm_in[i]
+        )
+
+      c50 = float(np.sqrt(0.75))
+      c51 = float(np.sqrt(1.0 - 0.51 * 0.51))
+      eye = np.eye(3, dtype=np.float32)
+      rot = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+      gpos = [[0.0, 0.0, 0.0]] * 5 + [[1.0, -2.0, 3.0]] * 2
+      grot = [eye] * 5 + [rot] * 2
+      pts = [
+        [0.6, 0.8, 0.0],
+        [0.6, 0.8, 0.0],
+        [0.6, 0.8, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.6, 0.8, 0.0],
+        [1.0, -1.4, 3.8],
+        [1.0, -1.4, 3.8],
+      ]
+      nrms = [
+        [c50, 0.0, 0.5],  # |nrm[2]| == 0.5 snaps
+        [c51, 0.0, 0.51],  # |nrm[2]| > 0.5 skips
+        [c51, 0.0, -0.51],  # negative axial tilt skips
+        [0.0, 1.0, 0.0],  # dot == 0 skips
+        [-0.6, -0.8, 0.0],  # dot < 0 skips
+        [0.6, 0.8, 0.0],  # rotated: local nrm[2] = 0.6 skips
+        [0.28, 0.96, 0.0],  # rotated: local nrm[2] = 0.28 snaps
+      ]
+      want = [
+        [0.6, 0.8, 0.0],
+        [c51, 0.0, 0.51],
+        [c51, 0.0, -0.51],
+        [0.0, 1.0, 0.0],
+        [-0.6, -0.8, 0.0],
+        [0.6, 0.8, 0.0],
+        [0.0, 0.6, 0.8],
+      ]
+      out = wp.full(len(pts), wp.vec3(wp.nan), dtype=wp.vec3)
+      wp.launch(
+        _cyl_guard_kernel,
+        dim=len(pts),
+        inputs=[
+          wp.array(gpos, dtype=wp.vec3),
+          wp.array(grot, dtype=wp.mat33),
+          wp.array(pts, dtype=wp.vec3),
+          wp.array(nrms, dtype=wp.vec3),
+        ],
+        outputs=[out],
+      )
+      np.testing.assert_allclose(out.numpy(), want, atol=1e-6)
+
+  def test_flex_2d_cylinder_flush_side_normal(self):
+    """Flush 2D-flex cylinder wall contacts use the radial normal, not the centroid fallback."""
+    # Pairs share the origin via disjoint contype/conaffinity masks to keep float32 precision
+    # tight enough to hit the length_sq(diff) < 1e-12 witness-gap fallback; rot_zero is shifted by
+    # exact dyadic coordinates to also exercise pos - gpos and non-symmetric grot.
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom name="pen_m5e7" type="cylinder" size="0.05 0.5"/>
+          <geom name="margin_m1e7" type="cylinder" size="0.05 0.5" margin="0.001"
+                contype="2" conaffinity="2"/>
+          <geom name="margin_zero" type="cylinder" size="0.05 0.5" margin="0.001"
+                contype="4" conaffinity="4"/>
+          <geom name="margin_p5e7" type="cylinder" size="0.05 0.5" margin="0.001"
+                contype="8" conaffinity="8"/>
+          <geom name="gap_zero" type="cylinder" size="0.05 0.5" gap="0.001"
+                contype="16" conaffinity="16"/>
+          <geom name="vtx_p1e7" type="cylinder" size="0.05 0.5" margin="0.001"
+                contype="32" conaffinity="32"/>
+          <geom name="rot_zero" type="cylinder" size="0.05 0.5" pos="0.125 -0.25 0.0625"
+                euler="0 90 0" margin="0.001" contype="64" conaffinity="64"/>
+          <geom name="cap_zero" type="cylinder" size="0.05 0.5" margin="0.001"
+                contype="128" conaffinity="128"/>
+          <geom name="cap_rim" type="cylinder" size="0.05 0.5" contype="256" conaffinity="256"/>
+          <flexcomp name="t_pen" type="direct" dim="2" radius="0.01" mass="1"
+                    point="0.0599995 -0.05 0.25  0.0599995 0.05 0.25  0.0599995 0 0.4"
+                    element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="t_mm1" type="direct" dim="2" radius="0.01" mass="1"
+                    point="0.0599999 -0.05 0.25  0.0599999 0.05 0.25  0.0599999 0 0.4"
+                    element="0 1 2">
+            <contact contype="2" conaffinity="2" selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="t_m0" type="direct" dim="2" radius="0.01" mass="1"
+                    point="0.06 -0.05 0.25  0.06 0.05 0.25  0.06 0 0.4" element="0 1 2">
+            <contact contype="4" conaffinity="4" selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="t_mp5" type="direct" dim="2" radius="0.01" mass="1"
+                    point="0.0600005 -0.05 0.25  0.0600005 0.05 0.25  0.0600005 0 0.4"
+                    element="0 1 2">
+            <contact contype="8" conaffinity="8" selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="t_g0" type="direct" dim="2" radius="0.01" mass="1"
+                    point="0.06 -0.05 0.25  0.06 0.05 0.25  0.06 0 0.4" element="0 1 2">
+            <contact contype="16" conaffinity="16" selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="t_vtx" type="direct" dim="2" radius="0.01" mass="1"
+                    point="0.0600001 0 0.3  0.1100001 -0.05 0.3  0.1100001 0.05 0.3"
+                    element="0 1 2">
+            <contact contype="32" conaffinity="32" selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="t_rot" type="direct" dim="2" radius="0.01" mass="1"
+                    point="0.375 -0.3 0.0025  0.375 -0.2 0.0025  0.525 -0.25 0.0025"
+                    element="0 1 2">
+            <contact contype="64" conaffinity="64" selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="t_cap0" type="direct" dim="2" radius="0.01" mass="1"
+                    point="-0.02 -0.02 0.51  0.02 -0.02 0.51  0 0.04 0.51" element="0 1 2">
+            <contact contype="128" conaffinity="128" selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="t_capr" type="direct" dim="2" radius="0.01" mass="1"
+                    point="0.02 -0.02 0.50999  0.06 -0.02 0.50999  0.04 0.04 0.50999"
+                    element="0 1 2">
+            <contact contype="256" conaffinity="256" selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    _reset_flex_contacts(d)
+    d.contact.flex.fill_(-1)
+    d.contact.includemargin.fill_(wp.inf)
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.collision(m, d)
+
+    wc = self._get_sorted_contacts_per_world(d, 1)[0]
+    self.assertLen(wc, 9)
+    by_geom = {c["geom"][0]: c for c in wc}
+    geom_xpos = mjd.geom_xpos.copy()
+    geom_xmat = mjd.geom_xmat.reshape(-1, 3, 3).copy()
+
+    side_cases = {
+      "pen_m5e7": [1.0, 0.0, 0.0],
+      "margin_m1e7": [1.0, 0.0, 0.0],
+      "margin_zero": [1.0, 0.0, 0.0],
+      "margin_p5e7": [1.0, 0.0, 0.0],
+      "gap_zero": [1.0, 0.0, 0.0],
+      "vtx_p1e7": [1.0, 0.0, 0.0],
+      "rot_zero": [0.0, 0.0, -1.0],
+    }
+    cap_cases = ("cap_zero", "cap_rim")
+    gids = {name: mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, name) for name in (*side_cases, *cap_cases)}
+
+    for name, want_nrm in side_cases.items():
+      with self.subTest(case=name):
+        gid = gids[name]
+        c = by_geom[gid]
+        self.assertLess(abs(float(c["dist"])), 1e-6)
+        if name == "pen_m5e7":
+          self.assertLess(float(c["dist"]), 0.0)
+        elif name in ("margin_p5e7", "vtx_p1e7"):
+          self.assertGreater(float(c["dist"]), 0.0)
+        rot = geom_xmat[gid]
+        pos1 = rot.T @ (c["pos"] - geom_xpos[gid])
+        r = float(np.hypot(pos1[0], pos1[1]))
+        radial = rot @ np.array([pos1[0] / r, pos1[1] / r, 0.0])
+        np.testing.assert_allclose(c["frame"][0], radial, atol=1e-5)
+        # 1-pt CCD witness drifts tangentially by O(sqrt(ccd_tol / R)) (~1e-3 rad).
+        np.testing.assert_allclose(c["frame"][0], want_nrm, atol=2e-3)
+
+    for name in cap_cases:
+      with self.subTest(case=name):
+        gid = gids[name]
+        c = by_geom[gid]
+        self.assertGreater(abs(float(c["pos"][2])), 0.95 * 0.5)
+        if name == "cap_zero":
+          self.assertLess(abs(float(c["dist"])), 1e-6)
+        np.testing.assert_allclose(c["frame"][0], [0.0, 0.0, 1.0], atol=2e-4)
+
+    # TODO(team): remove once mujoco >= 4.2.1 is required.
+    if util_pkg.check_version("mujoco>=4.2.1"):
+      _run_c_flex_collision(mjm, mjd)
+      mc = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
+      self.assertLen(mc, 9)
+      mc_by_geom = {c["geom"][0]: c for c in mc}
+      for name, gid in gids.items():
+        with self.subTest(case=f"c_parity_{name}"):
+          np.testing.assert_allclose(by_geom[gid]["dist"], mc_by_geom[gid]["dist"], atol=1e-5)
+          np.testing.assert_allclose(by_geom[gid]["includemargin"], mc_by_geom[gid]["includemargin"], atol=1e-6)
+          np.testing.assert_allclose(by_geom[gid]["frame"][0], mc_by_geom[gid]["frame"][0], atol=2e-3)
+
+    # Sub-micron deep side contact (|dist| < 1e-6 but > 0.05 * R) whose midpoint crosses the axis
+    # (+X) while the triangle centroid stays at -X must not snap to the +X radial normal.
+    mjm_s, mjd_s, m_s, d_s = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option ccd_tolerance="1e-10"/>
+        <worldbody>
+          <geom type="cylinder" size="2e-7 5e-6"/>
+          <flexcomp name="t" type="direct" dim="2" radius="3e-7" mass="1"
+                    point="-5e-8 -2e-6 -2e-6  -5e-8 2e-6 -2e-6  -5e-8 0 4e-6" element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    _reset_flex_contacts(d_s)
+    mjw.kinematics(m_s, d_s)
+    mjw.flex(m_s, d_s)
+    mjw.collision(m_s, d_s)
+    with self.subTest(case="submicron_deep"):
+      wc_s = self._get_sorted_contacts_per_world(d_s, 1)[0]
+      self.assertLen(wc_s, 1)
+      cs = wc_s[0]
+      self.assertLess(abs(float(cs["dist"])), 1e-6)
+      self.assertGreater(float(cs["pos"][0]), 0.0)
+      np.testing.assert_allclose(cs["frame"][0], [-1.0, 0.0, 0.0], atol=1e-5)
+      # TODO(team): remove once mujoco >= 4.2.1 is required.
+      if util_pkg.check_version("mujoco>=4.2.1"):
+        _run_c_flex_collision(mjm_s, mjd_s)
+        self.assertEqual(mjd_s.ncon, 1)
+        np.testing.assert_allclose(cs["frame"][0], mjd_s.contact.frame[0, :3], atol=1e-5)
 
   @parameterized.parameters(1, 2)
   def test_flex_2d_ellipsoid_outside_scale_invariance(self, nworld):
