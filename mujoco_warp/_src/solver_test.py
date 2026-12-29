@@ -3784,7 +3784,9 @@ class SolverTest(parameterized.TestCase):
         </equality>
       </mujoco>
       """,
-      overrides={"opt.cone": cone},
+      # Disable islands so CPU matches Warp's monolithic discrete _warmstart_best
+      # (island.island_rows excludes IntegratorType.DISCRETE).
+      overrides={"opt.cone": cone, "opt.disableflags": int(types.DisableBit.ISLAND)},
       qvel_noise=0.5,
       nworld=nworld,
     )
