@@ -982,6 +982,9 @@ class TypesTest(parameterized.TestCase):
         mj_fields.insert(mj_fields.index("wrap_capstan") + 1, "cap_tendonid")
       if "flex_viscosity" not in mj_fields:
         mj_fields.insert(mj_fields.index("flex_damping") + 1, "flex_viscosity")
+      # TODO(team): remove once mujoco >= 4.2.1 is required.
+      if "actuator_gravcomp" not in mj_fields:
+        mj_fields.insert(mj_fields.index("actuator_armature") + 1, "actuator_gravcomp")
     elif mjw_class is Data:
       # TODO(team): remove this reordering after MjData._all_fields order is fixed
       # there's a bug in _all_fields where solver_niter is in the wrong place

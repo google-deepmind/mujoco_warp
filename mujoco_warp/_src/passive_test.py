@@ -364,6 +364,106 @@ class PassiveTest(parameterized.TestCase):
     _assert_eq(d.qfrc_gravcomp.numpy()[0], mjd.qfrc_gravcomp, "qfrc_gravcomp")
     _assert_eq(d.qfrc_actuator.numpy()[0], mjd.qfrc_actuator, "qfrc_actuator")
 
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.product(
+    nworld=(1, 2),
+    flags=(
+      (0, 0),
+      (DisableBit.ACTUATION, 0),
+      (0, 1 << 1),
+      (DisableBit.GRAVITY, 0),
+    ),
+  )
+  def test_actuator_gravcomp(self, nworld, flags):
+    """Tests actuator/gravcomp excludes joint gravcomp from qfrc_passive even when disabled."""
+    disableflags, disableactuator = flags
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 -10">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body gravcomp="1">
+            <joint name="j0" axis="0 1 0"/>
+            <geom size=".05" pos="0.5 0 0" mass="1"/>
+          </body>
+          <body pos="0 1 0" gravcomp="1">
+            <joint name="j1" axis="0 1 0"/>
+            <geom size=".05" pos="0.5 0 0" mass="2"/>
+          </body>
+          <body pos="0 2 0" gravcomp="1">
+            <joint name="j2" axis="0 1 0"/>
+            <geom size=".05" pos="0.4 0 0" mass="1.5"/>
+          </body>
+          <body pos="0 3 0" gravcomp="1">
+            <joint name="j3" axis="0 1 0"/>
+            <geom size=".05" pos="0.3 0 0" mass="1"/>
+          </body>
+          <body pos="0 4 0" gravcomp="1">
+            <joint name="j4" type="slide" axis="0 0 1"/>
+            <geom size=".05" mass="1.2"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j0"/>
+          <motor joint="j1" gear="2" group="1" gravcomp="true"/>
+          <motor joint="j2" damping="0.5"/>
+          <motor jointinparent="j2" gear="-2" group="1" gravcomp="true"/>
+          <motor joint="j3" damping="0.2"/>
+          <motor joint="j3" armature="0.1"/>
+          <motor joint="j4" gear="0.5" gravcomp="true"/>
+        </actuator>
+      </mujoco>
+      """,
+      overrides={
+        "opt.disableflags": DisableBit.CONTACT | disableflags,
+        "opt.disableactuator": disableactuator,
+      },
+      nworld=nworld,
+    )
+
+    self.assertEqual(mjm.jnt_actuatorid[0], -1)
+    self.assertGreaterEqual(mjm.jnt_actuatorid[1], 0)
+    self.assertEqual(mjm.jnt_actuatorid[2], -2)
+    self.assertEqual(mjm.jnt_actuatorid[3], -2)
+
+    qpos_np = np.array(
+      [[0.1, 0.2, -0.3, 0.15, 0.0], [0.7, -0.6, 0.5, -0.8, 0.2]][:nworld],
+      dtype=np.float32,
+    )
+    qvel_np = np.array(
+      [[0.0, 0.0, 0.4, -0.3, 0.0], [0.0, 0.0, -0.6, 0.5, 0.0]][:nworld],
+      dtype=np.float32,
+    )
+    d.qpos.assign(qpos_np)
+    d.qvel.assign(qvel_np)
+    d.qfrc_gravcomp.fill_(wp.inf)
+    d.qfrc_passive.fill_(wp.inf)
+
+    mjw.forward(m, d)
+
+    qfrc_gravcomp = d.qfrc_gravcomp.numpy()
+    qfrc_passive = d.qfrc_passive.numpy()
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos_np[w]
+      mjd_w.qvel[:] = qvel_np[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      _assert_eq(qfrc_gravcomp[w], mjd_w.qfrc_gravcomp, f"qfrc_gravcomp_w{w}")
+      _assert_eq(qfrc_passive[w], mjd_w.qfrc_passive, f"qfrc_passive_w{w}")
+      self.assertEqual(qfrc_passive[w, 1], 0.0)
+      self.assertEqual(qfrc_passive[w, 4], 0.0)
+      if not (disableflags & DisableBit.GRAVITY):
+        self.assertNotEqual(qfrc_gravcomp[w, 1], 0.0)
+        self.assertNotEqual(qfrc_passive[w, 0], 0.0)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(qfrc_passive[0], qfrc_passive[1]))
+      if not (disableflags & DisableBit.GRAVITY):
+        self.assertFalse(np.allclose(qfrc_gravcomp[0], qfrc_gravcomp[1]))
+
   @parameterized.product(nworld=(1, 2), actuatorgravcomp=(False, True))
   def test_gravcomp_zero_early_exit(self, nworld, actuatorgravcomp):
     """Tests that flg_gravcomp == 0 skips gravcomp computation and reads."""

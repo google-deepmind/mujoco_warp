@@ -4934,6 +4934,65 @@ class IOTest(parameterized.TestCase):
     mjwarp.get_data_into(mjd_out, mjm, d, world_id=1)
     self.assertEqual((mjd_out.nefc, mjd_out.nf), (int(mjd.nefc), int(mjd.nf)))
 
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  def test_actuator_gravcomp_put_model(self):
+    """Tests put_model copies actuator_gravcomp and jnt_actuatorid."""
+    mjm = mujoco.MjModel.from_xml_string("""
+      <mujoco>
+        <worldbody>
+          <body gravcomp="1">
+            <joint name="j0" axis="0 1 0"/>
+            <geom size=".05" pos="0.5 0 0"/>
+          </body>
+          <body pos="0 1 0" gravcomp="1">
+            <joint name="j1" axis="0 1 0"/>
+            <geom size=".05" pos="0.5 0 0"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j0"/>
+          <motor joint="j1" gravcomp="true"/>
+        </actuator>
+      </mujoco>
+    """)
+    m = mjwarp.put_model(mjm)
+    self.assertEqual(m.actuator_gravcomp.dtype, wp.bool)
+    np.testing.assert_array_equal(m.actuator_gravcomp.numpy(), [False, True])
+    np.testing.assert_array_equal(m.jnt_actuatorid.numpy(), mjm.jnt_actuatorid)
+
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  def test_actuator_gravcomp_absent_older_mujoco(self):
+    """Tests put_model defaults actuator_gravcomp to False when absent on MjModel."""
+    mjm = mujoco.MjModel.from_xml_string("""
+      <mujoco>
+        <worldbody>
+          <body gravcomp="1">
+            <joint name="j0" axis="0 1 0"/>
+            <geom size=".05" pos="0.5 0 0"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j0"/>
+        </actuator>
+      </mujoco>
+    """)
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+
+    def missing(self):
+      raise AttributeError
+
+    with mock.patch.object(mujoco.MjModel, "actuator_gravcomp", property(missing), create=True):
+      m = mjwarp.put_model(mjm)
+      d = mjwarp.put_data(mjm, mjd)
+      d.qfrc_passive.fill_(wp.inf)
+      d.actuator_force.fill_(wp.inf)
+      mjwarp.forward(m, d)
+    np.testing.assert_array_equal(m.actuator_gravcomp.numpy(), [False])
+    np.testing.assert_allclose(d.qfrc_passive.numpy()[0], mjd.qfrc_passive, atol=1e-5)
+    np.testing.assert_allclose(d.actuator_force.numpy()[0], mjd.actuator_force, atol=1e-5)
+
 
 if __name__ == "__main__":
   wp.init()

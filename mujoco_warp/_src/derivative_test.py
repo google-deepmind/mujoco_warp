@@ -1951,6 +1951,143 @@ class DerivativeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(out_np[0], out_np[1]))
 
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.product(
+    integrator=(
+      mujoco.mjtIntegrator.mjINT_IMPLICITFAST,
+      mujoco.mjtIntegrator.mjINT_IMPLICIT,
+      mujoco.mjtIntegrator.mjINT_DISCRETE,
+    ),
+    nworld=(1, 2),
+  )
+  def test_dcmotor_gravcomp_saturation_derivative(self, integrator, nworld):
+    """Tests actuator/gravcomp enters DC motor and position saturation in derivatives."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 -10">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body gravcomp="1">
+            <joint name="stateless_vmax" type="slide" axis="0 0 1"/>
+            <geom size="0.1" mass="2"/>
+          </body>
+          <body pos="1 0 0" gravcomp="1">
+            <joint name="stateful_vmax" type="slide" axis="0 0 1"/>
+            <geom size="0.1" mass="2"/>
+          </body>
+          <body pos="2 0 0" gravcomp="1">
+            <joint name="stateless_fsat" type="slide" axis="0 0 1"/>
+            <geom size="0.1" mass="2"/>
+          </body>
+          <body pos="3 0 0" gravcomp="1">
+            <joint name="volt_fsat" type="slide" axis="0 0 1"/>
+            <geom size="0.1" mass="2"/>
+          </body>
+          <body pos="4 0 0" gravcomp="1">
+            <joint name="unsat" type="slide" axis="0 0 1"/>
+            <geom size="0.1" mass="2"/>
+          </body>
+          <body pos="5 0 0" gravcomp="1">
+            <joint name="pos_fsat" type="slide" axis="0 0 1"/>
+            <geom size="0.1" mass="2"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <dcmotor joint="stateless_vmax" gear="2" motorconst="2" resistance="1"
+                   input="pos vel" controller="20 0 6 0 0 3" gravcomp="true"/>
+          <dcmotor joint="stateful_vmax" gear="2" motorconst="2" resistance="1"
+                   inductance="0 0.005" input="pos vel" controller="20 0 6 0 0 3"
+                   gravcomp="true"/>
+          <dcmotor joint="stateless_fsat" gear="2" motorconst="2" resistance="1"
+                   saturation="4" input="pos vel" controller="20 0 6" gravcomp="true"/>
+          <dcmotor joint="volt_fsat" gear="-2" motorconst="2" resistance="1"
+                   saturation="4" gravcomp="true"/>
+          <dcmotor joint="unsat" gear="2" motorconst="2" resistance="1"
+                   input="pos vel" controller="20 0 6 0 0 10" gravcomp="true"/>
+          <position joint="pos_fsat" gear="2" kp="20" kv="6" forcerange="-4 4"
+                    gravcomp="true"/>
+        </actuator>
+      </mujoco>
+      """,
+      overrides={"opt.integrator": integrator},
+      nworld=nworld,
+    )
+
+    # world 0: gravcomp alone saturates 0..3 and 5; world 1: ctrl cancels gravcomp (and saturates 4)
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      mjd1.ctrl[:] = [-0.5, 0.0, -0.5, 0.0, -0.5, 0.0, 5.0, 1.0, 0.0, -0.5]
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+      ctrl_np = d.ctrl.numpy()
+      ctrl_np[1] = mjd1.ctrl
+      d.ctrl.assign(ctrl_np)
+
+    for arr in (d.actuator_force, d.qacc, d.efm_as):
+      arr.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    actuator_force = d.actuator_force.numpy()
+    qacc = d.qacc.numpy()
+    for w in range(nworld):
+      _assert_eq(actuator_force[w], mjds[w].actuator_force, f"actuator_force (world {w})")
+      _assert_eq(qacc[w], mjds[w].qacc, f"qacc (world {w})")
+
+    if integrator == mujoco.mjtIntegrator.mjINT_DISCRETE:
+      efm_as = d.efm_as.numpy()
+      for w in range(nworld):
+        expected = np.zeros(mjm.nactuator)
+        for t in range(mjds[w].nefmA):
+          expected[mjds[w].efm_aid[t]] = mjds[w].efm_as[t]
+        _assert_eq(efm_as[w], expected, f"efm_as (world {w})")
+      if nworld == 2:
+        self.assertFalse(np.allclose(efm_as[0], efm_as[1]))
+      return
+
+    out = wp.empty((nworld, m.nC), dtype=float)
+    out.fill_(wp.inf)
+    derivative.deriv_smooth_vel(m, d, out)
+    out_np = out.numpy()
+
+    mjw.step(m, d)
+    qvel_next = d.qvel.numpy()
+    for w in range(nworld):
+      mujoco.mj_step(mjm, mjds[w])
+      expected = mjds[w].M - mjm.opt.timestep * mjds[w].qDeriv
+      _assert_eq(out_np[w], expected, f"M - dt * qDeriv (world {w})")
+      _assert_eq(qvel_next[w], mjds[w].qvel, f"qvel_next (world {w})")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(out_np[0], out_np[1]))
+
+    if integrator == mujoco.mjtIntegrator.mjINT_IMPLICITFAST and nworld == 1:
+      # Stale qfrc_gravcomp must not trigger saturation when gravity is disabled or zero.
+      for disable_gravity in (True, False):
+        mjd_z = mujoco.MjData(mjm)
+        if disable_gravity:
+          mjm.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_GRAVITY)
+          m.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_GRAVITY)
+        else:
+          mjm.opt.disableflags &= ~int(mujoco.mjtDisableBit.mjDSBL_GRAVITY)
+          m.opt.disableflags &= ~int(mujoco.mjtDisableBit.mjDSBL_GRAVITY)
+          mjm.opt.gravity[:] = 0.0
+          m.opt.gravity.assign(np.zeros((1, 3), dtype=np.float32))
+        mujoco.mj_forward(mjm, mjd_z)
+        mjd_z.qfrc_gravcomp[:] = 20.0
+        d_z = mjw.put_data(mjm, mjd_z)
+        out_z = wp.empty((1, m.nC), dtype=float)
+        out_z.fill_(wp.inf)
+        derivative.deriv_smooth_vel(m, d_z, out_z)
+        mjd_z.qDeriv[:] = 0.0
+        mujoco.mj_implicit(mjm, mjd_z)
+        out_z_np = out_z.numpy()[0]
+        _assert_eq(out_z_np, mjd_z.M - mjm.opt.timestep * mjd_z.qDeriv, "stale_gravcomp")
+        self.assertFalse(np.allclose(out_z_np, out_np[0]))
+
   _FLUID_SCENARIOS = {
     "basic": """
       <mujoco>

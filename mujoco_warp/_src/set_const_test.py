@@ -27,6 +27,7 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjwarp
 from mujoco_warp import test_data
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src.set_const import set_length_range
 
 
@@ -1786,6 +1787,90 @@ class SetConstTest(parameterized.TestCase):
     # Replay same captured graph with zero gravcomp forces and no stale data
     wp.capture_launch(capture.graph)
     for field in ("qfrc_gravcomp", "qfrc_passive", "qfrc_actuator"):
+      np.testing.assert_allclose(getattr(d, field).numpy(), 0.0, atol=1e-6)
+
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.parameters(1, 2)
+  def test_set_const_actuator_gravcomp_graph_capture(self, nworld):
+    """Tests toggling body_gravcomp via set_const(FIXED) with actuator/gravcomp in a graph."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 -10">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body pos="0 0 1">
+            <joint name="j0" axis="0 1 0"/>
+            <geom size="0.1" pos="0.3 0 0" mass="2"/>
+            <body pos="0.5 0 0">
+              <joint name="j1" axis="0 1 0"/>
+              <geom size="0.1" pos="0.2 0 0" mass="1.5"/>
+            </body>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j0"/>
+          <motor joint="j1" gear="-2" forcerange="-2 2" gravcomp="true"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={"body_gravcomp": nworld},
+    )
+
+    qpos_np = np.array([[0.3, -0.4], [-0.2, 0.5]][:nworld], dtype=np.float32)
+    d.qpos.assign(qpos_np)
+
+    self.assertEqual(m.flg_gravcomp.numpy()[0], 0)
+    mjwarp.forward(m, d)
+    with wp.ScopedCapture() as capture:
+      mjwarp.forward(m, d)
+
+    for arr in (d.qfrc_gravcomp, d.qfrc_passive, d.actuator_force, d.qfrc_actuator):
+      arr.fill_(wp.inf)
+    wp.capture_launch(capture.graph)
+    for field in ("qfrc_gravcomp", "qfrc_passive", "actuator_force", "qfrc_actuator"):
+      np.testing.assert_allclose(getattr(d, field).numpy(), 0.0, atol=1e-6)
+
+    gc_on = np.array([[0.0, 1.0, 1.0], [0.0, 0.0, 2.0]][:nworld], dtype=np.float32)
+    m.body_gravcomp.assign(gc_on)
+    mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.FIXED, restore=False)
+    self.assertEqual(m.flg_gravcomp.numpy()[0], 1)
+
+    for arr in (d.qfrc_gravcomp, d.qfrc_passive, d.actuator_force, d.qfrc_actuator):
+      arr.fill_(wp.inf)
+    wp.capture_launch(capture.graph)
+    qfrc_gravcomp = d.qfrc_gravcomp.numpy()
+    qfrc_passive = d.qfrc_passive.numpy()
+    actuator_force = d.actuator_force.numpy()
+    qfrc_actuator = d.qfrc_actuator.numpy()
+    for w in range(nworld):
+      mjm_w = copy.copy(mjm)
+      mjm_w.body_gravcomp[:] = gc_on[w]
+      mjd_w = mujoco.MjData(mjm_w)
+      mujoco.mj_setConst(mjm_w, mjd_w)
+      mjd_w.qpos[:] = qpos_np[w]
+      mujoco.mj_forward(mjm_w, mjd_w)
+      _assert_eq(qfrc_gravcomp[w], mjd_w.qfrc_gravcomp, f"qfrc_gravcomp_on_w{w}")
+      _assert_eq(qfrc_passive[w], mjd_w.qfrc_passive, f"qfrc_passive_on_w{w}")
+      _assert_eq(actuator_force[w], mjd_w.actuator_force, f"actuator_force_on_w{w}")
+      _assert_eq(qfrc_actuator[w], mjd_w.qfrc_actuator, f"qfrc_actuator_on_w{w}")
+      self.assertEqual(qfrc_passive[w, 1], 0.0)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(actuator_force[0], actuator_force[1]))
+      self.assertFalse(np.allclose(qfrc_passive[0], qfrc_passive[1]))
+
+    m.body_gravcomp.zero_()
+    mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.FIXED, restore=False)
+    self.assertEqual(m.flg_gravcomp.numpy()[0], 0)
+
+    for arr in (d.qfrc_gravcomp, d.qfrc_passive, d.actuator_force, d.qfrc_actuator):
+      arr.fill_(wp.inf)
+    wp.capture_launch(capture.graph)
+    for field in ("qfrc_gravcomp", "qfrc_passive", "actuator_force", "qfrc_actuator"):
       np.testing.assert_allclose(getattr(d, field).numpy(), 0.0, atol=1e-6)
 
   @parameterized.parameters(1, 2)

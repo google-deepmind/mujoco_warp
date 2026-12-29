@@ -210,6 +210,278 @@ class ForwardTest(parameterized.TestCase):
     if not disableflags:
       self.assertEqual(abs(mjd.qfrc_actuator[0]), 0.5)
 
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.product(
+    nworld=(1, 2),
+    mode=("active", "disable_actuation", "disable_group", "disable_gravity", "zero_gravity"),
+  )
+  def test_actuator_gravcomp(self, nworld, mode):
+    """Tests actuator/gravcomp across transmissions, gears, limits, and disable modes."""
+    overrides = {"opt.disableflags": DisableBit.CONTACT}
+    if mode == "disable_actuation":
+      overrides["opt.disableflags"] |= DisableBit.ACTUATION
+    elif mode == "disable_group":
+      overrides["opt.disableactuator"] = 1 << 1
+    elif mode == "disable_gravity":
+      overrides["opt.disableflags"] |= DisableBit.GRAVITY
+    elif mode == "zero_gravity":
+      overrides["opt.gravity"] = "0 0 0"
+
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 -10">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body gravcomp="1">
+            <joint name="j0" axis="0 1 0"/>
+            <geom pos="0.5 0 0" size=".05" mass="1"/>
+          </body>
+          <body pos="0 1 0" gravcomp="1">
+            <joint name="j1" axis="0 1 0"/>
+            <geom pos="0.5 0 0" size=".05" mass="2"/>
+          </body>
+          <body pos="0 2 0" gravcomp="1">
+            <joint name="j2" axis="0 1 0"/>
+            <geom pos="0.5 0 0" size=".05" mass="2"/>
+          </body>
+          <body pos="0 3 0" gravcomp="1">
+            <joint name="j3" type="slide" axis="0 0 1" actuatorfrcrange="-6 6"/>
+            <geom size=".05" mass="1"/>
+          </body>
+          <body pos="0 4 0" gravcomp="1">
+            <joint name="j4" type="slide" axis="0 0 1"/>
+            <geom size=".05" mass="1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor name="a0" joint="j0"/>
+          <motor name="a1" joint="j1" gear="2" group="1" gravcomp="true"/>
+          <position name="a2" jointinparent="j2" gear="-2.5" kp="4" kv="0.5"
+                    forcerange="-2 2" group="1" gravcomp="true"/>
+          <motor name="a3" joint="j3" gear="2" forcerange="-4 4" gravcomp="true"/>
+          <motor name="a3_aux" joint="j3" damping="0.3"/>
+          <pid name="a4" joint="j4" gear="2" kp="5" kv="1" input="pos vel" gravcomp="true"/>
+        </actuator>
+        <sensor>
+          <actuatorfrc actuator="a1"/>
+          <actuatorfrc actuator="a2"/>
+          <jointactuatorfrc joint="j3"/>
+        </sensor>
+      </mujoco>
+      """,
+      overrides=overrides,
+      nworld=nworld,
+      batch_sizes={"actuator_gear": nworld},
+    )
+
+    qpos_np = np.array(
+      [[0.1, 0.2, 0.0, 0.0, 0.1], [0.5, -0.4, 0.6, 0.1, -0.2]][:nworld],
+      dtype=np.float32,
+    )
+    qvel_np = np.array(
+      [[0.0, 0.0, 0.1, 0.0, -0.2], [0.1, -0.2, -0.3, 0.4, 0.3]][:nworld],
+      dtype=np.float32,
+    )
+    ctrl_np = np.array(
+      [[0.5, 0.0, 0.0, 0.0, 0.0, 0.2, 0.1], [-0.4, 0.3, 0.5, -0.5, 0.2, -0.1, 0.4]][:nworld],
+      dtype=np.float32,
+    )
+    gear_np = m.actuator_gear.numpy()
+    if nworld == 2:
+      gear_np[1, 1, 0] = -4.0
+      gear_np[1, 3, 0] = 0.0
+      m.actuator_gear.assign(gear_np)
+    d.qpos.assign(qpos_np)
+    d.qvel.assign(qvel_np)
+    d.ctrl.assign(ctrl_np)
+
+    for arr in (d.qfrc_passive, d.qfrc_gravcomp, d.actuator_force, d.qfrc_actuator, d.sensordata, d.qacc):
+      arr.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    qfrc_passive = d.qfrc_passive.numpy()
+    actuator_force = d.actuator_force.numpy()
+    qfrc_actuator = d.qfrc_actuator.numpy()
+    sensordata = d.sensordata.numpy()
+    qacc = d.qacc.numpy()
+    orig_gear = mjm.actuator_gear.copy()
+    for w in range(nworld):
+      mjm.actuator_gear[:] = gear_np[w]
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos_np[w]
+      mjd_w.qvel[:] = qvel_np[w]
+      mjd_w.ctrl[:] = ctrl_np[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      _assert_eq(qfrc_passive[w], mjd_w.qfrc_passive, f"qfrc_passive_w{w}")
+      _assert_eq(actuator_force[w], mjd_w.actuator_force, f"actuator_force_w{w}")
+      _assert_eq(qfrc_actuator[w], mjd_w.qfrc_actuator, f"qfrc_actuator_w{w}")
+      _assert_eq(sensordata[w], mjd_w.sensordata, f"sensordata_w{w}")
+      _assert_eq(qacc[w], mjd_w.qacc, f"qacc_w{w}")
+    mjm.actuator_gear[:] = orig_gear
+
+    if mode == "active":
+      self.assertEqual(actuator_force[0, 2], 2.0)
+      self.assertEqual(actuator_force[0, 3], 4.0)
+      self.assertEqual(qfrc_actuator[0, 3], 6.0)
+      self.assertEqual(qfrc_passive[0, 1], 0.0)
+      if nworld == 2:
+        self.assertEqual(actuator_force[1, 3], ctrl_np[1, 3])
+    elif mode == "disable_group":
+      self.assertEqual(actuator_force[0, 1], 0.0)
+      self.assertEqual(actuator_force[0, 2], 0.0)
+      self.assertEqual(qfrc_passive[0, 1], 0.0)
+      self.assertEqual(qfrc_passive[0, 2], 0.0)
+      self.assertEqual(actuator_force[0, 3], 4.0)
+    elif mode == "disable_actuation":
+      np.testing.assert_array_equal(actuator_force, 0.0)
+      np.testing.assert_array_equal(qfrc_actuator, 0.0)
+      self.assertEqual(qfrc_passive[0, 1], 0.0)
+    elif mode in ("disable_gravity", "zero_gravity"):
+      # Stale qfrc_gravcomp must be ignored when gravity is disabled or zero.
+      d.qfrc_gravcomp.fill_(99.0)
+      d.actuator_force.fill_(wp.inf)
+      d.qfrc_actuator.fill_(wp.inf)
+      mjw.fwd_actuation(m, d)
+      _assert_eq(d.actuator_force.numpy(), actuator_force, "stale_actuator_force")
+      _assert_eq(d.qfrc_actuator.numpy(), qfrc_actuator, "stale_qfrc_actuator")
+
+    if nworld == 2:
+      if mode != "disable_actuation":
+        self.assertFalse(np.allclose(actuator_force[0], actuator_force[1]))
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.parameters(1, 2)
+  def test_actuator_gravcomp_dcmotor(self, nworld):
+    """Tests actuator/gravcomp on dcmotor (thermal, Vmax, stateful current, pure voltage)."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 -10">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint name="j0" type="slide" axis="0 0 1"/>
+            <geom size=".05" mass="1"/>
+          </body>
+          <body pos="1 0 0" gravcomp="1">
+            <joint name="j_therm" type="slide" axis="0 0 1"/>
+            <geom size=".05" mass="1"/>
+          </body>
+          <body pos="2 0 0" gravcomp="1">
+            <joint name="j_vmax" type="slide" axis="0 0 1"/>
+            <geom size=".05" mass="1"/>
+          </body>
+          <body pos="3 0 0" gravcomp="1">
+            <joint name="j_ind" type="slide" axis="0 0 1"/>
+            <geom size=".05" mass="1"/>
+          </body>
+          <body pos="4 0 0" gravcomp="1">
+            <joint name="j_volt" type="slide" axis="0 0 1"/>
+            <geom size=".05" mass="1"/>
+          </body>
+          <body pos="5 0 0" gravcomp="1">
+            <joint name="j_volt_ind" type="slide" axis="0 0 1"/>
+            <geom size=".05" mass="1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <general joint="j0" dyntype="filter" dynprm="0.1"/>
+          <dcmotor name="a_therm" joint="j_therm" gear="2" motorconst="2"
+                   resistance="4" thermal="10 5" input="pos vel" controller="1 0 0"
+                   gravcomp="true"/>
+          <dcmotor name="a_vmax" joint="j_vmax" gear="2" motorconst="2"
+                   resistance="4" input="pos vel" controller="1 0 0 0 0 6"
+                   gravcomp="true"/>
+          <dcmotor name="a_ind" joint="j_ind" gear="2" motorconst="2"
+                   resistance="4" inductance="0 0.01" input="pos" controller="1"
+                   group="1" gravcomp="true"/>
+          <dcmotor name="a_volt" joint="j_volt" gear="2" motorconst="2"
+                   resistance="4" ctrlrange="-1 1" saturation="6" gravcomp="true"/>
+          <dcmotor name="a_volt_ind" joint="j_volt_ind" gear="-2" motorconst="2"
+                   resistance="4" inductance="0 0.01" gravcomp="true"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    ctrl_np = np.zeros((nworld, mjm.nu), dtype=np.float32)
+    qvel_np = np.zeros((nworld, mjm.nv), dtype=np.float32)
+    if nworld == 2:
+      ctrl_np[1, mjm.actuator_ctrladr[1]] = 2.0
+      ctrl_np[1, mjm.actuator_ctrladr[2]] = -4.0
+      ctrl_np[1, mjm.actuator_ctrladr[3]] = -1.0
+      ctrl_np[1, mjm.actuator_ctrladr[4]] = 5.0  # clamped to 1 before adding V_gc
+      ctrl_np[1, mjm.actuator_ctrladr[5]] = 2.0
+      qvel_np[1, 4] = 0.5  # back-EMF is not compensated in pure voltage mode
+      qvel_np[1, 5] = -0.3
+    d.ctrl.assign(ctrl_np)
+    d.qvel.assign(qvel_np)
+
+    for arr in (d.act_dot, d.actuator_force, d.qfrc_actuator, d.qfrc_passive):
+      arr.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    act_dot = d.act_dot.numpy()
+    actuator_force = d.actuator_force.numpy()
+    qfrc_actuator = d.qfrc_actuator.numpy()
+    qfrc_passive = d.qfrc_passive.numpy()
+    mjds = []
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.ctrl[:] = ctrl_np[w]
+      mjd_w.qvel[:] = qvel_np[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      mjds.append(mjd_w)
+      _assert_eq(act_dot[w], mjd_w.act_dot, f"act_dot_w{w}")
+      _assert_eq(actuator_force[w], mjd_w.actuator_force, f"actuator_force_w{w}")
+      _assert_eq(qfrc_actuator[w], mjd_w.qfrc_actuator, f"qfrc_actuator_w{w}")
+      _assert_eq(qfrc_passive[w], mjd_w.qfrc_passive, f"qfrc_passive_w{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(actuator_force[0], actuator_force[1]))
+      self.assertFalse(np.allclose(act_dot[0], act_dot[1]))
+
+    # Pure voltage: negative velocity pushes electrical force past saturation 6.
+    ctrl_np[:, mjm.actuator_ctrladr[4]] = 5.0
+    qvel_np[:, 4] = -2.0
+    d.ctrl.assign(ctrl_np)
+    d.qvel.assign(qvel_np)
+    d.actuator_force.fill_(wp.inf)
+    mjw.forward(m, d)
+    actuator_force = d.actuator_force.numpy()
+    for w in range(nworld):
+      mjds[w].ctrl[mjm.actuator_ctrladr[4]] = 5.0
+      mjds[w].qvel[4] = -2.0
+      mujoco.mj_forward(mjm, mjds[w])
+      _assert_eq(actuator_force[w], mjds[w].actuator_force, f"sat_actuator_force_w{w}")
+      self.assertEqual(actuator_force[w, 4], 6.0)
+
+    # Disabling group 1 drops stateful dcmotor force and freezes its current state.
+    mjm.opt.disableactuator = 1 << 1
+    m.opt.disableactuator = 1 << 1
+    ind_adr = mjm.actuator_actadr[3]
+    d.actuator_force.fill_(wp.inf)
+    d.qfrc_passive.fill_(wp.inf)
+    mjw.step(m, d)
+    actuator_force = d.actuator_force.numpy()
+    qfrc_passive = d.qfrc_passive.numpy()
+    act = d.act.numpy()
+    for w in range(nworld):
+      mujoco.mj_step(mjm, mjds[w])
+      _assert_eq(actuator_force[w], mjds[w].actuator_force, f"disabled_force_w{w}")
+      _assert_eq(qfrc_passive[w], mjds[w].qfrc_passive, f"disabled_passive_w{w}")
+      _assert_eq(act[w], mjds[w].act, f"disabled_act_w{w}")
+      self.assertEqual(actuator_force[w, 3], 0.0)
+      self.assertEqual(qfrc_passive[w, 3], 0.0)
+      self.assertEqual(act[w, ind_adr], 0.0)
+
   @parameterized.parameters(IntegratorType.EULER, IntegratorType.RK4)
   def test_rotational_setpoint_wrapping(self, integrator):
     mjm, mjd, m, d = test_data.fixture(

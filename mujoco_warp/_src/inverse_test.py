@@ -719,6 +719,56 @@ class InverseTest(parameterized.TestCase):
       self.assertFalse(np.allclose(ten_tref[0], ten_tref[1]))
       self.assertFalse(np.allclose(qfrc_i[0], qfrc_i[1]))
 
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.product(
+    integrator=(mjw.IntegratorType.EULER, mjw.IntegratorType.IMPLICITFAST, mjw.IntegratorType.DISCRETE),
+    nworld=(1, 2),
+  )
+  def test_inverse_actuator_gravcomp(self, integrator, nworld):
+    """Tests inverse dynamics matches MuJoCo C and forward actuation with actuator/gravcomp."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 -10"/>
+        <worldbody>
+          <body gravcomp="1">
+            <joint name="j0" axis="0 1 0" range="-0.1 0.1" damping="0.5"/>
+            <geom pos="0.5 0 0" size=".05" mass="1.5"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <position joint="j0" gear="2" kp="10" kv="1" forcerange="-20 20" gravcomp="true"/>
+        </actuator>
+      </mujoco>
+      """,
+      overrides={"opt.integrator": integrator},
+      nworld=nworld,
+    )
+    qpos_np = np.array([[0.15], [-0.14]][:nworld], dtype=np.float32)
+    qvel_np = np.array([[0.2], [-0.3]][:nworld], dtype=np.float32)
+    ctrl_np = np.array([[0.1], [-0.2]][:nworld], dtype=np.float32)
+    d.qpos.assign(qpos_np)
+    d.qvel.assign(qvel_np)
+    d.ctrl.assign(ctrl_np)
+    mjw.forward(m, d)
+    qfrc_actuator = d.qfrc_actuator.numpy()
+
+    d.qfrc_inverse.fill_(wp.inf)
+    mjw.inverse(m, d)
+    qfrc_inverse = d.qfrc_inverse.numpy()
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos_np[w]
+      mjd_w.qvel[:] = qvel_np[w]
+      mjd_w.ctrl[:] = ctrl_np[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      mujoco.mj_inverse(mjm, mjd_w)
+      _assert_eq(qfrc_inverse[w], mjd_w.qfrc_inverse, f"qfrc_inverse_w{w}")
+      _assert_eq(qfrc_inverse[w], qfrc_actuator[w], f"fwd_inv_w{w}")
+    if nworld == 2:
+      self.assertFalse(np.allclose(qfrc_inverse[0], qfrc_inverse[1]))
+
 
 if __name__ == "__main__":
   wp.init()
