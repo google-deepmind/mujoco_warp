@@ -423,6 +423,7 @@ _CAPSTAN_CASES = (
   dict(testcase_name="newton_dense", overrides={"opt.jacobian": 0}, covers=("solver._update_gradient_capstan_hessian",)),
   dict(testcase_name="newton_sparse", overrides={"opt.jacobian": 1}, covers=("solver._update_gradient_capstan_hessian",)),
 )
+_EFFICIENCY_CASES = (dict(testcase_name="euler", overrides={}, covers=("constraint._efficiency_refresh_kernel",)),)
 
 _FLEX_VISC_CASES = (
   dict(testcase_name="euler", overrides={}, covers=("passive._flex_visc_force",)),
@@ -1144,6 +1145,46 @@ class DeterminismTest(parameterized.TestCase):
     )
     self._check_scene(mjm, m, d, covers)
 
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.named_parameters(*_EFFICIENCY_CASES)
+  def test_efficiency(self, overrides, covers):
+    """Asymmetric actuator efficiency shift accumulation stays deterministic."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag contact="disable" warmstart="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint name="j0" damping=".1"/>
+            <geom size=".1" mass="1"/>
+            <body pos=".4 0 0">
+              <joint name="j1" damping=".1"/>
+              <geom size=".1" mass="1"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="t0">
+            <joint joint="j0" coef="0.6"/>
+            <joint joint="j1" coef="-0.8"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <motor joint="j0" efficiency="0.7 0.5"/>
+          <motor tendon="t0" efficiency="0.6 0.4"/>
+        </actuator>
+      </mujoco>
+      """,
+      overrides=overrides,
+      nworld=2,
+      qvel_noise=0.5,
+      ctrl_noise=2.0,
+    )
+    self._check_scene(mjm, m, d, covers)
+
   def test_flags(self):
     """DeterminismType has one bit per feature and ALL combines them."""
     self.assertIs(mjw.DeterminismType, DeterminismType)
@@ -1498,6 +1539,7 @@ class DeterminismTest(parameterized.TestCase):
       *_SLEEP_CASES,
       *_CHAIN_CASES,
       *_CAPSTAN_CASES,
+      *_EFFICIENCY_CASES,
       *_FLEX_VISC_CASES,
     ):
       covers.update(case["covers"])

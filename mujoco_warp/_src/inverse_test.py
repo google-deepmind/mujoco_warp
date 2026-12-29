@@ -769,6 +769,119 @@ class InverseTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qfrc_inverse[0], qfrc_inverse[1]))
 
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.product(
+    integrator=(IntegratorType.EULER, IntegratorType.IMPLICIT, IntegratorType.IMPLICITFAST, IntegratorType.DISCRETE),
+    invdiscrete=(False, True),
+    nworld=(1, 2),
+  )
+  def test_inverse_efficiency(self, integrator, invdiscrete, nworld):
+    """Tests inverse dynamics with asymmetric actuator efficiency across integrators."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.01" iterations="200" tolerance="1e-12">
+          <flag gravity="disable" contact="disable" warmstart="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j0" damping="0.2"/>
+            <body pos="0.4 0 0">
+              <inertial pos="0 0 0" mass="1" diaginertia="0.5 0.5 0.5"/>
+              <joint name="j1" frictionloss="0.3"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="t0">
+            <joint joint="j0" coef="0.5"/>
+            <joint joint="j1" coef="-0.7"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <position joint="j0" kp="20" kv="5" efficiency="0.6 0.35"/>
+          <motor tendon="t0" efficiency="0.7 0.5"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.integrator": integrator},
+    )
+    if invdiscrete:
+      mjm.opt.enableflags |= int(mujoco.mjtEnableBit.mjENBL_INVDISCRETE)
+      m.opt.enableflags |= int(mjw.EnableBit.INVDISCRETE)
+
+    qpos_w = np.array([[0.1, -0.2], [-0.3, 0.25]], dtype=np.float32)[:nworld]
+    qvel_w = np.array([[0.0, 1.5], [-2.0, 0.0]], dtype=np.float32)[:nworld]
+    ctrl_w = np.array([[0.8, 3.0], [-0.6, -2.5]], dtype=np.float32)[:nworld]
+    qfrc_w = np.array([[-15.0, 0.5], [10.0, -1.0]], dtype=np.float32)[:nworld]
+
+    mjds = []
+    for w in range(nworld):
+      mjd = mujoco.MjData(mjm)
+      mjd.qpos[:], mjd.qvel[:], mjd.ctrl[:], mjd.qfrc_applied[:] = qpos_w[w], qvel_w[w], ctrl_w[w], qfrc_w[w]
+      if invdiscrete and integrator != IntegratorType.DISCRETE:
+        mujoco.mj_step(mjm, mjd)
+        qvel_next = mjd.qvel.copy()
+        mjd.qpos[:], mjd.qvel[:] = qpos_w[w], qvel_w[w]
+        mjd.qacc[:] = (qvel_next - qvel_w[w]) / mjm.opt.timestep
+      else:
+        mujoco.mj_forward(mjm, mjd)
+      mjds.append(mjd)
+
+    for field in ("qpos", "qvel", "ctrl", "qacc", "actuator_force"):
+      getattr(d, field).assign(np.stack([getattr(mjd, field) for mjd in mjds]).astype(np.float32))
+    for mjd in mjds:
+      mujoco.mj_inverse(mjm, mjd)
+
+    for arr in (d.qfrc_constraint, d.qfrc_inverse, d.efc.force, d.efc.aref):
+      arr.fill_(wp.inf)
+    mjw.inverse(m, d)
+
+    qfrc_c = d.qfrc_constraint.numpy()
+    qfrc_i = d.qfrc_inverse.numpy()
+    nefc = d.nefc.numpy()
+    efc_type, efc_id = d.efc.type.numpy(), d.efc.id.numpy()
+    efc_force, efc_aref = d.efc.force.numpy(), d.efc.aref.numpy()
+    for w, mjd in enumerate(mjds):
+      np.testing.assert_allclose(qfrc_c[w], mjd.qfrc_constraint, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(qfrc_i[w], mjd.qfrc_inverse, rtol=1e-4, atol=1e-4)
+      n = int(nefc[w])
+      self.assertEqual(n, mjd.nefc)
+      w_map = {(int(efc_type[w, i]), int(efc_id[w, i])): i for i in range(n)}
+      c_map = {(int(mjd.efc_type[i]), int(mjd.efc_id[i])): i for i in range(n)}
+      self.assertEqual(set(w_map), set(c_map))
+      for k, ci in c_map.items():
+        wi = w_map[k]
+        np.testing.assert_allclose(efc_force[w, wi], mjd.efc_force[ci], rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(efc_aref[w, wi], mjd.efc_aref[ci], rtol=1e-4, atol=1e-4)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qfrc_i[0], qfrc_i[1]))
+
+    # Zeroed actuator_force resets load-dependent frictionloss back to base only.
+    if integrator == IntegratorType.EULER and not invdiscrete:
+      if nworld == 2:
+        mjw.reset_data(m, d, reset=wp.array([True, False], dtype=bool))
+        forces = d.actuator_force.numpy()
+        np.testing.assert_array_equal(forces[0], 0.0)
+        np.testing.assert_array_equal(forces[1], mjds[1].actuator_force.astype(np.float32))
+
+      mjw.reset_data(m, d)
+      for field in ("qpos", "qvel", "ctrl", "qacc"):
+        getattr(d, field).assign(np.stack([getattr(mjd, field) for mjd in mjds]).astype(np.float32))
+      d.qfrc_constraint.fill_(wp.inf)
+      d.qfrc_inverse.fill_(wp.inf)
+      mjw.inverse(m, d)
+      qfrc_c0 = d.qfrc_constraint.numpy()
+      qfrc_i0 = d.qfrc_inverse.numpy()
+      for w, mjd in enumerate(mjds):
+        mjd.actuator_force[:] = 0.0
+        mujoco.mj_inverse(mjm, mjd)
+        np.testing.assert_allclose(qfrc_c0[w], mjd.qfrc_constraint, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(qfrc_i0[w], mjd.qfrc_inverse, rtol=1e-4, atol=1e-4)
+
 
 if __name__ == "__main__":
   wp.init()

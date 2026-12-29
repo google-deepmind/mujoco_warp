@@ -3795,6 +3795,138 @@ class WakeTest(parameterized.TestCase):
     if nworld == 2:
       np.testing.assert_array_equal(d5.tree_awake.numpy()[1], 0)
 
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.parameters(1, 2)
+  def test_efficiency_sleep_wake_and_island_solver(self, nworld):
+    """Tests 2-tree tendon waking, eff_tendon_possible, and island-order solves with efficiency."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse" iterations="200" tolerance="1e-12">
+          <flag sleep="enable" gravity="disable" contact="disable" warmstart="disable"/>
+        </option>
+        <worldbody>
+          <body name="b0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j0"/>
+          </body>
+          <body name="b1" pos="1 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j1"/>
+          </body>
+          <body name="b2" pos="2 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j2"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="t01">
+            <joint joint="j0" coef="0.6"/>
+            <joint joint="j1" coef="-0.8"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <motor tendon="t01" efficiency="0.7 0.5"/>
+          <motor joint="j2" efficiency="0.6 0.4"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    m.opt.tolerance.fill_(1e-10)
+
+    # World 0: tree 0 awake, trees 1 and 2 asleep -> wake_tendon wakes tree 1 only.
+    # World 1: all three trees asleep -> stays asleep.
+    tree_asleep = np.array([[-10, 1, 2], [0, 1, 2]], dtype=np.int32)[:nworld]
+    d.tree_asleep.assign(tree_asleep)
+    sleep.update_sleep(m, d)
+    woke = wp.zeros(1, dtype=int)
+    sleep.wake_tendon(m, d, woke=woke)
+    sleep.update_sleep(m, d)
+    self.assertEqual(int(woke.numpy()[0]), 1)
+    awake = d.tree_awake.numpy()
+    np.testing.assert_array_equal(awake[0], [1, 1, 0])
+    if nworld == 2:
+      np.testing.assert_array_equal(awake[1], [0, 0, 0])
+
+    # With FRICTIONLOSS disabled under DISCRETE, an efficiency-only tendon is not a damper.
+    m.opt.integrator = int(types.IntegratorType.DISCRETE)
+    m.opt.disableflags |= int(types.DisableBit.FRICTIONLOSS)
+    d.tree_asleep.assign(tree_asleep)
+    sleep.update_sleep(m, d)
+    woke.zero_()
+    sleep.wake_tendon(m, d, woke=woke)
+    sleep.update_sleep(m, d)
+    self.assertEqual(int(woke.numpy()[0]), 0)
+    np.testing.assert_array_equal(d.tree_awake.numpy()[0], [1, 0, 0])
+
+    # Restore Euler + FRICTIONLOSS and verify island-order solve parity against C.
+    m.opt.integrator = int(types.IntegratorType.EULER)
+    m.opt.disableflags &= ~int(types.DisableBit.FRICTIONLOSS)
+    qvel_w = np.array([[1.5, -0.5, -2.0], [-1.0, 1.0, 2.0]], dtype=np.float32)[:nworld]
+    ctrl_w = np.array([[4.0, 3.0], [-3.0, -5.0]], dtype=np.float32)[:nworld]
+    d.tree_asleep.fill_(-10)
+    d.qvel.assign(qvel_w)
+    d.ctrl.assign(ctrl_w)
+    sleep.update_sleep(m, d)
+    for arr in (d.qacc, d.qfrc_constraint, d.qfrc_smooth, d.qacc_smooth, d.efc.aref, d.efc.force):
+      arr.fill_(wp.inf)
+    mjwarp.forward(m, d)
+    self.assertTrue(d.island_order)
+
+    qacc = d.qacc.numpy()
+    qfrc_con = d.qfrc_constraint.numpy()
+    qfrc_smooth = d.qfrc_smooth.numpy()
+    qacc_smooth = d.qacc_smooth.numpy()
+    for w in range(nworld):
+      mjd = mujoco.MjData(mjm)
+      mjd.qvel[:] = qvel_w[w]
+      mjd.ctrl[:] = ctrl_w[w]
+      mujoco.mj_forward(mjm, mjd)
+      np.testing.assert_allclose(qacc[w], mjd.qacc, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(qfrc_con[w], mjd.qfrc_constraint, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(qfrc_smooth[w], mjd.qfrc_smooth, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(qacc_smooth[w], mjd.qacc_smooth, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+    # Armature-only tendon actuator is also not treated as a damper under DISCRETE.
+    _, _, m_arm, d_arm = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete">
+          <flag sleep="enable" gravity="disable" contact="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j0"/>
+          </body>
+          <body pos="1 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="t01">
+            <joint joint="j0" coef="1"/>
+            <joint joint="j1" coef="-1"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <motor tendon="t01" armature="0.2"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    d_arm.tree_asleep.assign(np.array([[-10, 1], [0, 1]], dtype=np.int32)[:nworld])
+    sleep.update_sleep(m_arm, d_arm)
+    woke.zero_()
+    sleep.wake_tendon(m_arm, d_arm, woke=woke)
+    self.assertEqual(int(woke.numpy()[0]), 0)
+
 
 if __name__ == "__main__":
   absltest.main()

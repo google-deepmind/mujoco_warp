@@ -8885,6 +8885,188 @@ class CapstanSolverTest(parameterized.TestCase):
       self.assertGreater(abs(float(h[1, 0, 1])), 1e-3)
 
 
+# TODO(team): remove once mujoco >= 4.2.1 is required.
+@absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+class EfficiencySolverTest(parameterized.TestCase):
+  """Tests for asymmetric actuator efficiency in noslip and update_constraint."""
+
+  @parameterized.product(
+    solver_type=(SolverType.NEWTON, SolverType.CG),
+    primal=(False, True),
+    nworld=(1, 2),
+  )
+  def test_efficiency_noslip(self, solver_type, primal, nworld):
+    """Dual and primal noslip eliminate creep inside the asymmetric deadband."""
+    primal_flag = ' primalnoslip="enable"' if primal else ""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option iterations="200" tolerance="1e-12" noslip_iterations="50" noslip_tolerance="1e-12">
+          <flag gravity="disable" contact="disable" warmstart="disable"{primal_flag}/>
+        </option>
+        <worldbody>
+          <body>
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j0"/>
+          </body>
+          <body pos="1 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j1"/>
+          </body>
+          <body pos="2 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j2"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j0" efficiency="0.7 0.57"/>
+          <motor joint="j1" efficiency="0.7 0.57"/>
+          <motor joint="j2" efficiency="0.7 0.57"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.solver": solver_type},
+    )
+    m.opt.tolerance.fill_(1e-10)
+    m.opt.noslip_tolerance.fill_(1e-12)
+    ctrl_w = np.array([[10.0, 10.0, 0.0], [-10.0, -8.0, 0.0]], dtype=np.float32)[:nworld]
+    qfrc_w = np.array([[-10.5, -12.27, 2.0], [10.5, 9.816, -3.0]], dtype=np.float32)[:nworld]
+    d.ctrl.assign(ctrl_w)
+    d.qfrc_applied.assign(qfrc_w)
+    for arr in (d.qacc, d.qfrc_smooth, d.qacc_smooth, d.qfrc_constraint, d.efc.aref, d.efc.force):
+      arr.fill_(wp.inf)
+    d.efc.state.fill_(-1)
+    mjw.forward(m, d)
+
+    qacc = d.qacc.numpy()
+    qfrc_smooth = d.qfrc_smooth.numpy()
+    qacc_smooth = d.qacc_smooth.numpy()
+    qfrc_con = d.qfrc_constraint.numpy()
+    nefc = d.nefc.numpy()
+    efc_id = d.efc.id.numpy()
+    efc_aref = d.efc.aref.numpy()
+    efc_force = d.efc.force.numpy()
+    efc_state = d.efc.state.numpy()
+    for w in range(nworld):
+      mjd = mujoco.MjData(mjm)
+      mjd.ctrl[:] = ctrl_w[w]
+      mjd.qfrc_applied[:] = qfrc_w[w]
+      mujoco.mj_forward(mjm, mjd)
+      np.testing.assert_allclose(qacc[w, :2], 0.0, atol=1e-4)
+      np.testing.assert_allclose(qacc[w], mjd.qacc, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(qfrc_smooth[w], mjd.qfrc_smooth, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(qacc_smooth[w], mjd.qacc_smooth, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(qfrc_con[w], mjd.qfrc_constraint, rtol=1e-4, atol=1e-4)
+      n = int(nefc[w])
+      self.assertEqual(n, 3)
+      w_rows = {int(efc_id[w, i]): i for i in range(n)}
+      c_rows = {int(mjd.efc_id[i]): i for i in range(n)}
+      for j in range(3):
+        wi, ci = w_rows[j], c_rows[j]
+        np.testing.assert_allclose(efc_aref[w, wi], mjd.efc_aref[ci], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(efc_force[w, wi], mjd.efc_force[ci], rtol=1e-4, atol=1e-4)
+      if not primal:
+        self.assertEqual(int(efc_state[w, w_rows[2]]), int(types.ConstraintState.SATISFIED))
+    if nworld == 2:
+      self.assertFalse(np.allclose(qfrc_con[0], qfrc_con[1]))
+
+    # Standalone solver.noslip matches combined forward and leaves inputs unshifted.
+    if not primal and solver_type == SolverType.NEWTON:
+      m.opt.noslip_iterations = 0
+      d2 = mjw.make_data(mjm, nworld=nworld, njmax=d.njmax)
+      d2.ctrl.assign(ctrl_w)
+      d2.qfrc_applied.assign(qfrc_w)
+      mjw.forward(m, d2)
+      self.assertLess(float(d2.qacc.numpy()[0, 0]), -1e-3)
+      m.opt.noslip_iterations = 50
+      solver.noslip(m, d2)
+      np.testing.assert_allclose(d2.qacc.numpy(), qacc, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(d2.qfrc_constraint.numpy(), qfrc_con, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(d2.qfrc_smooth.numpy(), qfrc_smooth, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(d2.qacc_smooth.numpy(), qacc_smooth, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(d2.efc.aref.numpy()[:, :3], 0.0, atol=1e-6)
+
+  @parameterized.parameters(1, 2)
+  def test_efficiency_update_constraint(self, nworld):
+    """Standalone solver.update_constraint matches mj_constraintUpdate and keeps aref unshifted."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag gravity="disable" contact="disable" warmstart="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j0"/>
+          </body>
+          <body pos="1 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j1"/>
+          </body>
+          <body pos="2 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j2"/>
+          </body>
+          <body pos="3 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j3"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j0" efficiency="0.7 0.5"/>
+          <motor joint="j1" efficiency="0.7 0.5"/>
+          <motor joint="j2" efficiency="0.7 0.5"/>
+          <motor joint="j3" efficiency="0.7 0.5"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    ctrl_w = np.array([[4.0, 4.0, 4.0, 0.0], [-4.0, -4.0, -4.0, 0.0]], dtype=np.float32)[:nworld]
+    qacc_w = np.array([[0.05, 5.0, -5.0, 1.0], [-0.05, -5.0, 5.0, -1.0]], dtype=np.float32)[:nworld]
+    d.ctrl.assign(ctrl_w)
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+    mjw.fwd_actuation(m, d)
+    aref_before = d.efc.aref.numpy().copy()
+    d.qacc.assign(qacc_w)
+    d.efc.force.fill_(wp.inf)
+    d.qfrc_constraint.fill_(wp.inf)
+    d.efc.state.fill_(-1)
+    ctx = solver.create_solver_context(m, d, inplace_cholesky=False)
+    solver.update_constraint(m, d, ctx)
+
+    nefc = d.nefc.numpy()
+    efc_id = d.efc.id.numpy()
+    efc_aref = d.efc.aref.numpy()
+    efc_force = d.efc.force.numpy()
+    efc_state = d.efc.state.numpy()
+    qfrc_con = d.qfrc_constraint.numpy()
+    for w in range(nworld):
+      mjd = mujoco.MjData(mjm)
+      mjd.ctrl[:] = ctrl_w[w]
+      mujoco.mj_forward(mjm, mjd)
+      n = int(nefc[w])
+      self.assertEqual(n, 4)
+      jar = np.zeros(n)
+      mujoco.mj_mulJacVec(mjm, mjd, jar, qacc_w[w].astype(np.float64))
+      jar -= mjd.efc_aref[:n]
+      cost = np.zeros(1)
+      mujoco.mj_constraintUpdate(mjm, mjd, jar, cost)
+      np.testing.assert_allclose(efc_aref[w, :n], aref_before[w, :n], rtol=0.0, atol=0.0)
+      np.testing.assert_allclose(qfrc_con[w], mjd.qfrc_constraint, rtol=1e-5, atol=1e-5)
+      w_rows = {int(efc_id[w, i]): i for i in range(n)}
+      c_rows = {int(mjd.efc_id[i]): i for i in range(n)}
+      for j in range(4):
+        wi, ci = w_rows[j], c_rows[j]
+        np.testing.assert_allclose(efc_force[w, wi], mjd.efc_force[ci], rtol=1e-5, atol=1e-5)
+        self.assertEqual(int(efc_state[w, wi]), int(mjd.efc_state[ci]))
+    if nworld == 2:
+      self.assertFalse(np.allclose(qfrc_con[0], qfrc_con[1]))
+
+
 if __name__ == "__main__":
   wp.init()
   absltest.main()

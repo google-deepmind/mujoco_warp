@@ -3256,6 +3256,70 @@ class IpcTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "joint that is not a slide"):
       mjw.ipc(m, d)
 
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.parameters(1, 2)
+  def test_ipc_actuator_efficiency(self, nworld):
+    """IPC step with an asymmetric-efficiency joint matches C and leaves fields unshifted."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.004" integrator="discrete" iterations="200" tolerance="1e-12">
+          <flag warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="2 2 0.1"/>
+          <flexcomp name="cloth" type="grid" count="2 2 1" spacing="0.05 0.05 1"
+                    radius="0.004" mass="0.04" pos="0 0 0.008">
+            <contact ipc="true" selfcollide="none"/>
+          </flexcomp>
+          <body pos="1 0 1">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j0"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <position joint="j0" kp="20" kv="5" efficiency="0.7 0.5"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    m.opt.tolerance.fill_(1e-10)
+    jdof = int(mjm.jnt_dofadr[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "j0")])
+    qvel_np = d.qvel.numpy().copy()
+    ctrl_np = np.array([[1.0], [-1.0]], dtype=np.float32)[:nworld]
+    qvel_np[0, jdof] = -1.5
+    if nworld == 2:
+      qvel_np[1, jdof] = -1.5
+    d.qvel.assign(qvel_np)
+    d.ctrl.assign(ctrl_np)
+    for arr in (d.qacc, d.qfrc_smooth, d.qacc_smooth, d.qfrc_constraint, d.efc.aref, d.efc.force):
+      arr.fill_(wp.inf)
+    mjw.step(m, d)
+
+    qacc = d.qacc.numpy()
+    qfrc_smooth = d.qfrc_smooth.numpy()
+    qacc_smooth = d.qacc_smooth.numpy()
+    qfrc_con = d.qfrc_constraint.numpy()
+    nefc = d.nefc.numpy()
+    efc_aref = d.efc.aref.numpy()
+    efc_force = d.efc.force.numpy()
+    for w in range(nworld):
+      mjd = mujoco.MjData(mjm)
+      mjd.qvel[jdof] = qvel_np[w, jdof]
+      mjd.ctrl[:] = ctrl_np[w]
+      mujoco.mj_step(mjm, mjd)
+      np.testing.assert_allclose(qacc[w, jdof], mjd.qacc[jdof], rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(qfrc_smooth[w, jdof], mjd.qfrc_smooth[jdof], rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(qacc_smooth[w, jdof], mjd.qacc_smooth[jdof], rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(qfrc_con[w, jdof], mjd.qfrc_constraint[jdof], rtol=1e-4, atol=1e-4)
+      self.assertEqual(int(nefc[w]), mjd.nefc)
+      np.testing.assert_allclose(efc_aref[w, : mjd.nefc], mjd.efc_aref[: mjd.nefc], rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(efc_force[w, : mjd.nefc], mjd.efc_force[: mjd.nefc], rtol=1e-4, atol=1e-4)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0, jdof], qacc[1, jdof]))
+
 
 if __name__ == "__main__":
   absltest.main()

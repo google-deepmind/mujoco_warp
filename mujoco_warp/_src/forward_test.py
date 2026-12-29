@@ -4077,6 +4077,224 @@ class DCMotorTest(parameterized.TestCase):
     force_actual = d.actuator_force.numpy()[0, 0]
     np.testing.assert_allclose(force_actual, force_expected, atol=1e-5)
 
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.parameters(1, 2)
+  def test_dcmotor_thermal_current_clamp_and_resistance_floor(self, nworld):
+    """Tests DC motor thermal current clamping and MJ_MINVAL resistance floor."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint name="j"/>
+            <geom size="1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <dcmotor joint="j" motorconst="0.5" resistance="2" saturation="0 3" thermal="10 5 0 0 25 25"/>
+          <dcmotor joint="j" motorconst="0.5" resistance="2" inductance="0.01" saturation="0 3" thermal="10 5 0 0 25 25"/>
+          <dcmotor joint="j" motorconst="0.5" resistance="2" thermal="10 5 0 0.004 25 25"/>
+          <dcmotor joint="j" motorconst="0.5" resistance="2" saturation="0 2" thermal="10 5 0 0.004 25 25"/>
+          <dcmotor joint="j" motorconst="0.5" resistance="2" inductance="0.01" saturation="0 2" thermal="10 5 0 0.004 25 25"/>
+          <general joint="j" dyntype="dcmotor" gaintype="dcmotor" actearly="true" dynprm="0.5" gainprm="0 1"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    # Asymmetric forcerange [-0.5, 1.5] -> current bounds [-1, 3].
+    mjm.actuator_forcerange[0, 0] = -0.5
+    mjm.actuator_forcerange[1, 0] = -0.5
+    m.actuator_forcerange.assign(mjm.actuator_forcerange[None, :, :].astype(np.float32))
+
+    ctrl_np = np.zeros((nworld, mjm.nu), dtype=np.float32)
+    act_np = np.zeros((nworld, mjm.na), dtype=np.float32)
+    # world 0: positive clamp (i=10 -> 3), dT=-250 (1 + alpha*dT == 0)
+    ctrl_np[0] = [20.0, 20.0, 0.0, 1.0, 100.0 * mujoco.mjMINVAL, mujoco.mjMINVAL]
+    act_np[0] = [5.0, 5.0, 10.0, -250.0, -250.0, -250.0, 1.0, 0.0]
+    if nworld == 2:
+      # world 1: negative clamp (i=-10/-8 -> -1), dT=-300 (1 + alpha*dT < 0)
+      ctrl_np[1] = [-20.0, -20.0, 0.0, 1.0, 50.0 * mujoco.mjMINVAL, -mujoco.mjMINVAL]
+      act_np[1] = [5.0, 5.0, -8.0, -300.0, -300.0, -300.0, 1.0, 0.0]
+
+    mjds = []
+    for w in range(nworld):
+      mw = mujoco.MjData(mjm)
+      mw.ctrl[:] = ctrl_np[w]
+      mw.act[:] = act_np[w]
+      mujoco.mj_forward(mjm, mw)
+      mjds.append(mw)
+
+    d.ctrl.assign(ctrl_np)
+    d.act.assign(act_np)
+    d.act_dot.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    act_dot = d.act_dot.numpy()
+    self.assertTrue(np.all(np.isfinite(act_dot)))
+    # Last motor: no thermal state, R = 0, te = 0.5.
+    np.testing.assert_allclose(act_dot[:, -1], [2.0, -2.0][:nworld], rtol=1e-6)
+    for w in range(nworld):
+      np.testing.assert_allclose(act_dot[w], mjds[w].act_dot, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(act_dot[0], act_dot[1]))
+
+    # Zero motor constant skips clamping without dividing by zero; interior current stays unclamped.
+    mjm.actuator_gainprm[0, 1] = 0.0
+    m.actuator_gainprm.assign(mjm.actuator_gainprm[None, :, :].astype(np.float32))
+    ctrl_np[0, 0] = 20.0
+    act_np[0, 2] = 2.0
+    d.ctrl.assign(ctrl_np)
+    d.act.assign(act_np)
+    d.act_dot.fill_(wp.inf)
+    mjw.forward(m, d)
+    mjds[0].ctrl[:] = ctrl_np[0]
+    mjds[0].act[:] = act_np[0]
+    mujoco.mj_forward(mjm, mjds[0])
+    np.testing.assert_allclose(d.act_dot.numpy()[0, :2], mjds[0].act_dot[:2], rtol=1e-5, atol=1e-5)
+
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.parameters(1, 2)
+  def test_dcmotor_disabled_freezes_bristle(self, nworld):
+    """Tests that disableactuator freezes all DC motor states including the LuGre bristle."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint name="j"/>
+            <geom size="1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <dcmotor joint="j" motorconst="0.5" resistance="2" inductance="0.01" input="pos vel"
+                   controller="10 2 1 10 5" thermal="10 5 0 0 25 25" lugre="100 1 0.5 0.7 0.1"/>
+          <dcmotor joint="j" group="1" motorconst="0.5" resistance="2" lugre="100 1 0.5 0.7 0.1"/>
+        </actuator>
+      </mujoco>
+      """,
+      overrides={"opt.disableactuator": 1},
+      nworld=nworld,
+    )
+    qvel_np = np.full((nworld, mjm.nv), 3.0, dtype=np.float32)
+    ctrl_np = np.tile(np.array([2.0, 0.0, 1.0], dtype=np.float32), (nworld, 1))
+    act_init = np.tile(np.array([0.1, 0.2, 4.0, 0.003, 1.5, 0.003], dtype=np.float32), (nworld, 1))
+    if nworld == 2:
+      qvel_np[1] = -2.0
+      act_init[1] = [-0.1, -0.2, 2.0, -0.002, -0.5, -0.002]
+
+    mjds = []
+    for w in range(nworld):
+      mw = mujoco.MjData(mjm)
+      mw.qvel[:] = qvel_np[w]
+      mw.ctrl[:] = ctrl_np[w]
+      mw.act[:] = act_init[w]
+      mujoco.mj_step(mjm, mw)
+      mjds.append(mw)
+
+    d.qvel.assign(qvel_np)
+    d.ctrl.assign(ctrl_np)
+    d.act.assign(act_init)
+    d.actuator_force.fill_(wp.inf)
+    mjw.step(m, d)
+
+    act = d.act.numpy()
+    for w in range(nworld):
+      np.testing.assert_array_equal(act[w, :5], act_init[w, :5])
+      np.testing.assert_allclose(act[w], mjds[w].act, rtol=1e-5, atol=1e-5)
+      self.assertNotAlmostEqual(float(act[w, 5]), float(act_init[w, 5]))
+    if nworld == 2:
+      self.assertFalse(np.allclose(act[0], act[1]))
+
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.parameters(1, 2)
+  def test_dcmotor_ironsat(self, nworld):
+    """Tests DC motor magnetic saturation, tendon ordering, and atanh thermal current clamping."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.001"/>
+        <worldbody>
+          <body>
+            <joint name="j"/>
+            <geom size="1"/>
+          </body>
+          <body pos="0 2 0">
+            <joint name="jt" type="slide"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="ten" actuatorfrclimited="true" actuatorfrcrange="-1.8 1.8">
+            <joint joint="jt" coef="1"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <dcmotor joint="j" motorconst="0.105" resistance="1" ironsat="2.44" thermal="10 2 0 0 25 25"/>
+          <dcmotor joint="j" motorconst="0.105" resistance="1" inductance="0.002" ironsat="2.44" cogging="0.3 4 0.2"/>
+          <dcmotor joint="j" motorconst="0.105" resistance="1" ironsat="2.44" saturation="0 20.4" thermal="10 2 0 0 25 25"/>
+          <dcmotor joint="j" motorconst="0.105" resistance="1" ironsat="2.44" saturation="0.1 0" thermal="10 2 0 0 25 25"/>
+          <dcmotor joint="j" motorconst="0.105" resistance="1" ironsat="2.44" saturation="3.0 0" thermal="10 2 0 0 25 25"/>
+          <dcmotor tendon="ten" motorconst="1" resistance="1" ironsat="2.0" cogging="0.2 3 0.1"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    qpos_np = np.tile(np.array([0.25, 0.3], dtype=np.float32), (nworld, 1))
+    qvel_np = np.tile(np.array([2.0, 0.0], dtype=np.float32), (nworld, 1))
+    ctrl_np = np.tile(np.array([20.61, 25.0, 50.21, 50.21, 50.21, 2.0], dtype=np.float32), (nworld, 1))
+    act_np = np.zeros((nworld, mjm.na), dtype=np.float32)
+    act_np[0, mjm.actuator_actadr[1]] = 10.0
+    if nworld == 2:
+      qvel_np[1] = [-2.0, 0.0]
+      ctrl_np[1] = [-20.61, -25.0, -50.21, -50.21, -50.21, 4.0]
+      act_np[1, mjm.actuator_actadr[1]] = -10.0
+
+    mjds = []
+    for w in range(nworld):
+      mw = mujoco.MjData(mjm)
+      mw.qpos[:] = qpos_np[w]
+      mw.qvel[:] = qvel_np[w]
+      mw.ctrl[:] = ctrl_np[w]
+      mw.act[:] = act_np[w]
+      mujoco.mj_forward(mjm, mw)
+      mjds.append(mw)
+
+    d.qpos.assign(qpos_np)
+    d.qvel.assign(qvel_np)
+    d.ctrl.assign(ctrl_np)
+    d.act.assign(act_np)
+    d.actuator_force.fill_(wp.inf)
+    d.act_dot.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    force = d.actuator_force.numpy()
+    act_dot = d.act_dot.numpy()
+    for w in range(nworld):
+      np.testing.assert_allclose(force[w], mjds[w].actuator_force, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(act_dot[w], mjds[w].act_dot, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(force[0], force[1]))
+
+    # Degenerate and near-boundary forceranges produce finite clamped/unclamped results without NaN.
+    tau_sat_f32 = float(np.float32(2.44))
+    near_one = float(np.nextafter(np.float32(tau_sat_f32), np.float32(0.0)))
+    mjm.actuator_gainprm[4, 8] = tau_sat_f32
+    m.actuator_gainprm.assign(mjm.actuator_gainprm[None, :, :].astype(np.float32))
+    for lo, hi in ((3.0, 4.0), (-4.0, -3.0), (-tau_sat_f32, tau_sat_f32), (-near_one, near_one)):
+      mjm.actuator_forcerange[4] = [lo, hi]
+      m.actuator_forcerange.assign(mjm.actuator_forcerange[None, :, :].astype(np.float32))
+      d.act_dot.fill_(wp.inf)
+      mjw.forward(m, d)
+      mujoco.mj_forward(mjm, mjds[0])
+      got = d.act_dot.numpy()[0, mjm.actuator_actadr[4]]
+      self.assertTrue(np.isfinite(got))
+      np.testing.assert_allclose(got, mjds[0].act_dot[mjm.actuator_actadr[4]], rtol=1e-5, atol=1e-5)
+
   @parameterized.product(
     jacobian=(mujoco.mjtJacobian.mjJAC_SPARSE, mujoco.mjtJacobian.mjJAC_DENSE),
     actuation=(0, DisableBit.ACTUATION),
@@ -6005,6 +6223,470 @@ class CapstanTest(parameterized.TestCase):
       self.assertEqual(sorted({k for k in kernels if "capstan" in k}), ["_capstan_tendon", "_capstan_tref.<locals>.kernel"])
     else:
       self.assertEqual(capstan, [])
+
+
+# TODO(team): remove once mujoco >= 4.2.1 is required.
+@absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+class ActuatorEfficiencyTest(parameterized.TestCase):
+  """Tests for all-actuator asymmetric efficiency parity with MuJoCo."""
+
+  def _prefill_outputs(self, d, *, staged=False):
+    for arr in (
+      d.actuator_force,
+      d.qfrc_actuator,
+      d.qfrc_smooth,
+      d.qacc_smooth,
+      d.qfrc_constraint,
+      d.qacc,
+      d.efc.frictionloss,
+      d.efc.force,
+    ):
+      arr.fill_(wp.inf)
+    # Staged solves reuse row metadata and reference accelerations from the earlier stages.
+    if not staged:
+      d.nefc.fill_(-1)
+      d.efc.type.fill_(-1)
+      d.efc.id.fill_(-1)
+      d.efc.aref.fill_(wp.inf)
+
+  def _assert_forward_matches(self, mjm, d, mjds, check_smooth=True, tol=1e-4):
+    act_frc = d.actuator_force.numpy()
+    qfrc_act = d.qfrc_actuator.numpy()
+    qfrc_smooth = d.qfrc_smooth.numpy()
+    qacc_smooth = d.qacc_smooth.numpy()
+    qfrc_con = d.qfrc_constraint.numpy()
+    qacc = d.qacc.numpy()
+    nefc = d.nefc.numpy()
+    efc_type = d.efc.type.numpy()
+    efc_id = d.efc.id.numpy()
+    efc_aref = d.efc.aref.numpy()
+    efc_floss = d.efc.frictionloss.numpy()
+    efc_force = d.efc.force.numpy()
+    for w, mjd in enumerate(mjds):
+      np.testing.assert_allclose(act_frc[w], mjd.actuator_force, rtol=tol, atol=tol, err_msg=f"actuator_force[{w}]")
+      np.testing.assert_allclose(qfrc_act[w], mjd.qfrc_actuator, rtol=tol, atol=tol, err_msg=f"qfrc_actuator[{w}]")
+      np.testing.assert_allclose(qfrc_smooth[w], mjd.qfrc_smooth, rtol=tol, atol=tol, err_msg=f"qfrc_smooth[{w}]")
+      if check_smooth:
+        np.testing.assert_allclose(qacc_smooth[w], mjd.qacc_smooth, rtol=tol, atol=tol, err_msg=f"qacc_smooth[{w}]")
+      np.testing.assert_allclose(qfrc_con[w], mjd.qfrc_constraint, rtol=tol, atol=tol, err_msg=f"qfrc_constraint[{w}]")
+      np.testing.assert_allclose(qacc[w], mjd.qacc, rtol=tol, atol=tol, err_msg=f"qacc[{w}]")
+      n = int(nefc[w])
+      self.assertEqual(n, mjd.nefc)
+      w_map = {(int(efc_type[w, i]), int(efc_id[w, i])): i for i in range(n)}
+      c_map = {(int(mjd.efc_type[i]), int(mjd.efc_id[i])): i for i in range(n)}
+      self.assertEqual(set(w_map), set(c_map))
+      for k, ci in c_map.items():
+        wi = w_map[k]
+        np.testing.assert_allclose(efc_aref[w, wi], mjd.efc_aref[ci], rtol=tol, atol=tol, err_msg=f"aref{k}[{w}]")
+        np.testing.assert_allclose(efc_floss[w, wi], mjd.efc_frictionloss[ci], rtol=tol, atol=tol, err_msg=f"floss{k}[{w}]")
+        np.testing.assert_allclose(efc_force[w, wi], mjd.efc_force[ci], rtol=tol, atol=tol, err_msg=f"force{k}[{w}]")
+    return qacc, qfrc_con
+
+  @parameterized.product(
+    solver=(SolverType.NEWTON, SolverType.CG),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    nworld=(1, 2),
+  )
+  def test_efficiency_regimes_and_solvers(self, solver, jacobian, nworld):
+    """Forward, backdrive, stiction, soft-zone passivity, and zero-bound rows match C."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option iterations="200" tolerance="1e-12">
+          <flag gravity="disable" contact="disable" warmstart="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j0"/>
+          </body>
+          <body pos="1 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j1"/>
+          </body>
+          <body pos="2 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j2"/>
+          </body>
+          <body pos="3 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j3" frictionloss="0.5"/>
+          </body>
+          <body pos="4 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j4"/>
+          </body>
+          <body pos="5 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j5"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j0" efficiency="0.8"/>
+          <motor joint="j1" efficiency="0.8 0.8333333333333334"/>
+          <motor joint="j2" efficiency="0.7 0.57"/>
+          <motor joint="j3" efficiency="0.6 0.333"/>
+          <motor joint="j4" efficiency="0.7 0.57"/>
+          <motor joint="j5" efficiency="0.7 0.5"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.solver": solver, "opt.jacobian": jacobian},
+    )
+    self.assertTrue(m.flg_efficiency)
+    self.assertGreaterEqual(d.njmax, 6)
+    m.opt.tolerance.fill_(1e-10)
+
+    qvel_w = np.array([[2.0, -2.0, -2.0, -2.0, 0.0, 1.5], [-2.0, 2.0, 2.0, 0.0, 0.0, 0.0]], dtype=np.float32)[:nworld]
+    ctrl_w = np.array([[5.0, 5.0, 5.0, 4.0, 10.0, 0.0], [-5.0, -5.0, 5.0, 4.0, -10.0, 0.0]], dtype=np.float32)[:nworld]
+    qfrc_w = np.array([[0.0, 0.0, 0.0, 0.0, -10.5, 0.0], [0.0, 0.0, 0.0, -10.0, 10.5, 2.0]], dtype=np.float32)[:nworld]
+    d.qvel.assign(qvel_w)
+    d.ctrl.assign(ctrl_w)
+    d.qfrc_applied.assign(qfrc_w)
+    self._prefill_outputs(d)
+    mjw.forward(m, d)
+
+    mjds = []
+    for w in range(nworld):
+      mjd = mujoco.MjData(mjm)
+      mjd.qvel[:], mjd.ctrl[:], mjd.qfrc_applied[:] = qvel_w[w], ctrl_w[w], qfrc_w[w]
+      mujoco.mj_forward(mjm, mjd)
+      mjds.append(mjd)
+
+    qacc, qfrc_con = self._assert_forward_matches(mjm, d, mjds)
+    np.testing.assert_allclose(qacc[0, 0], 4.0, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(qacc[0, 1], 6.0, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(qacc[0, 2], 5.0 / 0.57, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(qacc[0, 3], 4.0 / 0.333 + 0.5, rtol=1e-4, atol=1e-4)
+    self.assertLess(float(qacc[0, 4]), 0.0)
+    self.assertEqual(float(qfrc_con[0, 5]), 0.0)
+    if nworld == 2:
+      np.testing.assert_allclose(qacc[1, 0], -4.0, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(qacc[1, 2], 3.5, rtol=1e-4, atol=1e-4)
+      self.assertGreater(float(qacc[1, 4]), 0.0)
+      self.assertEqual(float(qfrc_con[1, 5]), 0.0)
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_efficiency_transmissions_flags_and_staging(self, nworld):
+    """Transmissions, stacked actuators, gear signs, actuator types, disable flags, and staging."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option iterations="200" tolerance="1e-12">
+          <flag gravity="disable" contact="disable" warmstart="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j_stack"/>
+          </body>
+          <body pos="1 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j_slide" type="slide"/>
+          </body>
+          <body pos="2 0 0" euler="20 30 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j_jip"/>
+          </body>
+          <body pos="3 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j_t0"/>
+          </body>
+          <body pos="4 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j_t1"/>
+          </body>
+          <body pos="5 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j_gp"/>
+          </body>
+          <body pos="6 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j_gn"/>
+          </body>
+          <body pos="7 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j_g0"/>
+          </body>
+          <body pos="8 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j_pid"/>
+          </body>
+          <body pos="9 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j_dc"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="t0">
+            <joint joint="j_t0" coef="0.5"/>
+            <joint joint="j_t1" coef="-0.8"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <motor joint="j_stack" efficiency="0.7 0.5"/>
+          <motor joint="j_stack" efficiency="0.8 0.6"/>
+          <position joint="j_slide" kp="20" kv="2" efficiency="0.75 0.5"/>
+          <motor jointinparent="j_jip" efficiency="0.7 0.55"/>
+          <motor tendon="t0" efficiency="0.65 0.45" group="1"/>
+          <motor joint="j_gp" gear="4" efficiency="0.7 0.5"/>
+          <motor joint="j_gn" gear="-4" efficiency="0.7 0.5"/>
+          <motor joint="j_g0" gear="0" efficiency="0.7 0.5"/>
+          <pid joint="j_pid" kp="10" kv="1" efficiency="0.7 0.5"/>
+          <dcmotor joint="j_dc" motorconst="0.5" resistance="1" efficiency="0.7 0.5"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertEqual(int(mjm.jnt_actuatorid[0]), -2)
+    m.opt.tolerance.fill_(1e-10)
+
+    qvel_w = np.array(
+      [
+        [1.5, -1.0, 2.0, 1.0, -1.0, -2.0, -2.0, 1.0, -0.5, 1.0],
+        [-1.5, 1.0, -2.0, -1.0, 1.0, 2.0, 2.0, -1.0, 0.5, -1.0],
+      ],
+      dtype=np.float32,
+    )[:nworld]
+    ctrl_a = np.zeros((nworld, mjm.nu), dtype=np.float32)
+    ctrl_a[0, :8] = [3.0, -2.0, 0.8, 4.0, 5.0, 1.5, -1.5, 3.0]
+    ctrl_a[0, 8:] = 1.2
+    if nworld == 2:
+      ctrl_a[1, :8] = [-2.0, 3.5, -0.6, -3.0, -4.0, -1.0, 1.0, -2.0]
+      ctrl_a[1, 8:] = -0.9
+    ctrl_b = -0.7 * ctrl_a
+
+    base_flags = int(mjm.opt.disableflags)
+    for extra_flag, dis_act in (
+      (0, 0),
+      (int(DisableBit.ACTUATION), 0),
+      (int(DisableBit.FRICTIONLOSS), 0),
+      (0, 1 << 1),
+    ):
+      mjm.opt.disableflags = base_flags | extra_flag
+      m.opt.disableflags = base_flags | extra_flag
+      mjm.opt.disableactuator = dis_act
+      m.opt.disableactuator = dis_act
+      d.qvel.assign(qvel_w)
+      d.ctrl.assign(ctrl_a)
+      self._prefill_outputs(d)
+      mjw.forward(m, d)
+      mjds = []
+      for w in range(nworld):
+        mjd = mujoco.MjData(mjm)
+        mjd.qvel[:], mjd.ctrl[:] = qvel_w[w], ctrl_a[w]
+        mujoco.mj_forward(mjm, mjd)
+        mjds.append(mjd)
+      qacc, qfrc_con = self._assert_forward_matches(mjm, d, mjds)
+      if extra_flag == 0 and dis_act == 0:
+        np.testing.assert_allclose(qacc[:, 5], qacc[:, 6], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(qfrc_con[:, 7], 0.0, atol=1e-6)
+        if nworld == 2:
+          self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+    # Staged fwd_actuation + fwd_acceleration + solve is idempotent across changing ctrl.
+    mjm.opt.disableflags = base_flags
+    m.opt.disableflags = base_flags
+    mjm.opt.disableactuator = 0
+    m.opt.disableactuator = 0
+    d.qvel.assign(qvel_w)
+    self._prefill_outputs(d)
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+    for ctrl in (ctrl_a, ctrl_b, ctrl_a):
+      d.ctrl.assign(ctrl)
+      self._prefill_outputs(d, staged=True)
+      mjw.fwd_actuation(m, d)
+      mjw.fwd_acceleration(m, d)
+      mjw.solve(m, d)
+    mjds = []
+    for w in range(nworld):
+      mjd = mujoco.MjData(mjm)
+      mjd.qvel[:], mjd.ctrl[:] = qvel_w[w], ctrl_a[w]
+      mujoco.mj_forward(mjm, mjd)
+      mjds.append(mjd)
+    self._assert_forward_matches(mjm, d, mjds)
+
+    # step1 + step2 matches step.
+    d_ref = mjw.make_data(mjm, nworld=nworld, njmax=d.njmax)
+    d_s = mjw.make_data(mjm, nworld=nworld, njmax=d.njmax)
+    for dt in (d_ref, d_s):
+      dt.qvel.assign(qvel_w)
+      dt.ctrl.assign(ctrl_a)
+    mjw.step(m, d_ref)
+    d_s.qacc.fill_(wp.inf)
+    mjw.step1(m, d_s)
+    mjw.step2(m, d_s)
+    np.testing.assert_allclose(d_s.qpos.numpy(), d_ref.qpos.numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(d_s.qvel.numpy(), d_ref.qvel.numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(d_s.qacc.numpy(), d_ref.qacc.numpy(), rtol=1e-5, atol=1e-5)
+
+  @parameterized.product(
+    case=(
+      (IntegratorType.IMPLICIT, True),
+      (IntegratorType.IMPLICITFAST, True),
+      (IntegratorType.DISCRETE, True),
+      (IntegratorType.DISCRETE, False),
+    ),
+    nworld=(1, 2),
+  )
+  def test_efficiency_integrators_and_stability(self, case, nworld):
+    """Implicit and discrete integrators match C and stay stable for stiff kv and eta_b < 0.5."""
+    integrator, run_qacc_smooth = case
+    ws_flag = ' warmstart="disable"' if (integrator == IntegratorType.DISCRETE and run_qacc_smooth) else ""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.01" iterations="200" tolerance="1e-12">
+          <flag gravity="disable" contact="disable"{ws_flag}/>
+        </option>
+        <worldbody>
+          <body>
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j0"/>
+          </body>
+          <body pos="1 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j1"/>
+          </body>
+          <body pos="2 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j2"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="t12" stiffness="200" damping="10">
+            <joint joint="j1" coef="0.6"/>
+            <joint joint="j2" coef="-0.8"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <position joint="j0" kp="100" kv="500" efficiency="0.6 0.333"/>
+          <position tendon="t12" kp="80" kv="20" efficiency="0.7 0.45"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.integrator": integrator},
+    )
+    m.opt.run_qacc_smooth = run_qacc_smooth
+    m.opt.tolerance.fill_(1e-10)
+    qvel_w = np.array([[-2.0, 1.0, -0.5], [1.5, -0.8, 0.7]], dtype=np.float32)[:nworld]
+    ctrl_w = np.array([[0.0, 0.5], [0.0, -0.4]], dtype=np.float32)[:nworld]
+    d.qvel.assign(qvel_w)
+    d.ctrl.assign(ctrl_w)
+    d.qacc_warmstart.zero_()
+    self._prefill_outputs(d)
+    mjw.step(m, d)
+
+    mjds = []
+    for w in range(nworld):
+      mjd = mujoco.MjData(mjm)
+      mjd.qvel[:], mjd.ctrl[:] = qvel_w[w], ctrl_w[w]
+      mujoco.mj_step(mjm, mjd)
+      mjds.append(mjd)
+    qvel1 = d.qvel.numpy()
+    for w, mjd in enumerate(mjds):
+      np.testing.assert_allclose(qvel1[w], mjd.qvel, rtol=1e-4, atol=1e-4)
+    is_discrete = integrator == IntegratorType.DISCRETE
+    self._assert_forward_matches(mjm, d, mjds, check_smooth=run_qacc_smooth and not is_discrete, tol=2e-4)
+    if run_qacc_smooth and is_discrete:
+      # eff_solve PCG stops at tol_floor=1e-5 relative to ||qfrc_eff|| (~1e3 from stiff j0).
+      qacc_s = d.qacc_smooth.numpy()
+      for w, mjd in enumerate(mjds):
+        np.testing.assert_allclose(qacc_s[w], mjd.qacc_smooth, rtol=2e-4, atol=5e-3)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qvel1[0], qvel1[1]))
+
+    # Multi-step stability check under stiff backdrive damping.
+    for _ in range(15):
+      mjw.step(m, d)
+    qvel_end = d.qvel.numpy()
+    self.assertTrue(np.all(np.isfinite(qvel_end)))
+    self.assertTrue(np.all(np.abs(qvel_end[:, 0]) < 1.0))
+
+  def test_efficiency_batched_capture_and_zero_overhead(self):
+    """Batched actuator_efficiency, ScopedCapture replay, and zero launches when disabled."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse" iterations="200" tolerance="1e-12">
+          <flag gravity="disable" contact="disable" warmstart="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j0"/>
+          </body>
+          <body pos="1 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="t0">
+            <joint joint="j0" coef="0.5"/>
+            <joint joint="j1" coef="-0.5"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <motor joint="j0" efficiency="0.7 0.5"/>
+          <motor tendon="t0" efficiency="0.8 0.6"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=2,
+      batch_sizes={"actuator_efficiency": 2},
+    )
+    m.opt.tolerance.fill_(1e-10)
+    self.assertGreaterEqual(d.njmax, 2)
+    self.assertGreaterEqual(d.njmax_nnz, 3)
+
+    eff_w = np.array([[[0.7, 0.5], [0.8, 0.6]], [[0.6, 0.333], [1.0, 1.0]]], dtype=np.float32)
+    m.actuator_efficiency.assign(eff_w)
+    qvel0 = np.array([[-2.0, 1.0], [-2.0, 1.0]], dtype=np.float32)
+    ctrl0 = np.array([[4.0, 3.0], [4.0, 3.0]], dtype=np.float32)
+    d.qvel.assign(qvel0)
+    d.ctrl.assign(ctrl0)
+
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+
+    d.qpos.zero_()
+    d.qvel.assign(qvel0)
+    d.ctrl.assign(ctrl0)
+    d.time.zero_()
+    for _ in range(3):
+      wp.capture_launch(capture.graph)
+
+    qvel = d.qvel.numpy()
+    qpos = d.qpos.numpy()
+    for w in range(2):
+      mjm.actuator_efficiency[:] = eff_w[w]
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qvel[:], mjd.ctrl[:] = qvel0[w], ctrl0[w]
+      for _ in range(3):
+        mujoco.mj_step(mjm, mjd)
+      np.testing.assert_allclose(qvel[w], mjd.qvel, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(qpos[w], mjd.qpos, rtol=1e-4, atol=1e-4)
+    self.assertFalse(np.allclose(qvel[0], qvel[1]))
+
+    # Default model without efficiency < 1 sets flg_efficiency=False and launches no kernels.
+    _, _, m0, d0 = test_data.fixture("humanoid/humanoid.xml")
+    self.assertFalse(m0.flg_efficiency)
+    kernels = []
+    launch = wp.launch
+
+    def record(kernel, *args, **kwargs):
+      kernels.append(kernel.func.__qualname__)
+      return launch(kernel, *args, **kwargs)
+
+    with mock.patch.object(wp, "launch", record):
+      mjw.forward(m0, d0)
+    self.assertEqual([k for k in kernels if "efficiency" in k], [])
 
 
 if __name__ == "__main__":

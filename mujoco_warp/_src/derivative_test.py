@@ -2088,6 +2088,120 @@ class DerivativeTest(parameterized.TestCase):
         _assert_eq(out_z_np, mjd_z.M - mjm.opt.timestep * mjd_z.qDeriv, "stale_gravcomp")
         self.assertFalse(np.allclose(out_z_np, out_np[0]))
 
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.product(
+    integrator=(mujoco.mjtIntegrator.mjINT_IMPLICITFAST, mujoco.mjtIntegrator.mjINT_DISCRETE),
+    nworld=(1, 2),
+  )
+  def test_dcmotor_ironsat_derivative(self, integrator, nworld):
+    """Tests DC motor velocity and length derivatives with magnetic saturation."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint name="stateless_mech" type="slide"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+          <body pos="0 1 0">
+            <joint name="stateful_mech" type="slide"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+          <body pos="0 2 0">
+            <joint name="vmax" type="slide"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+          <body pos="0 3 0">
+            <joint name="below_clamp" type="slide"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+          <body pos="0 4 0">
+            <joint name="above_clamp" type="slide"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+          <body pos="0 5 0">
+            <joint name="raw_volt" type="slide"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <dcmotor joint="stateless_mech" motorconst="1.5" resistance="1.2" ironsat="2.0"
+                   input="pos vel" controller="10 0 4" cogging="0.6 3 0" lugre="100 1.5 5 6 0.5"/>
+          <dcmotor joint="stateful_mech" motorconst="1.5" resistance="1.2" inductance="0 0.004"
+                   ironsat="2.0" input="pos vel" controller="10 0 4" cogging="0.6 3 0"
+                   lugre="100 1.5 5 6 0.5"/>
+          <dcmotor joint="vmax" motorconst="2" resistance="1" ironsat="2.5" input="pos vel"
+                   controller="20 0 6 0 0 2"/>
+          <dcmotor joint="below_clamp" motorconst="1" resistance="1" ironsat="2.0"
+                   saturation="1.5 0" input="pos vel" controller="10 0 4"/>
+          <dcmotor joint="above_clamp" motorconst="1" resistance="1" ironsat="2.0"
+                   saturation="1.5 0" input="pos vel" controller="10 0 4" cogging="0.6 3 0"
+                   lugre="100 1.5 5 6 0.5"/>
+          <dcmotor joint="raw_volt" motorconst="1.5" resistance="1.2" ironsat="2.0"/>
+        </actuator>
+        <keyframe>
+          <key qpos="0.9 0.9 0 0 0.9 0" qvel="0.2 -0.1 0.3 0 0.1 0.4"
+               ctrl="1.1 0 1.2 0 2 0 0.17 0 1.3 0 2" act="0 0 0.8 0"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      overrides={"opt.integrator": integrator},
+      nworld=nworld,
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      mujoco.mj_resetDataKeyframe(mjm, mjd1, 0)
+      mjd1.ctrl[:] = [0.95, 0, 1.0, 0, 0.05, 0, 0.4, 0, 1.0, 0, 0.5]
+      mjd1.qvel[:] = [-0.15, 0.25, 0.1, 0.0, -0.1, -0.2]
+      mjd1.act[2] = -0.3
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+      ctrl_np = d.ctrl.numpy()
+      qvel_np = d.qvel.numpy()
+      act_np = d.act.numpy()
+      ctrl_np[1] = mjd1.ctrl
+      qvel_np[1] = mjd1.qvel
+      act_np[1] = mjd1.act
+      d.ctrl.assign(ctrl_np)
+      d.qvel.assign(qvel_np)
+      d.act.assign(act_np)
+
+    for arr in (d.actuator_force, d.qacc, d.efm_as):
+      arr.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    actuator_force = d.actuator_force.numpy()
+    qacc = d.qacc.numpy()
+    for w in range(nworld):
+      np.testing.assert_allclose(actuator_force[w], mjds[w].actuator_force, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(qacc[w], mjds[w].qacc, rtol=1e-5, atol=1e-5)
+
+    if integrator == mujoco.mjtIntegrator.mjINT_DISCRETE:
+      efm_as = d.efm_as.numpy()
+      for w in range(nworld):
+        expected = np.zeros(mjm.nactuator)
+        for t in range(mjds[w].nefmA):
+          expected[mjds[w].efm_aid[t]] = mjds[w].efm_as[t]
+        np.testing.assert_allclose(efm_as[w], expected, rtol=1e-5, atol=1e-5)
+      if nworld == 2:
+        self.assertFalse(np.allclose(efm_as[0], efm_as[1]))
+      return
+
+    out = wp.empty((nworld, m.nC), dtype=float)
+    out.fill_(wp.inf)
+    derivative.deriv_smooth_vel(m, d, out)
+    out_np = out.numpy()
+    for w in range(nworld):
+      mujoco.mj_step(mjm, mjds[w])
+      expected = mjds[w].M - mjm.opt.timestep * mjds[w].qDeriv
+      np.testing.assert_allclose(out_np[w], expected, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(out_np[0], out_np[1]))
+
   _FLUID_SCENARIOS = {
     "basic": """
       <mujoco>
@@ -6665,6 +6779,114 @@ class DerivativeTest(parameterized.TestCase):
       _assert_eq(mjw_dense, mj_M - mjm.opt.timestep * mj_qd, f"single-chain serial parity world {w}")
     if nworld == 2:
       self.assertFalse(np.allclose(out_np[0], out_np[1]))
+
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.product(
+    integrator=(mujoco.mjtIntegrator.mjINT_IMPLICITFAST, mujoco.mjtIntegrator.mjINT_DISCRETE),
+    disableflags=(0, int(types.DisableBit.FRICTIONLOSS), int(types.DisableBit.CONSTRAINT)),
+    nworld=(1, 2),
+  )
+  def test_efficiency_derivative(self, integrator, disableflags, nworld):
+    """deriv_smooth_vel stays unshifted; implicit and discrete derivatives scale by 1 - mu_dif."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.01">
+          <flag gravity="disable" contact="disable" warmstart="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint name="j0" axis="0 1 0"/>
+            <body pos="0.4 0 0">
+              <inertial pos="0.2 0 0" mass="1" diaginertia="0.5 0.5 0.5"/>
+              <joint name="j1" axis="0 1 0"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="t0">
+            <joint joint="j0" coef="0.5"/>
+            <joint joint="j1" coef="-0.8"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <position joint="j0" kp="40" kv="10" efficiency="0.6 0.333"/>
+          <position tendon="t0" kp="25" kv="6" efficiency="0.7 0.5"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.integrator": integrator},
+    )
+    mjm.opt.disableflags |= disableflags
+    m.opt.disableflags |= disableflags
+    qpos_w = np.array([[0.1, -0.2], [0.6, 0.4]], dtype=np.float32)[:nworld]
+    qvel_w = np.array([[0.5, -0.3], [-0.8, 0.6]], dtype=np.float32)[:nworld]
+    ctrl_w = np.array([[0.4, -0.2], [-0.5, 0.3]], dtype=np.float32)[:nworld]
+    d.qpos.assign(qpos_w)
+    d.qvel.assign(qvel_w)
+    d.ctrl.assign(ctrl_w)
+    for arr in (d.efm_as, d.efm_ca, d.qacc_smooth, d.qacc):
+      arr.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    if integrator == mujoco.mjtIntegrator.mjINT_DISCRETE:
+      efm_as = d.efm_as.numpy()
+      efm_ca = d.efm_ca.numpy()
+      qacc_s = d.qacc_smooth.numpy()
+      for w in range(nworld):
+        mjd = mujoco.MjData(mjm)
+        mjd.qpos[:], mjd.qvel[:], mjd.ctrl[:] = qpos_w[w], qvel_w[w], ctrl_w[w]
+        mujoco.mj_forward(mjm, mjd)
+        expected_as = np.zeros(mjm.nactuator)
+        for t in range(mjd.nefmA):
+          expected_as[mjd.efm_aid[t]] = mjd.efm_as[t]
+        np.testing.assert_allclose(efm_as[w], expected_as, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(efm_ca[w], mjd.efm_ca, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(qacc_s[w], mjd.qacc_smooth, rtol=1e-4, atol=1e-4)
+      if nworld == 2:
+        self.assertFalse(np.allclose(efm_ca[0], efm_ca[1]))
+      return
+
+    out_smooth = wp.full((nworld, m.nC), wp.inf, dtype=float)
+    out_impl = wp.full((nworld, m.nC), wp.inf, dtype=float)
+    mjw.deriv_smooth_vel(m, d, out_smooth)
+    derivative.deriv_implicit_vel(m, d, out_impl)
+    smooth_np = out_smooth.numpy()
+    impl_np = out_impl.numpy()
+
+    def _c_mhat(flags, w):
+      saved = mjm.opt.disableflags
+      mjm.opt.disableflags = flags
+      try:
+        mjd = mujoco.MjData(mjm)
+        mjd.qpos[:], mjd.qvel[:], mjd.ctrl[:] = qpos_w[w], qvel_w[w], ctrl_w[w]
+        mujoco.mj_step(mjm, mjd)
+      finally:
+        mjm.opt.disableflags = saved
+      mj_qd = np.zeros((mjm.nv, mjm.nv))
+      mujoco.mju_sparse2dense(mj_qd, mjd.qDeriv, mjm.D_rownnz, mjm.D_rowadr, mjm.D_colind)
+      mj_M = np.zeros((mjm.nv, mjm.nv))
+      mujoco.mju_sym2dense(mj_M, mjd.M, mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
+      return mj_M - mjm.opt.timestep * mj_qd
+
+    for w in range(nworld):
+      s_dense = np.zeros((m.nv, m.nv))
+      i_dense = np.zeros((m.nv, m.nv))
+      mujoco.mju_sym2dense(s_dense, smooth_np[w].astype(np.float64), mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
+      mujoco.mju_sym2dense(i_dense, impl_np[w].astype(np.float64), mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
+      expected_smooth = _c_mhat(mjm.opt.disableflags | int(mujoco.mjtDisableBit.mjDSBL_FRICTIONLOSS), w)
+      expected_impl = _c_mhat(mjm.opt.disableflags, w)
+      np.testing.assert_allclose(s_dense, expected_smooth, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(i_dense, expected_impl, rtol=1e-5, atol=1e-5)
+      if disableflags == 0:
+        self.assertFalse(np.allclose(s_dense, i_dense))
+      else:
+        np.testing.assert_allclose(s_dense, i_dense, rtol=1e-6, atol=1e-6)
+    if nworld == 2:
+      self.assertFalse(np.allclose(impl_np[0], impl_np[1]))
 
 
 if __name__ == "__main__":
