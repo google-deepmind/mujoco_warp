@@ -224,6 +224,42 @@ def _step_captured(mjm: mujoco.MjModel, mjd: mujoco.MjData, m: mjw.Model, d: mjw
     wp.capture_launch(capture.graph)
 
 
+def _subdivided_box_mesh_attrs(hx: float, hy: float, hz: float, n: int) -> tuple[str, str]:
+  """Return MuJoCo XML vertex and face strings for a closed n x n subdivided box."""
+  verts = []
+  faces = []
+  grid = np.linspace(-1.0, 1.0, n + 1)
+  axes = (
+    (0, 1, 2, 1.0),
+    (0, 2, 1, -1.0),
+    (0, 2, 1, 1.0),
+    (0, 1, 2, -1.0),
+    (1, 2, 0, 1.0),
+    (2, 1, 0, -1.0),
+  )
+  ext = (hx, hy, hz)
+  for a0, a1, a2, sgn in axes:
+    base = len(verts)
+    for u in grid:
+      for v in grid:
+        p = [0.0, 0.0, 0.0]
+        p[a0] = float(u) * ext[a0]
+        p[a1] = float(v) * ext[a1]
+        p[a2] = sgn * ext[a2]
+        verts.append(p)
+    for i in range(n):
+      for j in range(n):
+        v00 = base + i * (n + 1) + j
+        v10 = base + (i + 1) * (n + 1) + j
+        v01 = base + i * (n + 1) + (j + 1)
+        v11 = base + (i + 1) * (n + 1) + (j + 1)
+        faces.append((v00, v10, v11))
+        faces.append((v00, v11, v01))
+  vert_str = "  ".join(f"{v[0]:.6f} {v[1]:.6f} {v[2]:.6f}" for v in verts)
+  face_str = "  ".join(f"{f[0]} {f[1]} {f[2]}" for f in faces)
+  return vert_str, face_str
+
+
 def _card_pad_xml(offset: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> str:
   """Return thin tilted card vs box pad XML shifted by offset."""
   ox, oy, oz = offset
@@ -953,7 +989,7 @@ class CollisionSpeculativeTest(parameterized.TestCase):
       </mujoco>
       """
     )
-    # Verify mesh_barrier hits last mesh with non-zero face/vertex offsets in ray_mesh
+    # Verify mesh_barrier hits last mesh with non-zero face/vertex offsets in ray_mesh_bvh_anyhit
     self.assertGreater(int(mjm.mesh_vertadr[1]), 0)
     self.assertGreater(int(mjm.mesh_faceadr[1]), 0)
 
@@ -991,6 +1027,104 @@ class CollisionSpeculativeTest(parameterized.TestCase):
     got_pl = _extract_world_contacts(d_pl)
     self.assertEqual(len(got_pl), 1)
     self.assertEqual(got_pl[0]["geom"], (0, 2))
+
+  @parameterized.parameters(1, 2)
+  def test_ray_occlusion_subdivided_mesh_bvh(self, nworld: int):
+    """Test mesh BVH occlusion on rotated, finite-segment, tangent, and batched meshes."""
+    vert_str, face_str = _subdivided_box_mesh_attrs(0.5, 0.5, 0.02, 8)
+    mjm, mjd, _, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.01" gravity="0 0 0">
+          <flag speculative="enable"/>
+        </option>
+        <asset>
+          <mesh name="dummy" vertex="0.3 0.3 0  0.31 0.3 0  0.3 0.31 0  0.3 0.3 0.01"/>
+          <mesh name="slab" vertex="{vert_str}" face="{face_str}"/>
+        </asset>
+        <worldbody>
+          <geom name="far_wall" type="box" size="4 1 0.02" pos="0 0 -0.2"/>
+          <geom name="mesh_barrier" type="mesh" mesh="slab" pos="-1.0 0.02 0" euler="8 -6 25"/>
+          <geom name="target_box" type="box" size="0.2 0.2 0.01" pos="0.2 0 0.04"/>
+          <geom name="rear_mesh" type="mesh" mesh="slab" pos="0.2 0 -0.15" euler="0 0 15"/>
+          <geom name="tangent_mesh" type="mesh" mesh="slab" pos="1.5 0 0"/>
+          <body name="sphere_a" pos="-1.0 0 0.20">
+            <freejoint/>
+            <geom size="0.03"/>
+          </body>
+          <body name="sphere_b" pos="0.2 0 0.20">
+            <freejoint/>
+            <geom size="0.03"/>
+          </body>
+          <body name="sphere_c" pos="0.999 0 0.20">
+            <freejoint/>
+            <geom size="0.03"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertGreater(int(mjm.mesh_vertadr[1]), 0)
+    self.assertGreater(int(mjm.mesh_faceadr[1]), 0)
+    self.assertGreater(int(mjm.mesh_bvhadr[1]), 0)
+
+    # Sphere A sweeps through rotated subdivided mesh_barrier toward far_wall.
+    # Sphere B sweeps to target_box in front of rear_mesh (infinite ray hits rear_mesh).
+    # Sphere C sweeps parallel to and 1 mm outside the x = 1.0 face of tangent_mesh.
+    mjd.qvel[2] = -60.0
+    mjd.qvel[8] = -15.0
+    mjd.qvel[14] = -60.0
+
+    m = mjw.put_model(mjm, batch_sizes={"geom_dataid": nworld})
+    d = mjw.put_data(mjm, mjd, nworld=nworld)
+
+    if nworld == 2:
+      # Swap mesh_barrier in world 1 to the small offset dummy mesh so world 1 hits far_wall.
+      geom_dataid = m.geom_dataid.numpy()
+      barrier_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "mesh_barrier")
+      geom_dataid[1, barrier_id] = 0
+      m.geom_dataid.assign(geom_dataid)
+
+    _fill_contact_outputs(d)
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    mujoco.mj_forward(mjm, mjd)
+
+    # World 0 matches CPU: sphere_a occluded from far_wall, sphere_b still hits target_box.
+    _assert_contact_parity(self, mjd, d, world=0)
+    got0 = _extract_world_contacts(d, world=0)
+    far_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "far_wall")
+    target_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "target_box")
+    sphere_a_geom = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "sphere_a")
+    sphere_b_geom = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "sphere_b")
+    if sphere_a_geom < 0:
+      sphere_a_geom = int(mjm.body_geomadr[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "sphere_a")])
+    if sphere_b_geom < 0:
+      sphere_b_geom = int(mjm.body_geomadr[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "sphere_b")])
+    self.assertFalse(any(tuple(sorted(c["geom"])) == (far_id, sphere_a_geom) for c in got0))
+    self.assertTrue(any(tuple(sorted(c["geom"])) == (target_id, sphere_b_geom) for c in got0))
+
+    if nworld == 2:
+      # Swap mesh_barrier in world 1 to the tiny offset dummy mesh without altering its geom pose.
+      mjm.geom_dataid[barrier_id] = 0
+      mjd1 = mujoco.MjData(mjm)
+      mjd1.qvel[:] = mjd.qvel
+      mujoco.mj_forward(mjm, mjd1)
+      _assert_contact_parity(self, mjd1, d, world=1)
+      got1 = _extract_world_contacts(d, world=1)
+      self.assertTrue(any(tuple(sorted(c["geom"])) == (far_id, sphere_a_geom) for c in got1))
+      self.assertNotEqual([c["geom"] for c in got0], [c["geom"] for c in got1])
+
+    # Verify CUDA graph capture parity on a single step.
+    if nworld == 1:
+      d_cap = mjw.put_data(mjm, mjd, nworld=1)
+      d_cap.qvel.assign(mjd.qvel.reshape(1, -1).astype(np.float32))
+      _fill_contact_outputs(d_cap)
+      with wp.ScopedCapture() as capture:
+        mjw.forward(m, d_cap)
+      _fill_contact_outputs(d_cap)
+      wp.capture_launch(capture.graph)
+      _assert_contact_parity(self, mjd, d_cap, world=0)
 
   def test_ray_occlusion_exclude_and_explicit_pair(self):
     """Test ray occlusion respects <exclude> and explicit <pair> overrides."""

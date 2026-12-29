@@ -42,7 +42,7 @@ from mujoco_warp._src.math import rot_vec_quat
 from mujoco_warp._src.math import safe_div
 from mujoco_warp._src.math import upper_tri_index
 from mujoco_warp._src.ray import ray_geom
-from mujoco_warp._src.ray import ray_mesh
+from mujoco_warp._src.ray import ray_mesh_bvh_anyhit
 from mujoco_warp._src.ray import ray_sphere
 from mujoco_warp._src.types import MJ_MAXIMP
 from mujoco_warp._src.types import MJ_MINIMP
@@ -438,6 +438,9 @@ def _is_ray_occluded(has_mesh: bool, has_plane: bool):
     ngeom: int,
     nmeshface: int,
     body_weldid: wp.array[int],
+    bvh_child: wp.array[wp.vec2i],
+    bvh_nodeid: wp.array[int],
+    bvh_aabb: wp.array2d[wp.vec3],
     geom_type: wp.array[int],
     geom_bodyid: wp.array[int],
     geom_dataid: wp.array2d[int],
@@ -447,6 +450,7 @@ def _is_ray_occluded(has_mesh: bool, has_plane: bool):
     mesh_vertadr: wp.array[int],
     mesh_vertnum: wp.array[int],
     mesh_faceadr: wp.array[int],
+    mesh_bvhadr: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_hullvertadr: wp.array[int],
     mesh_extrema: wp.array2d[int],
@@ -547,11 +551,14 @@ def _is_ray_occluded(has_mesh: bool, has_plane: bool):
       else:
         gmat = quat_to_mat(geom_xquat_in[worldid, g3])
         if wp.static(has_mesh) and g3_type == GeomType.MESH:
-          # TODO(team): use mesh BVH traversal instead of linear triangle scan for high-poly meshes
-          ray_dist, _ray_n = ray_mesh(
+          hit = ray_mesh_bvh_anyhit(
             nmeshface,
+            bvh_child,
+            bvh_nodeid,
+            bvh_aabb,
             mesh_vertadr,
             mesh_faceadr,
+            mesh_bvhadr,
             mesh_vert,
             mesh_face,
             dataid3,
@@ -560,10 +567,11 @@ def _is_ray_occluded(has_mesh: bool, has_plane: bool):
             size3,
             pnt,
             seg_dir,
+            max_ray_dist,
           )
         else:
           ray_dist, _ray_n = ray_geom(gpos, gmat, size3, pnt, seg_dir, g3_type)
-        hit = (ray_dist >= 0.0) and (ray_dist <= max_ray_dist)
+          hit = (ray_dist >= 0.0) and (ray_dist <= max_ray_dist)
 
       if hit:
         margin3 = contact_margin(geom_margin, pair_margin, wp.vec2i(g1, g3), pid, worldid)
@@ -839,6 +847,9 @@ def _speculative_narrowphase(
     opt_fricmix: int,
     opt_solmix: int,
     body_weldid: wp.array[int],
+    bvh_child: wp.array[wp.vec2i],
+    bvh_nodeid: wp.array[int],
+    bvh_aabb: wp.array2d[wp.vec3],
     geom_type: wp.array[int],
     geom_condim: wp.array[int],
     geom_bodyid: wp.array[int],
@@ -854,6 +865,7 @@ def _speculative_narrowphase(
     mesh_vertadr: wp.array[int],
     mesh_vertnum: wp.array[int],
     mesh_faceadr: wp.array[int],
+    mesh_bvhadr: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_hullvertadr: wp.array[int],
     mesh_extrema: wp.array2d[int],
@@ -1252,6 +1264,9 @@ def _speculative_narrowphase(
             ngeom,
             nmeshface,
             body_weldid,
+            bvh_child,
+            bvh_nodeid,
+            bvh_aabb,
             geom_type,
             geom_bodyid,
             geom_dataid,
@@ -1261,6 +1276,7 @@ def _speculative_narrowphase(
             mesh_vertadr,
             mesh_vertnum,
             mesh_faceadr,
+            mesh_bvhadr,
             mesh_graphadr,
             mesh_hullvertadr,
             mesh_extrema,
@@ -1499,6 +1515,9 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
       m.opt.fricmix,
       m.opt.solmix,
       m.body_weldid,
+      m.bvh_child,
+      m.bvh_nodeid,
+      m.bvh_aabb,
       m.geom_type,
       m.geom_condim,
       m.geom_bodyid,
@@ -1514,6 +1533,7 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
       m.mesh_vertadr,
       m.mesh_vertnum,
       m.mesh_faceadr,
+      m.mesh_bvhadr,
       m.mesh_graphadr,
       m.mesh_hullvertadr,
       m.mesh_extrema,

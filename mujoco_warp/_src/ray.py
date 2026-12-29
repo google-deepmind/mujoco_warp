@@ -33,6 +33,10 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 RAY_TOL_REL = 1.0e-6
 RAY_TOL_ABS = 1.0e-9
 
+# Stack capacity for static mesh BVHs, which MuJoCo builds balanced (depth ~ ceil(log2(nface))).
+_MESH_BVH_STACK_SIZE: int = 32
+_vec_mesh_bvh_stack = wp.types.vector(length=_MESH_BVH_STACK_SIZE, dtype=int)
+
 
 @wp.func
 def _ray_map(pos: wp.vec3, mat: wp.mat33, pnt: wp.vec3, vec: wp.vec3) -> Tuple[wp.vec3, wp.vec3]:
@@ -748,6 +752,149 @@ def ray_mesh(
   normal = mat @ normal
 
   return x, normal
+
+
+@wp.func
+def _ray_aabb_segment(
+  # In:
+  center: wp.vec3,
+  half: wp.vec3,
+  lpnt: wp.vec3,
+  inv_dir: wp.vec3,
+  parallel: wp.vec3i,
+  max_t: float,
+) -> Tuple[bool, float]:
+  """Test whether local ray segment t in [0, max_t] overlaps AABB (center, half)."""
+  tmin = float(0.0)
+  tmax = max_t
+  for k in range(3):
+    if parallel[k] != 0:
+      if wp.abs(lpnt[k] - center[k]) > half[k]:
+        return False, 0.0
+    else:
+      lo = (center[k] - half[k] - lpnt[k]) * inv_dir[k]
+      hi = (center[k] + half[k] - lpnt[k]) * inv_dir[k]
+      tmin = wp.max(tmin, wp.min(lo, hi))
+      tmax = wp.min(tmax, wp.max(lo, hi))
+  return tmin <= tmax, tmin
+
+
+@wp.func
+def ray_mesh_bvh_anyhit(
+  # Model:
+  nmeshface: int,
+  bvh_child: wp.array[wp.vec2i],
+  bvh_nodeid: wp.array[int],
+  bvh_aabb: wp.array2d[wp.vec3],
+  mesh_vertadr: wp.array[int],
+  mesh_faceadr: wp.array[int],
+  mesh_bvhadr: wp.array[int],
+  mesh_vert: wp.array[wp.vec3],
+  mesh_face: wp.array[wp.vec3i],
+  # In:
+  data_id: int,
+  pos: wp.vec3,
+  mat: wp.mat33,
+  size: wp.vec3,
+  pnt: wp.vec3,
+  vec: wp.vec3,
+  max_t: float,
+) -> bool:
+  """Return True if ray segment [pnt, pnt + max_t * vec] hits any triangle of mesh data_id."""
+  bvhadr = mesh_bvhadr[data_id]
+  vert_start = mesh_vertadr[data_id]
+  face_start = mesh_faceadr[data_id]
+
+  if bvhadr < 0:
+    dist_box, _all, _normal = ray_box(pos, mat, size, pnt, vec)
+    if dist_box < 0.0:
+      return False
+    lpnt, lvec = _ray_map(pos, mat, pnt, vec)
+    b0, b1 = _orthogonal_basis(wp.normalize(lvec))
+    if data_id + 1 < mesh_faceadr.shape[0]:
+      face_end = mesh_faceadr[data_id + 1]
+    else:
+      face_end = nmeshface
+    for i in range(face_start, face_end):
+      v_idx = mesh_face[i]
+      v0 = mesh_vert[vert_start + v_idx.x]
+      v1 = mesh_vert[vert_start + v_idx.y]
+      v2 = mesh_vert[vert_start + v_idx.z]
+      dist, _normal_tri = _ray_triangle(v0, v1, v2, lpnt, lvec, b0, b1)
+      if dist >= 0.0 and dist <= max_t:
+        return True
+    return False
+
+  lpnt, lvec = _ray_map(pos, mat, pnt, vec)
+  p0 = int(wp.abs(lvec[0]) < MJ_MINVAL)
+  p1 = int(wp.abs(lvec[1]) < MJ_MINVAL)
+  p2 = int(wp.abs(lvec[2]) < MJ_MINVAL)
+  parallel = wp.vec3i(p0, p1, p2)
+  inv_dir = wp.vec3(
+    wp.where(p0 != 0, 0.0, 1.0 / wp.where(p0 != 0, 1.0, lvec[0])),
+    wp.where(p1 != 0, 0.0, 1.0 / wp.where(p1 != 0, 1.0, lvec[1])),
+    wp.where(p2 != 0, 0.0, 1.0 / wp.where(p2 != 0, 1.0, lvec[2])),
+  )
+
+  root_hit, _root_tmin = _ray_aabb_segment(bvh_aabb[bvhadr, 0], bvh_aabb[bvhadr, 1], lpnt, inv_dir, parallel, max_t)
+  if not root_hit:
+    return False
+
+  b0, b1 = _orthogonal_basis(wp.normalize(lvec))
+
+  stack = _vec_mesh_bvh_stack()
+  stack[0] = 0
+  nstack = int(1)
+
+  while nstack > 0:
+    nstack -= 1
+    bvhid = bvhadr + stack[nstack]
+    face_local = bvh_nodeid[bvhid]
+
+    if face_local >= 0:
+      v_idx = mesh_face[face_start + face_local]
+      v0 = mesh_vert[vert_start + v_idx.x]
+      v1 = mesh_vert[vert_start + v_idx.y]
+      v2 = mesh_vert[vert_start + v_idx.z]
+      dist, _normal_tri = _ray_triangle(v0, v1, v2, lpnt, lvec, b0, b1)
+      if dist >= 0.0 and dist <= max_t:
+        return True
+      continue
+
+    child = bvh_child[bvhid]
+    c0 = child[0]
+    c1 = child[1]
+    hit0 = bool(False)
+    tmin0 = float(0.0)
+    if c0 >= 0:
+      id0 = bvhadr + c0
+      hit0, tmin0 = _ray_aabb_segment(bvh_aabb[id0, 0], bvh_aabb[id0, 1], lpnt, inv_dir, parallel, max_t)
+    hit1 = bool(False)
+    tmin1 = float(0.0)
+    if c1 >= 0:
+      id1 = bvhadr + c1
+      hit1, tmin1 = _ray_aabb_segment(bvh_aabb[id1, 0], bvh_aabb[id1, 1], lpnt, inv_dir, parallel, max_t)
+
+    if hit0 and hit1:
+      # Push farther child first so LIFO pops nearer child next.
+      far_c = wp.where(tmin0 <= tmin1, c1, c0)
+      near_c = wp.where(tmin0 <= tmin1, c0, c1)
+      if nstack < wp.static(_MESH_BVH_STACK_SIZE):
+        stack[nstack] = far_c
+        nstack += 1
+      if nstack < wp.static(_MESH_BVH_STACK_SIZE):
+        stack[nstack] = near_c
+        nstack += 1
+    elif hit0:
+      if nstack < wp.static(_MESH_BVH_STACK_SIZE):
+        stack[nstack] = c0
+        nstack += 1
+    elif hit1:
+      if nstack < wp.static(_MESH_BVH_STACK_SIZE):
+        stack[nstack] = c1
+        nstack += 1
+
+  return False
 
 
 @wp.func
