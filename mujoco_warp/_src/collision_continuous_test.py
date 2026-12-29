@@ -1338,6 +1338,270 @@ class ContinuousCollisionTest(parameterized.TestCase):
     if nworld == 2:
       self.assertEqual(int(ws.ncand.numpy()[1]), 0)
 
+  def test_directed_conservative_advancement(self):
+    """Verifies directed CA skips parallel/separating pairs and throttles oblique impact."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <option integrator="discrete" solver="CG" gravity="0 0 0">
+        <flag ipc="enable"/>
+      </option>
+      <worldbody>
+        <geom name="box" type="box" size="0.01 0.01 0.005" pos="0 0 -0.005045"/>
+        <geom name="cyl" type="cylinder" size="0.01 0.005" pos="0.1 0 -0.005045"/>
+        <geom name="plane" type="plane" size="1 1 0.01" pos="0 0 -0.000045"/>
+        <geom name="sphere" type="sphere" size="0.005" pos="0.2 0 -0.005045"/>
+        <geom name="capsule" type="capsule" size="0.005 0.01" pos="0.3 0 -0.005045"
+              quat="0.7071068 0 0.7071068 0"/>
+        <geom name="thinbox" type="box" size="0.01 0.01 0.00001" pos="0.4 0 0"/>
+        <flexcomp name="a" type="grid" count="2 2 1" spacing="0.01 0.01 1"
+                  radius="0.000018" mass="0.01">
+          <contact selfcollide="none"/>
+        </flexcomp>
+        <flexcomp name="b" type="grid" count="2 2 1" spacing="0.01 0.01 1"
+                  radius="0.000018" mass="0.01" pos="0 0 0.000045">
+          <contact selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=13,
+    )
+    ws = ipc._get_ipc_workspace(m, d)
+    ws.world_done.zero_()
+    cc.ipc_update_geom_features(m, d, ws)
+    xfree = d.flexvert_xpos.numpy().copy()
+    # World 6: vertex 0 sits over cylinder at x=0.1 (stays isotropic to match C)
+    xfree[6, 0] = [0.1, 0.0, 0.0]
+    # Worlds 7, 8: plane (g=2), sphere (g=3), capsule (g=4) closed-form geoms
+    for w in (7, 8):
+      xfree[w, 0] = [0.0, 0.0, 0.0]
+      xfree[w, 1] = [0.2, 0.0, 0.0]
+      xfree[w, 2] = [0.3, 0.0, 0.0]
+    # World 9: far-from-origin float32 PtTri crossing (x ~= 0.504, g0 = 1e-5, interior)
+    xfree[9, :, 0] += 0.5
+    xfree[9, 4] = [0.498, -0.002, 1e-5]
+    # World 10: short orthogonal bevel edge pair (93.2 um vs 5 mm, matching usbc_tongue)
+    xfree[10, 0] = [0.0, -0.0025, 0.0]
+    xfree[10, 2] = [0.0, +0.0025, 0.0]
+    xfree[10, 4] = [-0.0000466, 0.0, 0.000045]
+    xfree[10, 6] = [+0.0000466, 0.0, 0.000045]
+    # World 11: thin box -Z face with 0 < dd < 1e-12 (must fall back to isotropic, not separate)
+    xfree[11, 0] = [0.4, 0.0, -0.00001 - 1e-12]
+    # World 12: fast-translating same-flex cancellation guard (1 m coherent + -40 um closing)
+    x = xfree.copy()
+    # World 0: parallel sliding (+5 mm in X) -> no throttling
+    x[0, 4:8, 0] += 0.005
+    # World 1: separating (+5 mm in Z) -> no throttling
+    x[1, 4:8, 2] += 0.005
+    # World 2: coherent inter-flex translation (+5 mm in X and Z) -> no throttling
+    x[2, 0:8, 0] += 0.005
+    x[2, 0:8, 2] += 0.005
+    # World 3: oblique approach (+5 mm in X, -40 um in Z into 45 um gap) -> throttle near 0.90
+    x[3, 4:8, 0] += 0.005
+    x[3, 4:8, 2] -= 0.000040
+    # World 4: static-geom parallel sliding (+5 mm in X) -> no throttling
+    x[4, 0:4, 0] += 0.005
+    # World 5: static-geom oblique approach (+5 mm in X, -40 um in Z) -> throttle near 0.90
+    x[5, 0:4, 0] += 0.005
+    x[5, 0:4, 2] -= 0.000040
+    # World 6: cylinder parallel sliding (+5 mm in X) -> stays isotropic to match C and throttles
+    x[6, 0, 0] += 0.005
+    # World 7: plane/sphere/capsule tangential slide -> no throttling
+    x[7, 0:3, 0] += 0.005
+    # World 8: plane/sphere/capsule oblique approach -> all 3 throttle
+    x[8, 0, 0] += 0.005
+    x[8, 1, 0] += 0.0002
+    x[8, 2, 0] += 0.005
+    x[8, 0, 2] -= 0.000040
+    x[8, 1, 2] -= 0.000050
+    x[8, 2, 2] -= 0.000040
+    # World 9: far-from-origin float32 PtTri crossing (+3 mm X, -15 um Z) -> throttles
+    x[9, 4, 0] += 0.003
+    x[9, 4, 2] -= 0.000015
+    # World 10: short orthogonal bevel crossing (+1 mm Y along edge 0-2, -60 um Z) -> throttles
+    x[10, 4, 1] += 0.001
+    x[10, 6, 1] += 0.001
+    x[10, 4, 2] -= 0.000060
+    x[10, 6, 2] -= 0.000060
+    # World 11: inward +Z motion into -Z face of thin box -> must throttle
+    x[11, 0, 2] += 1e-5
+    # World 12: 1 m coherent translation + -40 um closing -> must throttle and keep 20% floor
+    x[12, 0:8, 0] += 1.0
+    x[12, 0:8, 2] += 1.0
+    x[12, 4:8, 2] -= 0.000040
+
+    ws.xfree.assign(xfree)
+    ws.x.assign(x)
+    # Place geom corner 0 and X-aligned edge 0 inside the +5 mm +X swept overlap under flex 0
+    gc = ws.geom_corners.numpy()
+    ge = ws.geom_edges.numpy()
+    for w in (4, 5):
+      gc[w, 0] = [0.001, -0.004, -0.000045]
+      ge[w, 0, 0] = [0.001, -0.005, -0.000045]
+      ge[w, 0, 1] = [0.004, -0.005, -0.000045]
+    ws.geom_corners.assign(gc)
+    ws.geom_edges.assign(ge)
+
+    ncand = np.array([2, 2, 2, 2, 3, 3, 1, 3, 3, 1, 1, 1, 2], dtype=np.int32)
+    ws.ncand.assign(ncand)
+    ct = np.zeros((13, ws.cand_type.shape[1]), dtype=np.int32)
+    ci = np.zeros((13, ws.cand_idx.shape[1], 4), dtype=np.int32)
+    cg = np.full((13, ws.cand_geom.shape[1]), -1, dtype=np.int32)
+    cld0 = np.zeros((13, ws.cand_ld0.shape[1]), dtype=np.float32)
+    for w in (0, 1, 2, 3, 12):
+      ct[w, 0] = int(cc.FlexPairType.FLEX_VERT_TRI)
+      ci[w, 0] = [4, 0, 1, 2]
+      ct[w, 1] = int(cc.FlexPairType.FLEX_EDGE_EDGE)
+      ci[w, 1] = [4, 6, 0, 2]
+      cld0[w, :2] = 0.000045
+    for w in (4, 5):
+      ct[w, 0] = int(cc.FlexPairType.FLEX_VERT_GEOM)
+      ci[w, 0] = [0, -1, -1, -1]
+      cg[w, 0] = 0
+      ct[w, 1] = int(cc.FlexPairType.GEOM_CORNER_TRI)
+      ci[w, 1] = [0, 0, 1, 2]
+      cg[w, 1] = 0
+      ct[w, 2] = int(cc.FlexPairType.GEOM_EDGE_EDGE)
+      ci[w, 2] = [0, 0, 2, -1]
+      cg[w, 2] = 0
+      cld0[w, :3] = 0.000045
+    ct[6, 0] = int(cc.FlexPairType.FLEX_VERT_GEOM)
+    ci[6, 0] = [0, -1, -1, -1]
+    cg[6, 0] = 1
+    cld0[6, 0] = 0.000045
+    for w in (7, 8):
+      for c, gi in enumerate((2, 3, 4)):
+        ct[w, c] = int(cc.FlexPairType.FLEX_VERT_GEOM)
+        ci[w, c] = [c, -1, -1, -1]
+        cg[w, c] = gi
+        cld0[w, c] = 0.000045
+    ct[9, 0] = int(cc.FlexPairType.FLEX_VERT_TRI)
+    ci[9, 0] = [4, 0, 1, 2]
+    cld0[9, 0] = 1e-5
+    ct[10, 0] = int(cc.FlexPairType.FLEX_EDGE_EDGE)
+    ci[10, 0] = [4, 6, 0, 2]
+    cld0[10, 0] = 0.000045
+    ct[11, 0] = int(cc.FlexPairType.FLEX_VERT_GEOM)
+    ci[11, 0] = [0, -1, -1, -1]
+    cg[11, 0] = 5
+    cld0[11, 0] = 1e-12
+
+    ws.cand_type.assign(ct)
+    ws.cand_idx.assign(ci)
+    ws.cand_geom.assign(cg)
+    ws.cand_ld0.assign(cld0)
+    ws.cand_toi.fill_(wp.inf)
+
+    cc.ipc_advance(m, d, ws)
+    alpha = ws.alpha_min.numpy()
+    toi = ws.cand_toi.numpy()
+    for w in (0, 1, 2):
+      self.assertAlmostEqual(float(alpha[w]), 1.0, places=6)
+      self.assertLess(float(toi[w, 0]), 0.0)
+      self.assertLess(float(toi[w, 1]), 0.0)
+    for c in range(2):
+      self.assertGreater(float(toi[3, c]), 0.85)
+      self.assertLess(float(toi[3, c]), 0.95)
+    self.assertGreaterEqual(0.000045 - float(alpha[3]) * 0.000040, 0.2 * 0.000045 - 1e-7)
+    self.assertAlmostEqual(float(alpha[4]), 1.0, places=6)
+    for c in range(3):
+      self.assertLess(float(toi[4, c]), 0.0)
+    for c in range(3):
+      self.assertGreater(float(toi[5, c]), 0.85)
+      self.assertLess(float(toi[5, c]), 0.95)
+    self.assertLess(float(alpha[6]), 1.0)
+    self.assertAlmostEqual(float(alpha[7]), 1.0, places=6)
+    for c in range(3):
+      self.assertLess(float(toi[7, c]), 0.0)
+      self.assertGreaterEqual(float(toi[8, c]), 0.0)
+      self.assertLess(float(toi[8, c]), 1.0)
+    self.assertGreater(float(toi[8, 0]), 0.85)
+    self.assertLess(float(toi[8, 0]), 0.95)
+    self.assertGreater(float(toi[8, 2]), 0.85)
+    self.assertLess(float(toi[8, 2]), 0.95)
+    # World 9: far-from-origin PtTri must throttle and preserve 20% floor
+    self.assertGreaterEqual(float(toi[9, 0]), 0.0)
+    self.assertLess(float(alpha[9]), 1.0)
+    self.assertGreaterEqual(1e-5 - float(alpha[9]) * 1.5e-5, 0.2 * 1e-5 - 5e-7)
+    # World 10: short orthogonal bevel edge crossing must throttle near 0.60
+    self.assertGreater(float(toi[10, 0]), 0.55)
+    self.assertLess(float(toi[10, 0]), 0.65)
+    # World 11: thin box -Z face must throttle (no inward normal sign flip)
+    self.assertGreaterEqual(float(toi[11, 0]), 0.0)
+    self.assertLess(float(alpha[11]), 1.0)
+    # World 12: fast-translating coherent + closing must throttle and keep 20% floor
+    for c in range(2):
+      self.assertGreaterEqual(float(toi[12, c]), 0.0)
+      self.assertLess(float(toi[12, c]), 1.0)
+    self.assertGreaterEqual(0.000045 - float(alpha[12]) * 0.000040, 0.2 * 0.000045 - 1e-7)
+
+  def test_swept_aabb_culls_perpendicular_flex_flex(self):
+    """Verifies relative-frame swept-AABB pre-cull and swept BVH drop side/coherent flexes."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <option integrator="discrete" solver="CG" gravity="0 0 0">
+        <flag ipc="enable"/>
+      </option>
+      <worldbody>
+        <flexcomp name="mover" type="grid" count="2 2 1" spacing="0.001 0.001 1"
+                  radius="0.000018" mass="0.01">
+          <contact selfcollide="none"/>
+        </flexcomp>
+        <flexcomp name="side" type="grid" count="2 2 1" spacing="0.001 0.001 1"
+                  radius="0.000018" mass="0.01" pos="0 0.003 0">
+          <contact selfcollide="none"/>
+        </flexcomp>
+        <flexcomp name="ahead" type="grid" dim="3" dof="trilinear" count="2 2 2"
+                  spacing="0.001 0.001 0.001" radius="0.000018" mass="0.01" pos="0.003 0 0">
+          <contact selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=5,
+    )
+    x_np = d.flexvert_xpos.numpy().copy()
+    dto_np = x_np.copy()
+    v_flex = m.flex_vertflexid.numpy()
+    ahead_verts = np.where(v_flex == 2)[0]
+    # World 0: mover slides +5 mm in X (hits 3D tet shell ahead at x=3 mm, misses side at y=3 mm)
+    dto_np[0, 0:4, 0] += 0.005
+    # World 1: all 3 flexes translate coherently +5 mm in X -> 0 candidates
+    dto_np[1, :, 0] += 0.005
+    # World 2: 3D ahead flex sweeps -5 mm in X toward static mover (misses side)
+    dto_np[2, ahead_verts, 0] -= 0.005
+    # World 3: non-finite dto on mover vertex 0 exercises non-finite fallback paths
+    dto_np[3, 0, 0] = np.nan
+    dto_np[3, 1:4, 0] += 0.005
+    # World 4: stretching/rotating edge (dv0 != dv1) keeps BVH and brute-force identical
+    dto_np[4, 0, 0] += 0.005
+    dto_np[4, 2, 1] += 0.002
+    dto = wp.array(dto_np, dtype=wp.vec3, device=d.flexvert_xpos.device)
+
+    ws = ipc._get_ipc_workspace(m, d)
+    ws.world_done.zero_()
+    cc.ipc_update_geom_features(m, d, ws)
+    d.overflow.zero_()
+    bvh = self._collect_flex_candidates(m, d, ws, dto, 5, use_bvh=True)
+    self.assertTrue(np.all(d.overflow.numpy() == 0))
+    d.overflow.zero_()
+    brute = self._collect_flex_candidates(m, d, ws, dto, 5, use_bvh=False)
+    self.assertTrue(np.all(d.overflow.numpy() == 0))
+    for w in range(5):
+      self.assertEqual(bvh[w], brute[w], f"BVH vs brute mismatch in world {w}")
+
+    self.assertNotEmpty(bvh[0])
+    self.assertEmpty(bvh[1])
+    self.assertNotEmpty(bvh[2])
+    for w in (0, 2):
+      for pt, idx, _ in bvh[w]:
+        f0 = int(v_flex[idx[0]])
+        f1 = int(v_flex[idx[1] if pt == int(cc.FlexPairType.FLEX_VERT_TRI) else idx[2]])
+        self.assertNotIn(1, (f0, f1), f"side flex 1 should be culled in world {w}, got {(pt, idx)}")
+        self.assertIn(2, (f0, f1))
+
 
 if __name__ == "__main__":
   absltest.main()
