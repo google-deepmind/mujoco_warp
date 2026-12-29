@@ -1574,21 +1574,8 @@ def jac_dot_dof(
   return jacp, jacr
 
 
-def get_state(m: Model, d: Data, state: wp.array2d[float], sig: int, active: Optional[wp.array] = None):
-  """Copy concatenated state components specified by sig from Data into state.
-
-  The bits of the integer sig correspond to element fields of State.
-
-  Args:
-    m: The model containing kinematic and dynamic information (device).
-    d: The data object containing the current state and output information (device).
-    state: Concatenation of state components.
-    sig: Bitflag specifying state components.
-    active: Per-world bitmask for getting state.
-  """
-  if sig >= (1 << State.NSTATE):
-    raise ValueError(f"invalid state signature {sig} >= 2^mjNSTATE")
-
+@cache_kernel
+def _get_state_kernel(check_active: bool):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def _get_state(
     # Model:
@@ -1625,7 +1612,7 @@ def get_state(m: Model, d: Data, state: wp.array2d[float], sig: int, active: Opt
   ):
     worldid = wp.tid()
 
-    if wp.static(active is not None):
+    if wp.static(check_active):
       if not active_in[worldid]:
         return
 
@@ -1702,8 +1689,26 @@ def get_state(m: Model, d: Data, state: wp.array2d[float], sig: int, active: Opt
             state_out[worldid, adr + j] = plastic_in[worldid, j]
           adr += nplastic
 
+  return _get_state
+
+
+def get_state(m: Model, d: Data, state: wp.array2d[float], sig: int, active: Optional[wp.array] = None):
+  """Copy concatenated state components specified by sig from Data into state.
+
+  The bits of the integer sig correspond to element fields of State.
+
+  Args:
+    m: The model containing kinematic and dynamic information (device).
+    d: The data object containing the current state and output information (device).
+    state: Concatenation of state components.
+    sig: Bitflag specifying state components.
+    active: Per-world bitmask for getting state.
+  """
+  if sig >= (1 << State.NSTATE):
+    raise ValueError(f"invalid state signature {sig} >= 2^mjNSTATE")
+
   wp.launch(
-    _get_state,
+    _get_state_kernel(active is not None),
     dim=d.nworld,
     inputs=[
       m.nq,
@@ -1737,21 +1742,8 @@ def get_state(m: Model, d: Data, state: wp.array2d[float], sig: int, active: Opt
   )
 
 
-def set_state(m: Model, d: Data, state: wp.array2d[float], sig: int, active: Optional[wp.array] = None):
-  """Copy concatenated state components specified by sig from state into Data.
-
-  The bits of the integer sig correspond to element fields of State.
-
-  Args:
-    m: The model containing kinematic and dynamic information (device).
-    d: The data object containing the current state and output information (device).
-    state: Concatenation of state components.
-    sig: Bitflag specifying state components.
-    active: Per-world bitmask for setting state.
-  """
-  if sig >= (1 << State.NSTATE):
-    raise ValueError(f"invalid state signature {sig} >= 2^mjNSTATE")
-
+@cache_kernel
+def _set_state_kernel(check_active: bool):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def _set_state(
     # Model:
@@ -1790,7 +1782,7 @@ def set_state(m: Model, d: Data, state: wp.array2d[float], sig: int, active: Opt
   ):
     worldid = wp.tid()
 
-    if wp.static(active is not None):
+    if wp.static(check_active):
       if not active_in[worldid]:
         return
 
@@ -1876,8 +1868,26 @@ def set_state(m: Model, d: Data, state: wp.array2d[float], sig: int, active: Opt
             if flex_plasticadr[f] >= 0:
               flex_hessian_valid_out[worldid, f] = False
 
+  return _set_state
+
+
+def set_state(m: Model, d: Data, state: wp.array2d[float], sig: int, active: Optional[wp.array] = None):
+  """Copy concatenated state components specified by sig from state into Data.
+
+  The bits of the integer sig correspond to element fields of State.
+
+  Args:
+    m: The model containing kinematic and dynamic information (device).
+    d: The data object containing the current state and output information (device).
+    state: Concatenation of state components.
+    sig: Bitflag specifying state components.
+    active: Per-world bitmask for setting state.
+  """
+  if sig >= (1 << State.NSTATE):
+    raise ValueError(f"invalid state signature {sig} >= 2^mjNSTATE")
+
   wp.launch(
-    _set_state,
+    _set_state_kernel(active is not None),
     dim=d.nworld,
     inputs=[
       m.nq,
