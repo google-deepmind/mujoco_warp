@@ -468,6 +468,32 @@ class IOTest(parameterized.TestCase):
       times=np.array([0.0, 0.3, 0.6, 0.9]),
       expected_indices=[0, 0, 0, 1, 1, 1, 2, 2, 2],
     ),
+    dict(
+      testcase_name="float32_control_timestamps",
+      times=np.array([0.0, 0.3, 0.6], dtype=np.float32),
+      expected_indices=[0, 0, 0, 1, 1, 1, 2, 2, 2],
+    ),
+    dict(
+      testcase_name="float32_nonzero_start",
+      times=np.array([0.9, 1.2, 1.5, 1.8], dtype=np.float32),
+      expected_indices=[0, 0, 0, 1, 1, 1, 2, 2, 2],
+    ),
+    dict(
+      testcase_name="float32_late_transition",
+      times=np.array([0.0, 0.3, 0.6000001, 0.9], dtype=np.float32),
+      expected_indices=[0, 0, 0, 1, 1, 1, 1, 2, 2],
+    ),
+    dict(
+      testcase_name="float32_crossing_zero",
+      times=np.array([-0.7 + step * 0.1 for step in (0, 7, 8, 11)], dtype=np.float32),
+      expected_indices=[0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 2],
+    ),
+    dict(
+      testcase_name="float32_rounded_end",
+      # The duration gives eight steps. The last sample rounds to the final boundary.
+      times=np.array([800027.375, 800027.625, 800027.875, 800028.125], dtype=np.float32),
+      expected_indices=[0, 0, 1, 1, 1, 2, 2, 2],
+    ),
   )
   def test_load_trajectory_npz_roundtrip(self, times, expected_indices):
     model = mujoco.MjModel.from_xml_string(

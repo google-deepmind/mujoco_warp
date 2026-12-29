@@ -5511,7 +5511,17 @@ def load_trajectory(npz_path: str, mjm: mujoco.MjModel, mjd: mujoco.MjData) -> n
     final_dt = intervals[-1] if len(intervals) else mjm.opt.timestep
     times = np.append(times, times[-1] + final_dt)
 
-  n_steps = int(np.round((times[-1] - times[0]) / mjm.opt.timestep))
-  sample_times = times[0] + (np.arange(n_steps) + 1e-7) * mjm.opt.timestep
-  ctrl_indices = np.searchsorted(times, sample_times, side="right") - 1
+  dt = mjm.opt.timestep
+  n_steps = int(np.round((times[-1] - times[0]) / dt))
+  first_step = np.rint(float(times[0]) / dt)
+  # Rebuild the float32 clock only when its start matches a model step and
+  # consecutive steps are distinguishable. Keep the tolerance for clocks crossing zero.
+  if (
+    times.dtype.type == np.float32 and times[0] >= 0 and np.spacing(times[-1]) < dt and np.float32(first_step * dt) == times[0]
+  ):
+    sample_times = ((first_step + np.arange(n_steps)) * dt).astype(times.dtype)
+  else:
+    sample_times = times[0] + (np.arange(n_steps) + 1e-7) * dt
+  # The final boundary never starts a control, even if a sample rounds up to it.
+  ctrl_indices = np.searchsorted(times[1:-1], sample_times, side="right")
   return ctrl[ctrl_indices]
