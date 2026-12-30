@@ -133,10 +133,10 @@ def width(m: types.Model) -> int:
 
 
 @wp.func
-def _constraint_graph(worldid: int, s: State) -> wp.uint64:
+def _constraint_graph(worldid: int, s: State, start: int, stride: int) -> wp.uint64:
   graph = wp.uint64(0)
   # Diagonal bits mark active trees. Off-diagonal bits join coupled trees.
-  for row in range(wp.min(s.njmax, s.nefc[worldid])):
+  for row in range(start, wp.min(s.njmax, s.nefc[worldid]), stride):
     kind = s.efc_type[worldid, row]
     if kind < 0:  # cleared row of a contact straddling njmax
       continue
@@ -165,6 +165,37 @@ def _constraint_graph(worldid: int, s: State) -> wp.uint64:
     if a >= 0 and b >= 0:
       graph |= (wp.uint64(1) << wp.uint64(8 * a + b)) | (wp.uint64(1) << wp.uint64(8 * b + a))
   return graph
+
+
+@cache_kernel
+def initial_scale(compact: bool):
+  """Exclude unconstrained trees at rest along the initial Newton direction."""
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(s: State):
+    w, lane = wp.tid()
+    if s.done[w]:
+      return
+    if wp.static(compact):
+      edges = _constraint_graph(w, s, lane, wp.block_dim())
+      graph = wp.tile_reduce(wp.bit_or, wp.tile(edges))[0]
+    sums = wp.vec3(0.0)
+    for i in range(lane, s.nv, wp.block_dim()):
+      tree = s.dof_treeid[i]
+      diag = s.M[w, s.M_rowadr[i] + s.M_rownnz[i] - 1]
+      if wp.static(compact):
+        constrained = (graph & (wp.uint64(1) << wp.uint64(9 * tree))) != wp.uint64(0)
+      else:
+        constrained = s.tree_island[w, tree] >= 0
+      # External forces or a warm start can leave an unconstrained tree in the search.
+      moving = not constrained and s.search[w, i] != 0.0
+      sums += wp.vec3(diag, wp.where(constrained, diag, 0.0), float(moving))
+    total = wp.tile_reduce(wp.add, wp.tile(sums, preserve_type=True))[0]
+    if lane == 0:
+      trace = wp.where(total[2] == 0.0 and total[1] > 0.0, total[1], total[0])
+      s.inertia_scale[w] = 1.0 / wp.max(types.MJ_MINVAL, trace)
+
+  return kernel
 
 
 @cache_kernel
@@ -215,7 +246,7 @@ def check(newton_converged: wp.Function, compact: bool, width: int):
 
       if not (grad_ok or dec_ok):
         if wp.static(compact):
-          graph = _constraint_graph(worldid, s)
+          graph = _constraint_graph(worldid, s, 0, 1)
           count = s.ntree
         else:
           count = s.nisland[worldid]

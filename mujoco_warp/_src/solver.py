@@ -12859,6 +12859,7 @@ def init_context(
   ctx: SolverContext | InverseContext,
   grad: bool = True,
   skip: wp.array | None = None,
+  defer_scale: bool = False,
 ):
   if m.opt.integrator == types.IntegratorType.DISCRETE:
     if isinstance(ctx, types.SolverContext):
@@ -12875,7 +12876,7 @@ def init_context(
       d = dataclasses.replace(d, qfrc_smooth=_get_qfrc_smooth_eff(m, d, ctx))
 
   # inverse trace of the inertia matrix (of the awake DOFs if the sleeping ones are held)
-  if isinstance(ctx, SolverContext):
+  if isinstance(ctx, SolverContext) and not defer_scale:
     launch_inertia_scale(m, d.M, ctx.inertia_scale, d.tree_awake if _hold_sleeping(m) else None)
 
   # initialize some efc arrays
@@ -13661,10 +13662,11 @@ def _solve(
     _warmstart_best(m, d, ctx, skip)
 
   # context
-  init_context(m, d, ctx, grad=False, skip=skip)
+  components = skip is None and _use_component_newton(m)
+  init_context(m, d, ctx, grad=False, skip=skip, defer_scale=components)
   ctx.component_retry = ctx.component_count = ctx.tree_component = None
-  if skip is None and _use_component_newton(m):
-    # The compact path discovers contacts at termination. General couplings need
+  if components:
+    # The compact path reads constraints directly. General couplings need
     # private labels because the world solver does not pack rows in island order.
     ctx.component_retry = wp.empty(d.nworld, dtype=int)
     if not _use_compact_components(m):
@@ -13696,6 +13698,14 @@ def _solve(
   diag_prec = None if proximal else _cg_diag_prec(m, d, ctx)
   if diag_prec is None:
     _update_gradient(m, d, ctx)
+
+  if components:
+    wp.launch_tiled(
+      component_newton.initial_scale(ctx.tree_component is None),
+      dim=d.nworld,
+      inputs=[component_newton.state(m, d, ctx, nsolving)],
+      block_dim=32,
+    )
 
   if skip is not None and _use_incremental(m, ctx):
     # A new solve computes a new search direction: invalidate the mv/jv reuse

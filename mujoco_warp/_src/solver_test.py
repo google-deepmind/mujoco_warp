@@ -479,17 +479,17 @@ class SolverTest(parameterized.TestCase):
       self.assertFalse(np.array_equal(acc[0], acc[1]))
     return refs, acc
 
-  def _independent_spheres(self, nworld, mass, general=False):
+  def _independent_spheres(self, nworld, mass, general=False, payload=0.064, timestep=0.01):
     # An unloaded tendon selects general island discovery without coupling the spheres.
     tendon = '<tendon><spatial><site site="a"/><site site="b"/></spatial></tendon>' if general else ""
     mjm, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
         <option solver="Newton" jacobian="dense" cone="elliptic" integrator="discrete"
-                gravity="0 0 0" timestep=".01" tolerance="1e-6" iterations="30" ls_iterations="10"/>
+                gravity="0 0 0" timestep="{timestep}" tolerance="1e-6" iterations="30" ls_iterations="10"/>
         <worldbody>
           <geom type="plane" size="1 1 .01" friction=".6"/>
-          <body pos="0 0 .02"><freejoint/><geom type="sphere" size=".02" mass=".064" friction=".6"/><site name="a"/></body>
+          <body pos="0 0 .02"><freejoint/><geom type="sphere" size=".02" mass="{payload}" friction=".6"/><site name="a"/></body>
           <body pos="1 0 1"><freejoint/><geom type="sphere" size=".1" mass="{mass}"/><site name="b"/></body>
         </worldbody>
         {tendon}
@@ -513,6 +513,17 @@ class SolverTest(parameterized.TestCase):
     pos[:, 9] = ([0.09996, 1.0] if touching else [1.0, 0.09996])[:nworld]
     refs, acc = self._component_forward(mjm, m, d, pos, vel)
     self._check_light_sphere(d, refs, acc)
+
+  @parameterized.product(nworld=(1, 2), general=(False, True), case=((1.808, 100), (1.809, 100), (10.0, 240)))
+  def test_component_newton_idle_linesearch(self, nworld, general, case):
+    """Idle inertia must not change acceptance of the first Newton step near the slope tolerance."""
+    idle, hz = case
+    mjm, m, d, pos, vel = self._independent_spheres(nworld, idle, general, payload=0.001, timestep=1 / hz)
+    pos[:, 2] = 0.02 - 2.4e-7
+    vel[:, :3] = [12e-6, 2.4e-6, -12e-6]
+    vel[1:, 0] *= -1
+    refs, acc = self._component_forward(mjm, m, d, pos, vel)
+    self._check_light_sphere(d, refs, acc, mass=0.001)
 
   @parameterized.parameters(1, 2)
   def test_component_newton_mixed_retries(self, nworld):
@@ -544,7 +555,7 @@ class SolverTest(parameterized.TestCase):
     self._check_light_sphere(d, refs, acc)
     np.testing.assert_allclose(acc[:, 8], [ref.qacc[8] for ref in refs], atol=1e-5, rtol=1e-5)
 
-  def _check_light_sphere(self, d, refs, acc):
+  def _check_light_sphere(self, d, refs, acc, mass=0.064):
     np.testing.assert_array_equal(d.nefc.numpy(), [ref.nefc for ref in refs])
     # Project independently because qfrc_constraint can be recovered from the gradient.
     jac, forces, smooth = d.efc.J.numpy(), d.efc.force.numpy(), d.qfrc_smooth.numpy()
@@ -553,7 +564,7 @@ class SolverTest(parameterized.TestCase):
       a = acc[world, :6]
       np.testing.assert_allclose(a, ref.qacc[:6], atol=1e-5, rtol=1e-5)
       np.testing.assert_allclose(force, ref.qfrc_constraint[:6], atol=1e-6, rtol=1e-5)
-      self.assertLess(np.linalg.norm(0.064 * a[:3] - force[:3] - smooth[world, :3]), 1e-6)
+      self.assertLess(np.linalg.norm(mass * a[:3] - force[:3] - smooth[world, :3]), 1e-6)
 
   @parameterized.parameters(1, 2)
   def test_component_newton_rejected_contact(self, nworld):
