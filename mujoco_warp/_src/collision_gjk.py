@@ -1331,6 +1331,7 @@ def _epa(
 ) -> Tuple[float, wp.vec3, wp.vec3, int]:
   """Recover penetration data from two geoms in contact given an initial polytope."""
   upper = FLOAT_MAX
+  upper_max = FLOAT_MAX
   idx = int(-1)
   pidx = int(-1)
   epsilon = wp.where(is_discrete, MIN_EPATOL, tolerance)
@@ -1355,7 +1356,7 @@ def _epa(
           lower = face_dist
 
     # face not valid, return previous face
-    if lower > upper or idx < 0:
+    if lower > upper_max or idx < 0:
       idx = pidx
       break
 
@@ -1370,6 +1371,9 @@ def _epa(
 
     # upper bound for kth iteration
     upper = wp.min(upper, wp.dot(face_normal, w))
+    # Computing the same supporting plane from its vertices can round its distance just above
+    # the support bound. Keep tied discrete faces eligible without changing the convergence test.
+    upper_max = wp.where(is_discrete, upper + MIN_EPATOL, upper)
 
     if upper - lower < epsilon:
       break
@@ -1438,7 +1442,7 @@ def _epa(
         continue
 
       face_dist = pt.face_dist[pt.nface]
-      if face_dist <= upper and (lower < 0.0 or face_dist >= lower_min):
+      if face_dist <= upper_max and (lower < 0.0 or face_dist >= lower_min):
         nvalid += 1
       else:
         pt.face[pt.nface] = _invalidate_face(pt.face[pt.nface])
