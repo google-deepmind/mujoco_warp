@@ -3566,7 +3566,115 @@ class IOTest(parameterized.TestCase):
     m = mjwarp.put_model(mjm)
     self.assertTrue(m.has_flex_ipc)
     self.assertFalse(m.has_non_ipc_flex)
+    self.assertTrue(m.has_flex_selfcollide)
+    self.assertFalse(m.has_flex_selfcollide_native)
+    self.assertFalse(m.has_flex_selfcollide_ipc)
     np.testing.assert_array_equal(m.flex_ipc.numpy(), [True])
+    d = mjwarp.make_data(mjm)
+    mjwarp.step(m, d)
+    self.assertTrue(np.all(np.isfinite(d.qpos.numpy())))
+
+    # Pure-IPC flex with static geoms skips native flex collision/EFC, while a dynamic
+    # articulated geom keeps native flex-geom flags enabled and global-IPC preserves per-flex
+    # flags for dynamic EnableBit.IPC toggling.
+    xml_static_global = """
+    <mujoco>
+      <option integrator="discrete">
+        <flag ipc="enable"/>
+      </option>
+      <worldbody>
+        <geom type="plane" size="2 2 0.1"/>
+        <geom type="box" size="0.1 0.1 0.1" pos="0 0 0.1"/>
+        <flexcomp type="grid" count="3 3 1" spacing="0.1 0.1 0.1"
+                  pos="0 0 0.195" name="cloth" dim="2" mass="1" radius="0.005"/>
+      </worldbody>
+    </mujoco>
+    """
+    mjm_sg = mujoco.MjModel.from_xml_string(xml_static_global)
+    m_sg = mjwarp.put_model(mjm_sg)
+    self.assertTrue(m_sg.has_flex_geom_contact)
+    self.assertTrue(m_sg.has_flex_elem_geom_contact)
+    self.assertTrue(m_sg.has_flex_selfcollide)
+    self.assertTrue(m_sg.has_flex_selfcollide_native)
+    self.assertFalse(m_sg.has_flex_geom_contact_ipc)
+    self.assertFalse(m_sg.has_flex_elem_geom_contact_ipc)
+    self.assertFalse(m_sg.has_flex_selfcollide_ipc)
+    d_sg = mjwarp.make_data(mjm_sg)
+    d_sg.qacc.fill_(wp.inf)
+    d_sg.nacon.fill_(-1)
+    mjwarp.forward(m_sg, d_sg)
+    self.assertEqual(d_sg.nacon.numpy()[0], 0)
+    self.assertTrue(np.all(np.isfinite(d_sg.qacc.numpy())))
+    m_sg.opt.enableflags &= ~int(mjwarp.EnableBit.IPC)
+    mjm_sg.opt.enableflags &= ~int(mujoco.mjtEnableBit.mjENBL_IPC)
+    mjd_sg = mujoco.MjData(mjm_sg)
+    mujoco.mj_forward(mjm_sg, mjd_sg)
+    d_sg.qacc.fill_(wp.inf)
+    d_sg.nacon.fill_(-1)
+    mjwarp.forward(m_sg, d_sg)
+    self.assertGreater(d_sg.nacon.numpy()[0], 0)
+    self.assertEqual(d_sg.nacon.numpy()[0], mjd_sg.ncon)
+    np.testing.assert_allclose(d_sg.qacc.numpy()[0], mjd_sg.qacc, rtol=1e-4, atol=1e-4)
+
+    xml_dynamic_geom = """
+    <mujoco>
+      <option integrator="discrete"/>
+      <worldbody>
+        <geom type="plane" size="2 2 0.1"/>
+        <body pos="0 0 0.3">
+          <joint type="slide"/>
+          <geom type="capsule" size="0.02 0.05" mass="0.1"/>
+        </body>
+        <flexcomp type="grid" count="3 3 1" spacing="0.1 0.1 0.1"
+                  pos="0 0 0.5" name="cloth" dim="2" mass="1" radius="0.005">
+          <contact ipc="true" selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    m_dyn = mjwarp.put_model(mujoco.MjModel.from_xml_string(xml_dynamic_geom))
+    self.assertTrue(m_dyn.has_flex_geom_contact)
+    self.assertTrue(m_dyn.has_flex_elem_geom_contact)
+    self.assertTrue(m_dyn.has_flex_geom_contact_ipc)
+    self.assertTrue(m_dyn.has_flex_elem_geom_contact_ipc)
+
+    # Mixed 3D trilinear IPC + 2D non-IPC flexes with static box: native elem-geom is 2D-only
+    # (has_flex_elem_geom_3d=False), while mixed flex-flex stays native under per-flex IPC.
+    xml_mixed_3d = """
+    <mujoco>
+      <option integrator="discrete"/>
+      <worldbody>
+        <geom type="box" size="0.1 0.1 0.1" pos="0 0 0.1"/>
+        <flexcomp type="box" count="2 2 2" spacing="0.1 0.1 0.1"
+                  pos="0 0 0.5" name="pad_ipc" dim="3" dof="trilinear" mass="1">
+          <contact ipc="true" selfcollide="none"/>
+        </flexcomp>
+        <flexcomp type="grid" count="2 2 1" spacing="0.1 0.1 0.1"
+                  pos="0 0 0.195" name="cloth_efc" dim="2" mass="0.4" radius="0.005">
+          <contact selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm_m3 = mujoco.MjModel.from_xml_string(xml_mixed_3d)
+    m_m3 = mjwarp.put_model(mjm_m3)
+    self.assertTrue(m_m3.has_flex_geom_contact)
+    self.assertTrue(m_m3.has_flex_elem_geom_contact)
+    self.assertFalse(m_m3.has_flex_elem_geom_3d)
+    self.assertTrue(m_m3.has_flex_flex_contact)
+    self.assertFalse(m_m3.has_flex_geom_contact_ipc)
+    self.assertFalse(m_m3.has_flex_elem_geom_contact_ipc)
+    self.assertFalse(m_m3.has_flex_elem_geom_3d_ipc)
+    self.assertFalse(m_m3.has_flex_flex_contact_ipc)
+    mjd_m3 = mujoco.MjData(mjm_m3)
+    mujoco.mj_forward(mjm_m3, mjd_m3)
+    d_m3 = mjwarp.make_data(mjm_m3)
+    d_m3.qacc.fill_(wp.inf)
+    d_m3.nacon.fill_(-1)
+    mjwarp.forward(m_m3, d_m3)
+    self.assertGreater(d_m3.nacon.numpy()[0], 0)
+    self.assertEqual(d_m3.nacon.numpy()[0], mjd_m3.ncon)
+    np.testing.assert_allclose(d_m3.qacc.numpy()[0], mjd_m3.qacc, rtol=1e-4, atol=1e-4)
 
     # Unsupported 1D flex with per-flex ipc="true" raises NotImplementedError.
     xml_1d = """
