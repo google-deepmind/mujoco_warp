@@ -5371,6 +5371,12 @@ def override_model(model: types.Model | mujoco.MjModel, overrides: dict[str, Any
     if key in mj_only_fields and isinstance(model, types.Model):
       continue
 
+    # mjw.Model stores impratio as its inverse square root
+    if key == "opt.impratio" and isinstance(model, types.Model):
+      impratio_invsqrt = 1.0 / np.sqrt(np.maximum(float(val), mujoco.mjMINVAL))
+      model.opt.impratio_invsqrt = wp.array([impratio_invsqrt], dtype=float, device=model.opt.impratio_invsqrt.device)
+      continue
+
     obj, attrs = model, key.split(".")
     for i, attr in enumerate(attrs):
       if not hasattr(obj, attr):

@@ -3923,6 +3923,35 @@ class IOTest(parameterized.TestCase):
     io.override_model(m, {"opt.solmix": "average"})
     self.assertEqual(m.opt.solmix, types.SolMix.AVERAGE)
 
+  @parameterized.parameters("4", 4.0)
+  def test_override_impratio(self, impratio):
+    """Tests that override_model sets opt.impratio on MjModel and mjw.Model."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option cone="elliptic"/>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body pos="0 0 0.09">
+            <freejoint/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    io.override_model(mjm, {"opt.impratio": impratio})
+    io.override_model(m, {"opt.impratio": impratio})
+    np.testing.assert_allclose(m.opt.impratio_invsqrt.numpy(), [0.5])
+
+    # impratio scales the friction rows of the elliptic contact
+    mujoco.mj_forward(mjm, mjd)
+    d.efc.D.fill_(wp.inf)
+    mjwarp.forward(m, d)
+    self.assertNotEqual(mjd.efc_D[0], mjd.efc_D[1])
+    _assert_eq(d.efc.D.numpy()[0, : mjd.nefc], mjd.efc_D, "efc_D")
+
   def test_h_perm_rigid_last_and_gate(self):
     """Tests static rigid-last RCM H permutation, pinned-vertex classification, and gate."""
     mjm, _, m, _ = test_data.fixture(
