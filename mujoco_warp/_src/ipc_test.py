@@ -3320,6 +3320,165 @@ class IpcTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qacc[0, jdof], qacc[1, jdof]))
 
+  @parameterized.parameters(1, 2)
+  def test_ipc_outer0_cand_reuse(self, nworld):
+    """Verifies outer == 0 candidate reuse matches C across reuse, fallback, and mixed worlds."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="Newton" iterations="100" tolerance="1e-10">
+          <flag warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="2 2 0.1"/>
+          <flexcomp name="c0" type="grid" count="2 2 1" spacing="0.04 0.04 1"
+                    radius="0.005" mass="0.04" pos="0 0 0.006">
+            <contact ipc="true" selfcollide="auto"/>
+          </flexcomp>
+          <flexcomp name="c1" type="grid" count="2 2 1" spacing="0.04 0.04 1"
+                    radius="0.005" mass="0.04" pos="0 0 0.015">
+            <contact ipc="true" selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    # World 0 moves slowly (within 0.79*(r+pb) -> reuses Call 1 on outer == 0);
+    # world 1 moves fast (exceeds margin -> falls back to full discovery on outer == 0).
+    qvel_init = np.zeros((nworld, mjm.nv), dtype=np.float32)
+    qvel_init[0, 2::3] = -0.1
+    if nworld == 2:
+      qvel_init[1, 2::3] = -5.0
+    d.qvel.assign(qvel_init)
+
+    # Direct ipc() call to inspect per-world outer == 0 reuse state (including mixed-world reuse/fallback).
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+    mjw.fwd_actuation(m, d)
+    mjw.fwd_acceleration(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
+    d.qacc.fill_(wp.inf)
+    ipc.ipc(m, d, ws)
+    qacc_direct = d.qacc.numpy().copy()
+    cand0_valid = ws.cand0_valid.numpy().copy()
+    reuse_cand0 = ws.reuse_cand0.numpy().copy()
+    outer_iter = int(ws.outer_iter.numpy()[0])
+
+    self.assertEqual(int(cand0_valid[0]), 1)
+    if outer_iter == 1:
+      self.assertEqual(int(reuse_cand0[0]), 1)
+    if nworld == 2:
+      self.assertEqual(int(cand0_valid[1]), 1)
+      self.assertEqual(int(reuse_cand0[1]), 0)
+
+    # Full eager mjw.step vs. C mujoco.mj_step parity.
+    mjw.reset_data(m, d)
+    d.qvel.assign(qvel_init)
+    mjw.step(m, d)
+    qpos_eager = d.qpos.numpy().copy()
+    qvel_eager = d.qvel.numpy().copy()
+    np.testing.assert_allclose(d.qacc.numpy(), qacc_direct, rtol=1e-5, atol=1e-5)
+
+    for w in range(nworld):
+      mjd = mujoco.MjData(mjm)
+      mjd.qvel[:] = qvel_init[w]
+      mujoco.mj_step(mjm, mjd)
+      np.testing.assert_allclose(qpos_eager[w], mjd.qpos, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(qvel_eager[w], mjd.qvel, rtol=1e-4, atol=1e-4)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(qpos_eager[0], qpos_eager[1]))
+
+    # Graph-captured mjw.step matches eager execution (exercises wp.capture_if inside capture_while on GPU).
+    mjw.reset_data(m, d)
+    d.qvel.assign(qvel_init)
+    with wp.ScopedCapture() as cap:
+      mjw.step(m, d)
+    mjw.reset_data(m, d)
+    d.qvel.assign(qvel_init)
+    wp.capture_launch(cap.graph)
+    wp.synchronize()
+    np.testing.assert_allclose(d.qpos.numpy(), qpos_eager, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(d.qvel.numpy(), qvel_eager, rtol=1e-5, atol=1e-5)
+
+  @parameterized.parameters(1, 2)
+  def test_ipc_outer0_cand_reuse_free_flight_and_overflow(self, nworld):
+    """Verifies free-flight reuse (naset == 0), BROADPHASE overflow invalidation, and non-finite fallback."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="Newton" iterations="100" tolerance="1e-10">
+          <flag warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="2 2 0.1"/>
+          <flexcomp name="cloth" type="grid" count="2 2 1" spacing="0.04 0.04 1"
+                    radius="0.005" mass="0.04" pos="0 0 0.5">
+            <contact ipc="true" selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    qvel_init = np.zeros((nworld, mjm.nv), dtype=np.float32)
+    qvel_init[0, 2::3] = -0.05
+    if nworld == 2:
+      qvel_init[1, 2::3] = -0.15
+    d.qvel.assign(qvel_init)
+
+    # Pre-set BROADPHASE overflow on world 0 only: world 0 must disable reuse, world 1 must reuse.
+    ov_init = np.zeros(nworld, dtype=np.int32)
+    ov_init[0] = int(OverflowType.BROADPHASE)
+    d.overflow.assign(ov_init)
+
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+    mjw.fwd_actuation(m, d)
+    mjw.fwd_acceleration(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
+    d.qacc.fill_(wp.inf)
+    ipc.ipc(m, d, ws)
+
+    cand0_valid = ws.cand0_valid.numpy()
+    reuse_cand0 = ws.reuse_cand0.numpy()
+    naset = ws.naset.numpy()
+    ncand = ws.ncand.numpy()
+    qacc = d.qacc.numpy()
+
+    self.assertEqual(int(cand0_valid[0]), 0)
+    self.assertEqual(int(reuse_cand0[0]), 0)
+    self.assertEqual(int(naset[0]), 0)
+    self.assertEqual(int(ncand[0]), 0)
+    if nworld == 2:
+      self.assertEqual(int(cand0_valid[1]), 1)
+      self.assertEqual(int(reuse_cand0[1]), 1)
+      self.assertEqual(int(naset[1]), 0)
+      self.assertEqual(int(ncand[1]), 0)
+
+    for w in range(nworld):
+      mjd = mujoco.MjData(mjm)
+      mjd.qvel[:] = qvel_init[w]
+      mujoco.mj_forward(mjm, mjd)
+      np.testing.assert_allclose(qacc[w], mjd.qacc, rtol=1e-5, atol=1e-5)
+
+    # Non-finite x must disable reuse cleanly via cand0_bad.
+    ws.outer_iter.zero_()
+    ws.world_done.zero_()
+    ws.cand0_valid.fill_(1)
+    ws.cand0_bad.zero_()
+    ws.fsweep.zero_()
+    x_bad = ws.xfree.numpy().copy()
+    x_bad[0, 0, 0] = np.nan
+    ws.x.assign(x_bad)
+    cc.ipc_discover_or_reuse_cand0(m, d, ws, 3.0 * ipc.IPC_GHAT, 3.0 * ipc.IPC_GHAT, ipc.IPC_GHAT)
+    self.assertEqual(int(ws.cand0_bad.numpy()[0]), 1)
+    self.assertEqual(int(ws.reuse_cand0.numpy()[0]), 0)
+    if nworld == 2:
+      self.assertEqual(int(ws.cand0_bad.numpy()[1]), 0)
+      self.assertEqual(int(ws.reuse_cand0.numpy()[1]), 1)
+
 
 if __name__ == "__main__":
   absltest.main()
