@@ -144,13 +144,14 @@ def _sleep_chains(equality: str) -> str:
 
 def _fixture(dense: bool = True, merge: bool = True, cone: int = ConeType.PYRAMIDAL):
   """Islands of every kind: single boxes, stacks (every factorization), a weld, an arm, a chain."""
-  # the chain (18 DOFs) is a group wider than a tile; the arm's first hinge is past its limit
+  # the chain (18 DOFs) is a group wider than a tile; the arm's first hinge is past its limit.
+  # Like the boxes, the chain sinks 1 mm into the floor: at zero depth contacts depend on rounding
   mjm, mjd, m, _ = test_data.fixture(
     xml="""
     <mujoco>
       <worldbody>
         <geom type="plane" size="10 10 .1"/>
-      <body name="c0" pos="8 0 .03"><freejoint/><geom type="capsule" fromto="0 0 0 .1 0 0" size=".03"/>
+      <body name="c0" pos="8 0 .029"><freejoint/><geom type="capsule" fromto="0 0 0 .1 0 0" size=".03"/>
         <body pos=".1 0 0"><joint type="hinge" axis="0 0 1"/><geom type="capsule" fromto="0 0 0 .1 0 0" size=".03"/>
         <body pos=".1 0 0"><joint type="hinge" axis="0 1 0"/><geom type="capsule" fromto="0 0 0 .1 0 0" size=".03"/>
         <body pos=".1 0 0"><joint type="hinge" axis="0 0 1"/><geom type="capsule" fromto="0 0 0 .1 0 0" size=".03"/>
@@ -383,7 +384,7 @@ class IslandSolverTest(parameterized.TestCase):
       <mujoco>
         <worldbody>
           <geom type="plane" size="10 10 .1"/>
-          <body name="c0" pos="8 0 .03"><freejoint/><geom type="capsule" fromto="0 0 0 .1 0 0" size=".03"/>
+          <body name="c0" pos="8 0 .029"><freejoint/><geom type="capsule" fromto="0 0 0 .1 0 0" size=".03"/>
             <body pos=".1 0 0"><joint type="hinge" axis="0 0 1"/><geom type="capsule" fromto="0 0 0 .1 0 0" size=".03"/>
             <body pos=".1 0 0"><joint type="hinge" axis="0 1 0"/><geom type="capsule" fromto="0 0 0 .1 0 0" size=".03"/>
             <body pos=".1 0 0"><joint type="hinge" axis="0 0 1"/><geom type="capsule" fromto="0 0 0 .1 0 0" size=".03"/>
