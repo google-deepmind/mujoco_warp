@@ -21,6 +21,7 @@ from typing import Any, Optional
 import warp as wp
 
 from mujoco_warp._src import capstan
+from mujoco_warp._src import component_newton
 from mujoco_warp._src import constraint
 from mujoco_warp._src import derivative
 from mujoco_warp._src import island
@@ -1490,6 +1491,7 @@ def linesearch_iterative_kernel_func(
   update_efc: bool,
   newton: bool,
   island: bool = False,
+  components: bool = False,
 ):
   """Factory for iterative linesearch kernel.
 
@@ -1506,6 +1508,7 @@ def linesearch_iterative_kernel_func(
     island: Problems are the island solver's groups (problem id world * ntree + group): a group's
       rows, classified by type (merged groups are not in class order), and its DOFs, a range of a
       world's island-ordered rows.
+    components: Exclude stationary constraints from the noise bound on a restricted search.
   """
   if island and (fuse_jv or update_efc):
     raise ValueError("The linesearch over island groups takes J search and updates no row forces.")
@@ -1732,6 +1735,10 @@ def linesearch_iterative_kernel_func(
               mu_scale = elliptic_mu_scale(efc_D_in[rw, efc_addr0], efc_D_in[rw, efc_addr1])
 
         if wp.static(NEWTON):
+          if wp.static(components):
+            # The primary row's quadratic includes every tangent direction.
+            if ctx_quad[2] == 0.0 and ctx_jv_in[rw, efcid] == 0.0:
+              continue
           local_lo_in += _compute_efc_eval_pt(
             efcid,
             lo_alpha_in,
@@ -1769,6 +1776,9 @@ def linesearch_iterative_kernel_func(
       else:
         # direct evaluation for pyramidal cones (no intermediate quad)
         if wp.static(NEWTON):
+          if wp.static(components):
+            if ctx_jv_in[rw, efcid] == 0.0:
+              continue
           local_lo_in += _compute_efc_eval_pt(
             efcid,
             lo_alpha_in,
@@ -2091,9 +2101,19 @@ def _linesearch_iterative_kernel(
   is_discrete: bool,
   update_efc: bool,
   newton: bool,
+  components: bool = False,
 ):
   linesearch_iterative_kernel_fn = linesearch_iterative_kernel_func(
-    ls_iterations, cone_type, fuse_jv, is_sparse, incremental, warn_overflow, is_discrete, update_efc, newton
+    ls_iterations,
+    cone_type,
+    fuse_jv,
+    is_sparse,
+    incremental,
+    warn_overflow,
+    is_discrete,
+    update_efc,
+    newton,
+    components=components,
   )
 
   # fast math only approximates div/sqrt here; keep transcendentals out of this kernel
@@ -2105,6 +2125,7 @@ def _linesearch_iterative_kernel(
     opt_ls_tolerance: wp.array[float],
     opt_impratio_invsqrt: wp.array[float],
     # Data in:
+    solver_niter_in: wp.array[int],
     ne_in: wp.array[int],
     nf_in: wp.array[int],
     nefc_in: wp.array[int],
@@ -2134,6 +2155,7 @@ def _linesearch_iterative_kernel(
     ctx_quad_in: wp.array2d[wp.vec3],
     ctx_done_in: wp.array[bool],
     problems: IslandProblems,
+    component_retry_in: wp.array[int],
     # Data out:
     qacc_out: wp.array2d[float],
     efc_force_out: wp.array2d[float],
@@ -2198,6 +2220,10 @@ def _linesearch_iterative_kernel(
       ctx_ls_exhausted_out,
       ctx_ls_remaining_out,
     )
+    if wp.static(components and incremental):
+      # A restricted step cannot rescale the gradients of the other components.
+      if tid == 0 and solver_niter_in[worldid] > 0 and component_retry_in[worldid] != 0:
+        ctx_ls_exhausted_out[worldid] = True
 
   return kernel
 
@@ -2233,6 +2259,7 @@ def _linesearch_iterative(
       is_discrete,
       _linesearch_update_efc(m, d),
       newton,
+      ctx.components is not None,
     ),
     dim=d.nworld,
     inputs=[
@@ -2240,6 +2267,7 @@ def _linesearch_iterative(
       tol,
       m.opt.ls_tolerance,
       m.opt.impratio_invsqrt,
+      d.solver_niter,
       d.ne,
       d.nf,
       d.nefc,
@@ -2268,6 +2296,7 @@ def _linesearch_iterative(
       ctx.quad,
       ctx.done,
       IslandProblems(),
+      ctx.components[0] if ctx.components is not None else None,
     ],
     outputs=[
       d.qacc,
@@ -9915,6 +9944,7 @@ def _solve_megakernel(
   block_dim: int,
   cone_sparse: bool = False,
   max_condim: int = 3,
+  component_width: int = 0,
 ):
   """Newton iterations of a world in one block: the phases of _solver_iteration in a loop."""
   NV = nv
@@ -9925,9 +9955,12 @@ def _solve_megakernel(
   CONE_SPARSE = cone_sparse
   INCREMENTAL = cone_type != types.ConeType.ELLIPTIC or cone_sparse
   mul_m = support.mul_m_kernel_func(True)
-  # no CG, and no discrete integrator, whose sleeping dofs break the Newton direction's known slope
+  components = component_width != 0
+  State = component_newton.State if components else int
+  if components:
+    check_world = component_newton.check(newton_converged, True, component_width)
   linesearch = linesearch_iterative_kernel_func(
-    ls_iterations, cone_type, True, is_sparse, INCREMENTAL, warn_overflow, False, False, True
+    ls_iterations, cone_type, True, is_sparse, INCREMENTAL, warn_overflow, components, False, True, components=components
   )
   constraint_gradient = _update_constraint_qfrc_gradient_sparse_tiled_func(nv, CONE_SPARSE)
   cone_cholesky_sparse = _update_gradient_cone_cholesky_sparse_func(nv_pad, True, max_condim)
@@ -9941,7 +9974,7 @@ def _solve_megakernel(
   cholesky_blocked = _update_gradient_cholesky_blocked_skip_unchanged_func(types.TILE_SIZE_JTDAJ_DENSE, nv_pad, nv, True)
   solve_done = _solve_done_func(warn_overflow)
   # every iteration rebuilds the Hessian when constraint state changes are not tracked
-  constraint_efc_full = _update_constraint_efc_func(False, cone_rows, False)
+  constraint_efc_full = _update_constraint_efc_func(False, cone_rows, components)
   qfrc_dense_full = _update_constraint_init_qfrc_constraint_dense_func(False, False)
   zero_grad_dot_full = _update_gradient_zero_grad_dot_func(False)
   gradient_full = _update_gradient_grad_func(False)
@@ -9993,6 +10026,7 @@ def _solve_megakernel(
     ctx_inertia_scale_in: wp.array[float],
     nlisted_in: wp.array[int],
     worlds_in: wp.array[int],
+    components_in: State,
     # Data out:
     solver_niter_out: wp.array[int],
     qacc_out: wp.array2d[float],
@@ -10032,7 +10066,10 @@ def _solve_megakernel(
     ctx_done_out: wp.array[bool],
   ):
     slot, tid = wp.tid()
-    if slot >= nlisted_in[0]:
+    if wp.static(components):
+      if ctx_done_out[slot]:
+        return
+    elif slot >= nlisted_in[0]:
       return
     if wp.static(INCREMENTAL and not IS_SPARSE):
       stage_rows = wp.tile_zeros(shape=(wp.static(STAGE_ROWS), wp.static(STAGE_WIDTH)), dtype=float, storage="shared")
@@ -10041,13 +10078,17 @@ def _solve_megakernel(
     for _iter in range(opt_iterations):
       # Read again in the loop: with a loop-invariant world index the compiler keeps every array's
       # row address in a register across iterations, which spills at the register bound.
-      worldid = worlds_in[slot]
+      worldid = slot
+      if wp.static(not components):
+        worldid = worlds_in[slot]
       # linesearch
       for dofid in range(tid, wp.static(NV), wp.block_dim()):
         if wp.static(INCREMENTAL):
           mul_m(M_mulm_rowadr, M_mulm_entry, M_in, worldid, dofid, ctx_search_out, ctx_search_unchanged_out, ctx_mv_out)
         else:
           mul_m(M_mulm_rowadr, M_mulm_entry, M_in, worldid, dofid, ctx_search_out, ctx_done_out, ctx_mv_out)
+          if wp.static(components):
+            ctx_mv_out[worldid, dofid] += components_in.efm_diag[worldid, dofid] * ctx_search_out[worldid, dofid]
       tile_sync()
       linesearch(
         wp.static(NV),
@@ -10169,14 +10210,17 @@ def _solve_megakernel(
             ctx_grad_out,
             ctx_grad_dot_out,
           )
-        # h = M + J' D J
+        # The discrete metric includes the diagonal correction in qH.
+        metric = M_in
+        if wp.static(components):
+          metric = components_in.qH
         jtdaj_dense(
           wp.static(NV),
           M_colind,
           M_colind,
           M_hinit_i,
           nefc_in,
-          M_in,
+          metric,
           efc_state_out,
           efc_J_in,
           efc_D_in,
@@ -10414,21 +10458,24 @@ def _solve_megakernel(
       tile_sync()
 
       if tid == 0:
-        solve_done(
-          opt_tolerance,
-          opt_iterations,
-          worldid,
-          ctx_inertia_scale_in,
-          ctx_grad_dot_out,
-          ctx_newton_decrement_out,
-          ctx_improvement_out,
-          ctx_alpha_out,
-          ctx_done_out,
-          solver_niter_out,
-          overflow_out,
-          nsolving_out,
-          ctx_done_out,
-        )
+        if wp.static(components):
+          check_world(worldid, components_in)
+        else:
+          solve_done(
+            opt_tolerance,
+            opt_iterations,
+            worldid,
+            ctx_inertia_scale_in,
+            ctx_grad_dot_out,
+            ctx_newton_decrement_out,
+            ctx_improvement_out,
+            ctx_alpha_out,
+            ctx_done_out,
+            solver_niter_out,
+            overflow_out,
+            nsolving_out,
+            ctx_done_out,
+          )
       tile_sync()
       if ctx_done_out[worldid]:
         break
@@ -12115,16 +12162,19 @@ def _megakernel_kernel(m: types.Model, d: types.Data, ctx: SolverContext) -> wp.
     _megakernel_block_dim(m, d),
     cone_sparse,
     max(3, int(m.nmaxcondim)) if cone_sparse else 3,
+    component_newton.width(m) if ctx.components is not None else 0,
   )
 
 
 def _solve_megakernel_launch(m: types.Model, d: types.Data, ctx: SolverContext, nsolving: wp.array, nblocks: int):
   """Runs the megakernel on the worlds still solving; at most nblocks of them are left."""
   one_tile = m.nv <= types.H_ONE_TILE_MAX
-  # the blocks take their worlds from a list, so worlds that are done cost no block
-  nlisted = wp.zeros(1, dtype=int)
-  worlds = wp.empty(d.nworld, dtype=int)
-  wp.launch(_megakernel_worlds, dim=d.nworld, inputs=[ctx.done], outputs=[nlisted, worlds])
+  # Component retries use the world index directly, avoiding a separate compaction pass.
+  nlisted, worlds = None, None
+  if ctx.components is None:
+    nlisted = wp.zeros(1, dtype=int)
+    worlds = wp.empty(d.nworld, dtype=int)
+    wp.launch(_megakernel_worlds, dim=d.nworld, inputs=[ctx.done], outputs=[nlisted, worlds])
   wp.launch_tiled(
     _megakernel_kernel(m, d, ctx),
     dim=nblocks,
@@ -12162,6 +12212,7 @@ def _solve_megakernel_launch(m: types.Model, d: types.Data, ctx: SolverContext, 
       ctx.inertia_scale,
       nlisted,
       worlds,
+      component_newton.state(m, d, ctx, nsolving) if ctx.components is not None else 0,
     ],
     outputs=[
       d.solver_niter,
@@ -12349,6 +12400,13 @@ def _solver_iteration(
       block_dim=m.block_dim.solve_search_update_cg,
     )
 
+  elif ctx.components is not None:
+    wp.launch(
+      component_newton.solve_done(newton_converged, ctx.components[2] is None, component_newton.width(m)),
+      dim=d.nworld,
+      inputs=[component_newton.state(m, d, ctx, nsolving)],
+      block_dim=32,
+    )
   else:
     wp.launch(
       _solve_done(int(m.opt.warn_overflow), proximal, record_iter_overflow),
@@ -13509,6 +13567,43 @@ def solve(
     island.compute_island_mapping(m, d)
 
 
+def _use_component_newton(m: types.Model) -> bool:
+  """Whether the dense discrete Newton solver checks independent components."""
+  return (
+    m.opt.component_newton
+    and m.opt.solver == types.SolverType.NEWTON
+    and m.opt.integrator == types.IntegratorType.DISCRETE
+    and not m.is_sparse
+    and 2 <= m.ntree <= 8
+    and not (m.opt.enableflags & (types.EnableBit.SLEEP | types.EnableBit.IPC))
+    and not (m.opt.disableflags & types.DisableBit.ISLAND)
+    and not m.opt.noslip_iterations
+    and not m.nflex
+    and not m.ncap
+    and not m.opt.deterministic
+    and m.opt.iterations > 0
+  )
+
+
+def _use_compact_components(m: types.Model) -> bool:
+  """Each constraint has fixed support on at most two trees, including welds and connects."""
+  return m.neq == m.eq_wld_adr.size + m.eq_connect_adr.size and not (m.ntendon or m.has_efm_actuator)
+
+
+def _fuse_component_tail(m: types.Model, d: types.Data, ctx: SolverContext) -> bool:
+  """The one-tile dense loop handles discrete metrics with only diagonal corrections."""
+  return (
+    ctx.components is not None
+    and ctx.components[2] is None
+    and m.opt.cone == types.ConeType.ELLIPTIC
+    and m.nv <= types.H_ONE_TILE_MAX
+    and not m.nefmK
+    and ctx.efm_con is None
+    and m.opt.graph_conditional
+    and d.qacc.device.is_cuda
+  )
+
+
 def _solve(
   m: types.Model,
   d: types.Data,
@@ -13567,6 +13662,16 @@ def _solve(
 
   # context
   init_context(m, d, ctx, grad=False, skip=skip)
+  ctx.components = None
+  if skip is None and _use_component_newton(m):
+    # The compact path discovers contacts at termination. General couplings need
+    # private labels because the world solver does not pack rows in island order.
+    count, labels = None, None
+    if not _use_compact_components(m):
+      count = wp.empty(d.nworld, dtype=int)
+      labels = wp.empty((d.nworld, m.ntree), dtype=int)
+      island.direct_dsu(m, dataclasses.replace(d, nisland=count, tree_island=labels), wp.empty_like(labels))
+    ctx.components = (wp.empty(d.nworld, dtype=int), count, labels)
 
   if ctx.nsolving is not None:
     nsolving = ctx.nsolving
@@ -13636,7 +13741,11 @@ def _solve(
         inputs=[m.opt.tolerance, ctx.inertia_scale, ctx.grad_dot, ctx.newton_decrement],
         outputs=[ctx.done, nsolving],
       )
-    if (
+    if _fuse_component_tail(m, d, ctx):
+      # Keep the first round parallel across constraints. Finish each remaining world in one block.
+      _solver_iteration(m, d, ctx, nsolving)
+      _solve_megakernel_launch(m, d, ctx, nsolving, d.nworld)
+    elif (
       m.opt.iterations != 0
       and _megakernel_supported(m)
       # as the launches per phase, the megakernel follows the context

@@ -451,6 +451,188 @@ class SolverTest(parameterized.TestCase):
       mjw.forward(m, d)
     np.testing.assert_array_equal(d.qacc.numpy(), expected)
 
+  def _component_forward(self, mjm, m, d, qpos, qvel, warmstart=None):
+    if warmstart is None:
+      warmstart = np.zeros_like(qvel)
+    refs = [mujoco.MjData(mjm) for _ in range(d.nworld)]
+    for ref, pos, vel, seed in zip(refs, qpos, qvel, warmstart):
+      ref.qpos[:] = pos
+      ref.qvel[:] = vel
+      ref.qacc_warmstart[:] = seed
+      mujoco.mj_forward(mjm, ref)
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    d.qacc_warmstart.assign(warmstart)
+    d.qacc.fill_(wp.inf)
+    d.solver_niter.fill_(-1)
+    d.nefc.fill_(-1)
+    d.efc.force.fill_(wp.inf)
+    if wp.config.verify_cuda or not d.qacc.device.is_cuda:
+      mjw.forward(m, d)
+    else:
+      with wp.ScopedCapture() as capture:
+        mjw.forward(m, d)
+      wp.capture_launch(capture.graph)
+    self.assertFalse(d.overflow.numpy().any())
+    acc = d.qacc.numpy().copy()
+    if d.nworld == 2:
+      self.assertFalse(np.array_equal(acc[0], acc[1]))
+    return refs, acc
+
+  def _independent_spheres(self, nworld, mass, general=False):
+    # An unloaded tendon selects general island discovery without coupling the spheres.
+    tendon = '<tendon><spatial><site site="a"/><site site="b"/></spatial></tendon>' if general else ""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="Newton" jacobian="dense" cone="elliptic" integrator="discrete"
+                gravity="0 0 0" timestep=".01" tolerance="1e-6" iterations="30" ls_iterations="10"/>
+        <worldbody>
+          <geom type="plane" size="1 1 .01" friction=".6"/>
+          <body pos="0 0 .02"><freejoint/><geom type="sphere" size=".02" mass=".064" friction=".6"/><site name="a"/></body>
+          <body pos="1 0 1"><freejoint/><geom type="sphere" size=".1" mass="{mass}"/><site name="b"/></body>
+        </worldbody>
+        {tendon}
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=16,
+      njmax=96,
+    )
+    pos = d.qpos.numpy().copy()
+    pos[:, 2] = 0.01996
+    vel = np.zeros((nworld, m.nv))
+    vel[:, :3] = [0.002, 0.0004, -0.002]
+    vel[1:, 0] *= -1
+    return mjm, m, d, pos, vel
+
+  @parameterized.product(nworld=(1, 2), mass=(1004.0, 2688.449), touching=(False, True), general=(False, True))
+  def test_component_newton_independent(self, nworld, mass, touching, general):
+    """An independent heavy body must not hide the residual of a light sphere (#2179)."""
+    mjm, m, d, pos, vel = self._independent_spheres(nworld, mass, general)
+    pos[:, 9] = ([0.09996, 1.0] if touching else [1.0, 0.09996])[:nworld]
+    refs, acc = self._component_forward(mjm, m, d, pos, vel)
+    self._check_light_sphere(d, refs, acc)
+
+  @parameterized.parameters(1, 2)
+  def test_component_newton_mixed_retries(self, nworld):
+    """Only the last world needs additional iterations for the light sphere."""
+    mjm, m, d, pos, vel = self._independent_spheres(nworld, 2688.449)
+    pos[:-1, 2] = 0.1
+    pos[:, 9] = 0.09996
+    refs, acc = self._component_forward(mjm, m, d, pos, vel)
+    self._check_light_sphere(d, refs, acc)
+    np.testing.assert_allclose(acc[:, 6:], [r.qacc[6:] for r in refs], rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      iters = d.solver_niter.numpy()
+      self.assertLess(iters[0], iters[1])
+
+  @parameterized.product(nworld=(1, 2), general=(False, True), warm=(False, True))
+  def test_component_newton_linesearch(self, nworld, general, warm):
+    """A moving heavy contact can stall the global line search or mask an overshoot."""
+    mjm, m, d, pos, vel = self._independent_spheres(nworld, 2688.449, general)
+    pos[:, 2] = [0.0199977923, 0.019999275][:nworld]
+    pos[:, 9] = 0.09996
+    vel[:, :3] = np.array([0.000110399094, 0.000036232184])[:nworld, None] * [1.0, 0.2, -1.0]
+    vel[:, 8] = [-0.006404004, -7.4296393][:nworld]
+    seed = None
+    if warm:
+      airborne = pos.copy()
+      airborne[:, 2] = 0.1
+      _, seed = self._component_forward(mjm, m, d, airborne, vel)
+    refs, acc = self._component_forward(mjm, m, d, pos, vel, seed)
+    self._check_light_sphere(d, refs, acc)
+    np.testing.assert_allclose(acc[:, 8], [ref.qacc[8] for ref in refs], atol=1e-5, rtol=1e-5)
+
+  def _check_light_sphere(self, d, refs, acc):
+    np.testing.assert_array_equal(d.nefc.numpy(), [ref.nefc for ref in refs])
+    # Project independently because qfrc_constraint can be recovered from the gradient.
+    jac, forces, smooth = d.efc.J.numpy(), d.efc.force.numpy(), d.qfrc_smooth.numpy()
+    for world, ref in enumerate(refs):
+      force = jac[world, : ref.nefc, :6].astype(np.float64).T @ forces[world, : ref.nefc]
+      a = acc[world, :6]
+      np.testing.assert_allclose(a, ref.qacc[:6], atol=1e-5, rtol=1e-5)
+      np.testing.assert_allclose(force, ref.qfrc_constraint[:6], atol=1e-6, rtol=1e-5)
+      self.assertLess(np.linalg.norm(0.064 * a[:3] - force[:3] - smooth[world, :3]), 1e-6)
+
+  @parameterized.parameters(1, 2)
+  def test_component_newton_rejected_contact(self, nworld):
+    """A cleared row from a rejected contact must not connect the two spheres."""
+    mjm, m, d, pos, vel = self._independent_spheres(nworld, 2688.449)
+    _, expected = self._component_forward(mjm, m, d, pos, vel)
+    np.testing.assert_array_equal(d.nefc.numpy(), 3)
+    # Reproduce the cleared tail of a partial contact. The last contact slot is unrelated.
+    d.nefc.fill_(4)
+    d.efc.type[:, 3:4].fill_(-1)
+    d.efc.id[:, 3:4].fill_(-1)
+    d.efc.D[:, 3:4].zero_()
+    d.efc.aref[:, 3:4].zero_()
+    d.contact.geom[-1:].fill_(wp.vec2i(1, 2))
+    d.qacc_warmstart.zero_()
+    d.qacc.fill_(wp.inf)
+    solver.solve(m, d)
+    np.testing.assert_allclose(d.qacc.numpy(), expected, rtol=1e-5, atol=1e-5)
+
+  @parameterized.parameters(1, 2)
+  def test_component_newton_coupled(self, nworld):
+    """A weld couples both trees into a single component, preserving the world stop."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option solver="Newton" jacobian="dense" integrator="discrete" gravity="0 0 0"/>
+        <worldbody>
+          <body name="a"><freejoint/><geom type="sphere" size=".1" mass=".2"/></body>
+          <body name="b" pos="1 0 0"><freejoint/><geom type="sphere" size=".1" mass="2"/></body>
+        </worldbody>
+        <equality><weld body1="a" body2="b"/></equality>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    vel = np.zeros((nworld, m.nv))
+    vel[:, 1] = 0.1 * np.arange(1, nworld + 1)
+    self.assertTrue(m.opt.component_newton)
+    pos = d.qpos.numpy().copy()
+    refs, acc = self._component_forward(mjm, m, d, pos, vel)
+    iters = d.solver_niter.numpy().copy()
+    m.opt.component_newton = False
+    _, expected = self._component_forward(mjm, m, d, pos, vel)
+    np.testing.assert_array_equal(d.solver_niter.numpy(), iters)
+    np.testing.assert_allclose(acc, expected, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(acc, [r.qacc for r in refs], rtol=1e-5, atol=1e-5)
+
+  @parameterized.product(nworld=(1, 2), ntree=(2, 4, 8))
+  def test_component_newton_contact_graph(self, nworld, ntree):
+    """The heavy sphere joins the contact chain only in the second world."""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="Newton" jacobian="dense" cone="elliptic" integrator="discrete"
+                gravity="0 0 0" timestep=".01" tolerance="1e-6" iterations="30"/>
+        <worldbody>
+          <geom type="plane" size="1 1 .01"/>
+          <replicate count="{ntree - 1}" offset=".03996 0 0">
+            <body pos="0 0 .01996"><freejoint/><geom type="sphere" size=".02" mass=".064"/></body>
+          </replicate>
+          <body pos="1 0 .01996"><freejoint/><geom type="sphere" size=".02" mass="2688.449"/></body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=32,
+      njmax=128,
+    )
+    pos = d.qpos.numpy().copy()
+    if nworld == 2:
+      pos[1, 0::7] = np.r_[0, ntree - 1 : 0 : -1] * 0.03996
+    vel = np.zeros((nworld, m.nv))
+    vel[:, :3] = [0.002, 0.0004, -0.002]
+    refs, acc = self._component_forward(mjm, m, d, pos, vel)
+    np.testing.assert_array_equal(d.nefc.numpy(), [ref.nefc for ref in refs])
+    np.testing.assert_array_equal(d.solver_niter.numpy(), [ref.solver_niter.max() for ref in refs])
+    expected = np.stack([ref.qacc for ref in refs])
+    np.testing.assert_allclose(acc.reshape(-1, 6)[:, :3], expected.reshape(-1, 6)[:, :3], rtol=1e-5, atol=1e-5)
+
   def test_newton_decrement_termination(self):
     """Newton stops when only its local model predicts convergence."""
     solver_niter = wp.zeros(1, dtype=int)
