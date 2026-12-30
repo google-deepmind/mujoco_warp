@@ -3416,8 +3416,9 @@ class SolverContext:
   quad_changed_count: wp.array[int]
   inertia_scale: wp.array[float]
   nsolving: Optional[wp.array] = None
-  # Component retry index and optional DSU island counts and labels.
-  components: Optional[tuple[wp.array, wp.array | None, wp.array | None]] = None
+  component_retry: Optional[wp.array] = None
+  component_count: Optional[wp.array] = None
+  tree_component: Optional[wp.array] = None
   qfrc_smooth_eff: Optional[wp.array] = None
   # discrete integrator effective-metric scratch built before the solver loop, which may run
   # inside wp.capture_while where memory cannot be allocated (None otherwise)

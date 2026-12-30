@@ -82,7 +82,6 @@ class State:
 
 
 def state(m: types.Model, d: types.Data, ctx: types.SolverContext, nsolving: wp.array) -> State:
-  retry, count, labels = ctx.components
   s = State()
   s.nv = m.nv
   s.ntree = m.ntree
@@ -99,12 +98,12 @@ def state(m: types.Model, d: types.Data, ctx: types.SolverContext, nsolving: wp.
   s.M_rownnz = m.M_rownnz
   s.M_rowadr = m.M_rowadr
   s.nefc = d.nefc
-  s.nisland = count
+  s.nisland = ctx.component_count
   s.M = d.M
   s.contact_geom = d.contact.geom
   s.efc_type = d.efc.type
   s.efc_id = d.efc.id
-  s.tree_island = labels
+  s.tree_island = ctx.tree_component
   s.njmax = d.njmax
   s.warn_overflow = int(m.opt.warn_overflow)
   s.grad_dot = ctx.grad_dot
@@ -116,7 +115,7 @@ def state(m: types.Model, d: types.Data, ctx: types.SolverContext, nsolving: wp.
   s.overflow = d.overflow
   s.nsolving = nsolving
   s.done = ctx.done
-  s.retry = retry
+  s.retry = ctx.component_retry
   s.inertia_scale = ctx.inertia_scale
   s.search = ctx.search
   s.search_dot = ctx.search_dot
@@ -131,6 +130,41 @@ def width(m: types.Model) -> int:
   """Group DOFs only when every tree has the same small size."""
   size = m.Minv_block_dofmax
   return size if 0 < size <= 8 and m.nv == size * m.ntree else 1
+
+
+@wp.func
+def _constraint_graph(worldid: int, s: State) -> wp.uint64:
+  graph = wp.uint64(0)
+  # Diagonal bits mark active trees. Off-diagonal bits join coupled trees.
+  for row in range(wp.min(s.njmax, s.nefc[worldid])):
+    kind = s.efc_type[worldid, row]
+    if kind < 0:  # cleared row of a contact straddling njmax
+      continue
+    idx = s.efc_id[worldid, row]
+    b = int(-1)
+    if kind == types.ConstraintType.EQUALITY:
+      body0 = s.eq_obj1id[idx]
+      body1 = s.eq_obj2id[idx]
+      if s.eq_objtype[idx] == types.ObjType.SITE:
+        body0 = s.site_bodyid[body0]
+        body1 = s.site_bodyid[body1]
+      a = s.body_treeid[body0]
+      b = s.body_treeid[body1]
+    elif kind == types.ConstraintType.FRICTION_DOF:
+      a = s.dof_treeid[idx]
+    elif kind == types.ConstraintType.LIMIT_JOINT:
+      a = s.dof_treeid[s.jnt_dofadr[idx]]
+    else:
+      pair = s.contact_geom[idx]
+      a = s.body_treeid[s.geom_bodyid[pair[0]]]
+      b = s.body_treeid[s.geom_bodyid[pair[1]]]
+    if a >= 0:
+      graph |= wp.uint64(1) << wp.uint64(9 * a)
+    if b >= 0:
+      graph |= wp.uint64(1) << wp.uint64(9 * b)
+    if a >= 0 and b >= 0:
+      graph |= (wp.uint64(1) << wp.uint64(8 * a + b)) | (wp.uint64(1) << wp.uint64(8 * b + a))
+  return graph
 
 
 @cache_kernel
@@ -179,39 +213,12 @@ def check(newton_converged: wp.Function, compact: bool, width: int):
         if not (grad_ok or dec_ok):
           break
 
-      if not (grad_ok or dec_ok) and wp.static(compact):
-        # Diagonal bits mark active trees. Off-diagonal bits join coupled trees.
-        for row in range(wp.min(s.njmax, s.nefc[worldid])):
-          kind = s.efc_type[worldid, row]
-          if kind < 0:  # cleared row of a contact straddling njmax
-            continue
-          idx = s.efc_id[worldid, row]
-          b = int(-1)
-          if kind == types.ConstraintType.EQUALITY:
-            body0 = s.eq_obj1id[idx]
-            body1 = s.eq_obj2id[idx]
-            if s.eq_objtype[idx] == types.ObjType.SITE:
-              body0 = s.site_bodyid[body0]
-              body1 = s.site_bodyid[body1]
-            a = s.body_treeid[body0]
-            b = s.body_treeid[body1]
-          elif kind == types.ConstraintType.FRICTION_DOF:
-            a = s.dof_treeid[idx]
-          elif kind == types.ConstraintType.LIMIT_JOINT:
-            a = s.dof_treeid[s.jnt_dofadr[idx]]
-          else:
-            pair = s.contact_geom[idx]
-            a = s.body_treeid[s.geom_bodyid[pair[0]]]
-            b = s.body_treeid[s.geom_bodyid[pair[1]]]
-          if a >= 0:
-            graph |= wp.uint64(1) << wp.uint64(9 * a)
-          if b >= 0:
-            graph |= wp.uint64(1) << wp.uint64(9 * b)
-          if a >= 0 and b >= 0:
-            graph |= (wp.uint64(1) << wp.uint64(8 * a + b)) | (wp.uint64(1) << wp.uint64(8 * b + a))
-        count = s.ntree
-      elif not (grad_ok or dec_ok):
-        count = s.nisland[worldid]
+      if not (grad_ok or dec_ok):
+        if wp.static(compact):
+          graph = _constraint_graph(worldid, s)
+          count = s.ntree
+        else:
+          count = s.nisland[worldid]
 
     # Retry indices are one-based. Advance past a component whose own search found no descent.
     first = previous

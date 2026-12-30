@@ -2259,7 +2259,7 @@ def _linesearch_iterative(
       is_discrete,
       _linesearch_update_efc(m, d),
       newton,
-      ctx.components is not None,
+      ctx.component_retry is not None,
     ),
     dim=d.nworld,
     inputs=[
@@ -2296,7 +2296,7 @@ def _linesearch_iterative(
       ctx.quad,
       ctx.done,
       IslandProblems(),
-      ctx.components[0] if ctx.components is not None else None,
+      ctx.component_retry,
     ],
     outputs=[
       d.qacc,
@@ -12162,7 +12162,7 @@ def _megakernel_kernel(m: types.Model, d: types.Data, ctx: SolverContext) -> wp.
     _megakernel_block_dim(m, d),
     cone_sparse,
     max(3, int(m.nmaxcondim)) if cone_sparse else 3,
-    component_newton.width(m) if ctx.components is not None else 0,
+    component_newton.width(m) if ctx.component_retry is not None else 0,
   )
 
 
@@ -12171,7 +12171,7 @@ def _solve_megakernel_launch(m: types.Model, d: types.Data, ctx: SolverContext, 
   one_tile = m.nv <= types.H_ONE_TILE_MAX
   # Component retries use the world index directly, avoiding a separate compaction pass.
   nlisted, worlds = None, None
-  if ctx.components is None:
+  if ctx.component_retry is None:
     nlisted = wp.zeros(1, dtype=int)
     worlds = wp.empty(d.nworld, dtype=int)
     wp.launch(_megakernel_worlds, dim=d.nworld, inputs=[ctx.done], outputs=[nlisted, worlds])
@@ -12212,7 +12212,7 @@ def _solve_megakernel_launch(m: types.Model, d: types.Data, ctx: SolverContext, 
       ctx.inertia_scale,
       nlisted,
       worlds,
-      component_newton.state(m, d, ctx, nsolving) if ctx.components is not None else 0,
+      component_newton.state(m, d, ctx, nsolving) if ctx.component_retry is not None else 0,
     ],
     outputs=[
       d.solver_niter,
@@ -12400,9 +12400,9 @@ def _solver_iteration(
       block_dim=m.block_dim.solve_search_update_cg,
     )
 
-  elif ctx.components is not None:
+  elif ctx.component_retry is not None:
     wp.launch(
-      component_newton.solve_done(newton_converged, ctx.components[2] is None, component_newton.width(m)),
+      component_newton.solve_done(newton_converged, ctx.tree_component is None, component_newton.width(m)),
       dim=d.nworld,
       inputs=[component_newton.state(m, d, ctx, nsolving)],
       block_dim=32,
@@ -13593,8 +13593,8 @@ def _use_compact_components(m: types.Model) -> bool:
 def _fuse_component_tail(m: types.Model, d: types.Data, ctx: SolverContext) -> bool:
   """The one-tile dense loop handles discrete metrics with only diagonal corrections."""
   return (
-    ctx.components is not None
-    and ctx.components[2] is None
+    ctx.component_retry is not None
+    and ctx.tree_component is None
     and m.opt.cone == types.ConeType.ELLIPTIC
     and m.nv <= types.H_ONE_TILE_MAX
     and not m.nefmK
@@ -13662,16 +13662,16 @@ def _solve(
 
   # context
   init_context(m, d, ctx, grad=False, skip=skip)
-  ctx.components = None
+  ctx.component_retry = ctx.component_count = ctx.tree_component = None
   if skip is None and _use_component_newton(m):
     # The compact path discovers contacts at termination. General couplings need
     # private labels because the world solver does not pack rows in island order.
-    count, labels = None, None
+    ctx.component_retry = wp.empty(d.nworld, dtype=int)
     if not _use_compact_components(m):
       count = wp.empty(d.nworld, dtype=int)
       labels = wp.empty((d.nworld, m.ntree), dtype=int)
       island.direct_dsu(m, dataclasses.replace(d, nisland=count, tree_island=labels), wp.empty_like(labels))
-    ctx.components = (wp.empty(d.nworld, dtype=int), count, labels)
+      ctx.component_count, ctx.tree_component = count, labels
 
   if ctx.nsolving is not None:
     nsolving = ctx.nsolving
