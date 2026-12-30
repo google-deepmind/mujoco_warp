@@ -1492,6 +1492,7 @@ def linesearch_iterative_kernel_func(
   newton: bool,
   island: bool = False,
   components: bool = False,
+  split: bool = False,
 ):
   """Factory for iterative linesearch kernel.
 
@@ -1509,6 +1510,7 @@ def linesearch_iterative_kernel_func(
       rows, classified by type (merged groups are not in class order), and its DOFs, a range of a
       world's island-ordered rows.
     components: Exclude stationary constraints from the noise bound on a restricted search.
+    split: Search each independent contact tree separately on the first Newton iteration.
   """
   if island and (fuse_jv or update_efc):
     raise ValueError("The linesearch over island groups takes J search and updates no row forces.")
@@ -1521,6 +1523,7 @@ def linesearch_iterative_kernel_func(
   UPDATE_EFC = update_efc
   NEWTON = newton
   ISLAND = island
+  Problems = component_newton.State if split else IslandProblems
 
   # Select specialized helper functions based on cone type
   if IS_ELLIPTIC:
@@ -1570,7 +1573,7 @@ def linesearch_iterative_kernel_func(
     ctx_jv_in: wp.array2d[float],
     ctx_quad_in: wp.array2d[wp.vec3],
     ctx_done_in: wp.array[bool],
-    problems: IslandProblems,
+    problems: Problems,
     # Data out:
     qacc_out: wp.array2d[float],
     efc_force_out: wp.array2d[float],
@@ -1598,6 +1601,14 @@ def linesearch_iterative_kernel_func(
     dw = worldid
     dofadr = int(0)
     dofend = nv
+    if wp.static(split):
+      tree = problems.slot
+      if tree >= 0:
+        ro = problems.bounds[worldid, 2 * tree]
+        ne = ro
+        nefc = problems.bounds[worldid, 2 * tree + 1]
+        dofadr = problems.tree_dofadr[tree]
+        dofend = dofadr + problems.tree_dofnum[tree]
     if wp.static(ISLAND):
       ro = problems.rowadr[worldid]
       dw = worldid // problems.ntree
@@ -1621,7 +1632,7 @@ def linesearch_iterative_kernel_func(
             jv = _sparse_row_dot(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, rw, efcid, ctx_search_in)
           else:
             jv = float(0.0)
-            for i in range(nv):
+            for i in range(dofadr, dofend):
               jv += efc_J_in[rw, efcid, i] * ctx_search_in[rw, i]
           ctx_jv_out[rw, efcid] = jv
 
@@ -1669,8 +1680,13 @@ def linesearch_iterative_kernel_func(
 
     # quad_gauss = [0, search.T @ Ma - search.T @ qfrc_smooth, 0.5 * search.T @ mv] + equality
     local_gauss = wp.vec2(0.0)
+    local_stats = wp.vec3(0.0)
     for dofid in range(dofadr + tid, dofend, wp.block_dim()):
       search = ctx_search_in[dw, dofid]
+      if wp.static(split):
+        if tree >= 0:
+          diag = problems.M[dw, problems.M_rowadr[dofid] + problems.M_rownnz[dofid] - 1]
+          local_stats += wp.vec3(diag, search * search, -search * problems.grad[dw, dofid])
       local_gauss += wp.vec2(
         search * (efc_Ma_out[dw, dofid] - qfrc_smooth_in[dw, dofid]),
         0.5 * search * ctx_mv_in[dw, dofid],
@@ -1809,6 +1825,11 @@ def linesearch_iterative_kernel_func(
       lo_in_rows = wp.vec3(initial6_sum[2], initial6_sum[3], initial6_sum[4])
 
       newton_decrement = ctx_newton_decrement_in[worldid]
+      if wp.static(split):
+        if tree >= 0:
+          stats = wp.tile_reduce(wp.add, wp.tile(local_stats, preserve_type=True))[0]
+          gtol = tolerance * ls_tolerance * wp.sqrt(stats[1]) * stats[0]
+          newton_decrement = stats[2]
       if wp.static(ISLAND):
         # the decrement at the factorization: the gradient is grad_scale times its own since
         p0 = wp.vec3(0.0, -newton_decrement * grad_scale, newton_decrement)
@@ -2102,7 +2123,9 @@ def _linesearch_iterative_kernel(
   update_efc: bool,
   newton: bool,
   components: bool = False,
+  split: bool = False,
 ):
+  Problems = component_newton.State if split else IslandProblems
   linesearch_iterative_kernel_fn = linesearch_iterative_kernel_func(
     ls_iterations,
     cone_type,
@@ -2114,6 +2137,7 @@ def _linesearch_iterative_kernel(
     update_efc,
     newton,
     components=components,
+    split=split,
   )
 
   # fast math only approximates div/sqrt here; keep transcendentals out of this kernel
@@ -2154,7 +2178,7 @@ def _linesearch_iterative_kernel(
     ctx_jv_in: wp.array2d[float],
     ctx_quad_in: wp.array2d[wp.vec3],
     ctx_done_in: wp.array[bool],
-    problems: IslandProblems,
+    problems: Problems,
     component_retry_in: wp.array[int],
     # Data out:
     qacc_out: wp.array2d[float],
@@ -2172,54 +2196,66 @@ def _linesearch_iterative_kernel(
     ctx_ls_remaining_out: wp.array[float],
   ):
     worldid, tid = wp.tid()
-    linesearch_iterative_kernel_fn(
-      nv,
-      opt_tolerance,
-      opt_ls_tolerance,
-      opt_impratio_invsqrt,
-      ne_in,
-      nf_in,
-      nefc_in,
-      qfrc_smooth_in,
-      contact_friction_in,
-      contact_dim_in,
-      contact_efc_address_in,
-      efc_type_in,
-      efc_id_in,
-      efc_J_rownnz_in,
-      efc_J_rowadr_in,
-      efc_J_colind_in,
-      efc_J_in,
-      efc_D_in,
-      efc_frictionloss_in,
-      njmax_in,
-      worldid,
-      tid,
-      ctx_inertia_scale_in,
-      ctx_grad_scale_in,
-      ctx_newton_decrement_in,
-      ctx_search_unchanged_in,
-      ctx_Jaref_in,
-      ctx_search_in,
-      ctx_search_dot_in,
-      ctx_mv_in,
-      ctx_jv_in,
-      ctx_quad_in,
-      ctx_done_in,
-      problems,
-      qacc_out,
-      efc_force_out,
-      efc_state_out,
-      efc_Ma_out,
-      overflow_out,
-      ctx_Jaref_out,
-      ctx_jv_out,
-      ctx_quad_out,
-      ctx_improvement_out,
-      ctx_alpha_out,
-      ctx_ls_exhausted_out,
-      ctx_ls_remaining_out,
-    )
+    count = int(1)
+    if wp.static(split):
+      if ctx_done_in[worldid]:
+        return
+      mask = problems.split_mask[worldid]
+      if mask != 0 and solver_niter_in[worldid] == 0:
+        count = problems.ntree
+    for slot in range(count):
+      if wp.static(split):
+        if count > 1 and (mask & (1 << slot)) == 0:
+          continue
+        problems.slot = wp.where(count > 1, slot, -1)
+      linesearch_iterative_kernel_fn(
+        nv,
+        opt_tolerance,
+        opt_ls_tolerance,
+        opt_impratio_invsqrt,
+        ne_in,
+        nf_in,
+        nefc_in,
+        qfrc_smooth_in,
+        contact_friction_in,
+        contact_dim_in,
+        contact_efc_address_in,
+        efc_type_in,
+        efc_id_in,
+        efc_J_rownnz_in,
+        efc_J_rowadr_in,
+        efc_J_colind_in,
+        efc_J_in,
+        efc_D_in,
+        efc_frictionloss_in,
+        njmax_in,
+        worldid,
+        tid,
+        ctx_inertia_scale_in,
+        ctx_grad_scale_in,
+        ctx_newton_decrement_in,
+        ctx_search_unchanged_in,
+        ctx_Jaref_in,
+        ctx_search_in,
+        ctx_search_dot_in,
+        ctx_mv_in,
+        ctx_jv_in,
+        ctx_quad_in,
+        ctx_done_in,
+        problems,
+        qacc_out,
+        efc_force_out,
+        efc_state_out,
+        efc_Ma_out,
+        overflow_out,
+        ctx_Jaref_out,
+        ctx_jv_out,
+        ctx_quad_out,
+        ctx_improvement_out,
+        ctx_alpha_out,
+        ctx_ls_exhausted_out,
+        ctx_ls_remaining_out,
+      )
     if wp.static(components and incremental):
       # A restricted step cannot rescale the gradients of the other components.
       if tid == 0 and solver_niter_in[worldid] > 0 and component_retry_in[worldid] != 0:
@@ -2248,6 +2284,7 @@ def _linesearch_iterative(
   # zeroing sleeping dofs breaks H @ search = -grad
   newton = m.opt.solver == types.SolverType.NEWTON and not (is_discrete and (m.opt.enableflags & types.EnableBit.SLEEP))
   tol = m.opt.tolerance if tolerance is None else tolerance
+  split = ctx.component_rows is not None
   wp.launch_tiled(
     _linesearch_iterative_kernel(
       m.opt.ls_iterations,
@@ -2260,6 +2297,7 @@ def _linesearch_iterative(
       _linesearch_update_efc(m, d),
       newton,
       ctx.component_retry is not None,
+      split,
     ),
     dim=d.nworld,
     inputs=[
@@ -2295,7 +2333,7 @@ def _linesearch_iterative(
       ctx.jv,
       ctx.quad,
       ctx.done,
-      IslandProblems(),
+      component_newton.state(m, d, ctx, None) if split else IslandProblems(),
       ctx.component_retry,
     ],
     outputs=[
@@ -13665,10 +13703,15 @@ def _solve(
   components = skip is None and _use_component_newton(m)
   init_context(m, d, ctx, grad=False, skip=skip, defer_scale=components)
   ctx.component_retry = ctx.component_count = ctx.tree_component = None
+  ctx.component_rows = ctx.component_mask = None
   if components:
     # The compact path reads constraints directly. General couplings need
     # private labels because the world solver does not pack rows in island order.
     ctx.component_retry = wp.empty(d.nworld, dtype=int)
+    # Contact rows alone cannot reveal couplings through the discrete effective mass.
+    if not _use_incremental(m, ctx) and not (m.has_tendon_stiffness or m.has_tendon_damping or m.has_efm_actuator):
+      ctx.component_rows = wp.empty((d.nworld, 2 * m.ntree), dtype=int)
+      ctx.component_mask = wp.empty(d.nworld, dtype=int)
     if not _use_compact_components(m):
       count = wp.empty(d.nworld, dtype=int)
       labels = wp.empty((d.nworld, m.ntree), dtype=int)
@@ -13701,7 +13744,7 @@ def _solve(
 
   if components:
     wp.launch_tiled(
-      component_newton.initial_scale(ctx.tree_component is None),
+      component_newton.initial_scale(ctx.tree_component is None, ctx.component_rows is not None),
       dim=d.nworld,
       inputs=[component_newton.state(m, d, ctx, nsolving)],
       block_dim=32,

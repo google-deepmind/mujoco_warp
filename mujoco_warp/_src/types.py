@@ -3419,6 +3419,8 @@ class SolverContext:
   component_retry: Optional[wp.array] = None
   component_count: Optional[wp.array] = None
   tree_component: Optional[wp.array] = None
+  component_rows: Optional[wp.array] = None
+  component_mask: Optional[wp.array] = None
   qfrc_smooth_eff: Optional[wp.array] = None
   # discrete integrator effective-metric scratch built before the solver loop, which may run
   # inside wp.capture_while where memory cannot be allocated (None otherwise)

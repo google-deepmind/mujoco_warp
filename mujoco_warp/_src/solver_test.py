@@ -514,16 +514,22 @@ class SolverTest(parameterized.TestCase):
     refs, acc = self._component_forward(mjm, m, d, pos, vel)
     self._check_light_sphere(d, refs, acc)
 
-  @parameterized.product(nworld=(1, 2), general=(False, True), case=((1.808, 100), (1.809, 100), (10.0, 240)))
-  def test_component_newton_idle_linesearch(self, nworld, general, case):
-    """Idle inertia must not change acceptance of the first Newton step near the slope tolerance."""
+  @parameterized.product(
+    nworld=(1, 2), general=(False, True), touching=(False, True), case=((1.808, 100), (1.809, 100), (10.0, 240))
+  )
+  def test_component_newton_independent_linesearch(self, nworld, general, touching, case):
+    """An independent tree must not change the first line search near the slope tolerance."""
     idle, hz = case
     mjm, m, d, pos, vel = self._independent_spheres(nworld, idle, general, payload=0.001, timestep=1 / hz)
     pos[:, 2] = 0.02 - 2.4e-7
+    if touching:
+      pos[:, 9] = 0.1 - 2.4e-7
+      pos[1:, 9] = 1.0
     vel[:, :3] = [12e-6, 2.4e-6, -12e-6]
     vel[1:, 0] *= -1
     refs, acc = self._component_forward(mjm, m, d, pos, vel)
     self._check_light_sphere(d, refs, acc, mass=0.001)
+    np.testing.assert_allclose(acc[:, 6:], [ref.qacc[6:] for ref in refs], rtol=1e-5, atol=1e-5)
 
   @parameterized.parameters(1, 2)
   def test_component_newton_mixed_retries(self, nworld):

@@ -60,6 +60,11 @@ class State:
   efc_type: wp.array2d[int]
   efc_id: wp.array2d[int]
   tree_island: wp.array2d[int]
+  bounds: wp.array2d[int]
+  tree_dofadr: wp.array[int]
+  tree_dofnum: wp.array[int]
+  split_mask: wp.array[int]
+  slot: int
   njmax: int
   warn_overflow: int
   grad_dot: wp.array[float]
@@ -104,6 +109,10 @@ def state(m: types.Model, d: types.Data, ctx: types.SolverContext, nsolving: wp.
   s.efc_type = d.efc.type
   s.efc_id = d.efc.id
   s.tree_island = ctx.tree_component
+  s.bounds = ctx.component_rows
+  s.tree_dofadr = m.tree_dofadr
+  s.tree_dofnum = m.tree_dofnum
+  s.split_mask = ctx.component_mask
   s.njmax = d.njmax
   s.warn_overflow = int(m.opt.warn_overflow)
   s.grad_dot = ctx.grad_dot
@@ -168,7 +177,7 @@ def _constraint_graph(worldid: int, s: State, start: int, stride: int) -> wp.uin
 
 
 @cache_kernel
-def initial_scale(compact: bool):
+def initial_scale(compact: bool, split: bool):
   """Exclude unconstrained trees at rest along the initial Newton direction."""
 
   @wp.kernel(module="unique", enable_backward=False)
@@ -194,6 +203,42 @@ def initial_scale(compact: bool):
     if lane == 0:
       trace = wp.where(total[2] == 0.0 and total[1] > 0.0, total[1], total[0])
       s.inertia_scale[w] = 1.0 / wp.max(types.MJ_MINVAL, trace)
+    if wp.static(split):
+      mask = int(0)
+      # Split only when each tree owns one contiguous run of contact rows.
+      n = s.nefc[w]
+      if n <= wp.min(s.njmax, 32) and total[2] == 0.0:
+        owners = wp.tile_zeros(shape=32, dtype=int, storage="shared")
+        bits = int(0)
+        for row in range(lane, 32, wp.block_dim()):
+          tree = int(-1)
+          if row < n and s.efc_type[w, row] >= types.ConstraintType.CONTACT_FRICTIONLESS:
+            pair = s.contact_geom[s.efc_id[w, row]]
+            a = s.body_treeid[s.geom_bodyid[pair[0]]]
+            b = s.body_treeid[s.geom_bodyid[pair[1]]]
+            if a < 0 or b < 0 or a == b:
+              tree = wp.max(a, b)
+          wp.tile_scatter_add(owners, row, tree, row < n)
+          if tree >= 0:
+            bits |= 1 << tree
+          elif row < n:
+            bits = -1
+        active = wp.tile_reduce(wp.bit_or, wp.tile(bits))[0]
+        starts = int(0)
+        for row in range(lane, n, wp.block_dim()):
+          if row == 0 or owners[row - 1] != owners[row]:
+            starts += 1
+        runs = wp.tile_sum(wp.tile(starts))[0]
+        if active > 0 and runs > 1 and runs == wp.bit_count(active):
+          mask = active
+          for row in range(lane, n, wp.block_dim()):
+            tree = owners[row]
+            if row == 0 or owners[row - 1] != tree:
+              s.bounds[w, 2 * tree] = row
+            if row + 1 == n or owners[row + 1] != tree:
+              s.bounds[w, 2 * tree + 1] = row + 1
+      if lane == 0:
+        s.split_mask[w] = mask
 
   return kernel
 
@@ -211,13 +256,19 @@ def check(newton_converged: wp.Function, compact: bool, width: int):
     previous = int(0)
     if s.solver_niter[worldid] > 0:
       previous = s.retry[worldid]
-    done = previous != 0 or newton_converged(
-      tol,
-      s.inertia_scale[worldid],
-      alpha,
-      s.improvement[worldid],
-      s.grad_dot[worldid],
-      s.newton_decrement[worldid],
+    # A split step has no single alpha or improvement. Check its components directly.
+    split = s.split_mask.shape[0] > 0 and s.solver_niter[worldid] == 0 and s.split_mask[worldid] != 0
+    done = (
+      split
+      or previous != 0
+      or newton_converged(
+        tol,
+        s.inertia_scale[worldid],
+        alpha,
+        s.improvement[worldid],
+        s.grad_dot[worldid],
+        s.newton_decrement[worldid],
+      )
     )
     graph = wp.uint64(0)
     count = int(0)
