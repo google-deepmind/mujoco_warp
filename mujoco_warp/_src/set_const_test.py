@@ -1334,6 +1334,35 @@ class SetConstTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(rbound[0], rbound[1]))
 
+  @parameterized.parameters(
+    ("geom_aabb", {"geom_size": 2, "geom_rbound": 2}),
+    ("geom_rbound", {"geom_size": 2, "geom_aabb": 2}),
+    ("geom_size", {"geom_dataid": 2, "geom_aabb": 2, "geom_rbound": 2}),
+  )
+  def test_set_const_geom_bound_shared_row(self, name, batch_sizes):
+    """Test that worlds with their own geom sizes cannot share a row of bounds."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <asset>
+        <hfield name="terrain" nrow="2" ncol="2" size="1 1 .5 .1"/>
+      </asset>
+      <worldbody>
+        <geom type="hfield" hfield="terrain"/>
+        <body>
+          <freejoint/>
+          <geom size=".1"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=2,
+      batch_sizes=batch_sizes,
+    )
+
+    with self.assertRaisesRegex(ValueError, f"{name} has batch size 1 but needs 2"):
+      mjwarp.set_const(m, d)
+
   def test_set_const_ignores_contacts(self):
     """Test actuator_acc0 of an adhesion actuator does not depend on the contacts in d."""
     mjm, mjd, m, d = test_data.fixture(
