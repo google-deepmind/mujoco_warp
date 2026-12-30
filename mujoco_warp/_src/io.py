@@ -5409,6 +5409,8 @@ def override_model(model: types.Model | mujoco.MjModel, overrides: dict[str, Any
             val &= ~int(enum_cls[name])
           else:
             val |= int(enum_cls[name])
+        # keep the type of the field (e.g. BroadphaseType)
+        val = typ(val)
       elif typ is bool and isinstance(val, str):
         # special case: "true", "TRUE", "false", "FALSE" etc.
         if val.upper() not in ("TRUE", "FALSE"):

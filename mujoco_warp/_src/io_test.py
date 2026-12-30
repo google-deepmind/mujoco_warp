@@ -3898,6 +3898,28 @@ class IOTest(parameterized.TestCase):
     io.override_model(m, {"opt.fricmix": "min"})
     self.assertEqual(m.opt.fricmix, types.FricMix.MIN)
 
+  def test_override_enum_type(self):
+    """Tests that string overrides keep the enum type of opt.broadphase and broadphase_filter."""
+    _, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom size="0.1"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    io.override_model(m, ["opt.broadphase=sap_tile", "opt.broadphase_filter=plane|sphere"])
+    self.assertIsInstance(m.opt.broadphase, types.BroadphaseType)
+    self.assertEqual(m.opt.broadphase, types.BroadphaseType.SAP_TILE)
+    self.assertIsInstance(m.opt.broadphase_filter, types.BroadphaseFilter)
+    self.assertEqual(m.opt.broadphase_filter, types.BroadphaseFilter.PLANE | types.BroadphaseFilter.SPHERE)
+
+    io.override_model(m, ["opt.broadphase_filter=~sphere"])
+    self.assertIsInstance(m.opt.broadphase_filter, types.BroadphaseFilter)
+    self.assertEqual(m.opt.broadphase_filter, types.BroadphaseFilter.PLANE)
+
   @parameterized.parameters(
     ("average", types.SolMix.AVERAGE, "mjSOLMIX_AVERAGE"),
     ("series", types.SolMix.SERIES, "mjSOLMIX_SERIES"),
