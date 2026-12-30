@@ -2216,8 +2216,8 @@ def advance(
   history.insert_ctrl_history(m, d)
   sensor.advance_sensor_history(m, d, sensordata_delay=sensordata_delay)
 
-  # advance activations
-  if m.na:
+  # advance activations (left untouched when actuation is disabled, as in mj_advance)
+  if m.na and not (m.opt.disableflags & DisableBit.ACTUATION):
     wp.launch(
       _next_activation(bool(m.opt.disableactuator)),
       dim=(d.nworld, m.nactuator),

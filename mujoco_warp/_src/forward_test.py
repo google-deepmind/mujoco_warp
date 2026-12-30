@@ -365,6 +365,54 @@ class ForwardTest(parameterized.TestCase):
       _assert_eq(d.qvel.numpy()[0], mjd.qvel, "qvel")
       _assert_eq(d.qpos.numpy()[0], mjd.qpos, "qpos")
 
+  @parameterized.product(
+    integrator=(IntegratorType.EULER, IntegratorType.RK4, IntegratorType.IMPLICITFAST),
+    nworld=(1, 2),
+  )
+  def test_actuation_disabled_act(self, integrator, nworld):
+    """Tests that activations are not advanced or clamped when actuation is disabled."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint name="arm" damping="0.2"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <intvelocity joint="arm" kp="15" kv="1" actrange="-0.1 0.1"/>
+          <general joint="arm" dyntype="filterexact" dynprm="0.08" gainprm="4"/>
+          <dcmotor joint="arm" motorconst="0.05" resistance="2" controller="5 50 0.2 0 0.01 0" input="pos"/>
+        </actuator>
+        <keyframe>
+          <key qpos="0.08" qvel="-0.12" act="0.3 0.25 0.4" ctrl="0.6 -0.5 0.4"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      overrides={"opt.integrator": integrator, "opt.disableflags": DisableBit.ACTUATION},
+      nworld=nworld,
+    )
+
+    # activations outside actrange and the dcmotor integral limit, different per world
+    act = np.array([[0.3, 0.25, 0.4], [-0.5, 0.1, -0.2]])[:nworld]
+    d.act.assign(act)
+
+    for _ in range(3):
+      mjw.step(m, d)
+
+    for worldid in range(nworld):
+      mujoco.mj_resetDataKeyframe(mjm, mjd, 0)
+      mjd.act[:] = act[worldid]
+      mujoco.mj_step(mjm, mjd, 3)
+      _assert_eq(mjd.act, act[worldid], f"mjd.act (world {worldid})")
+      _assert_eq(d.act.numpy()[worldid], mjd.act, f"act (world {worldid})")
+      _assert_eq(d.qpos.numpy()[worldid], mjd.qpos, f"qpos (world {worldid})")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.act.numpy()[0], d.act.numpy()[1]))
+
   def test_fwd_acceleration(self):
     _, mjd, m, d = test_data.fixture("humanoid/humanoid.xml", qvel_noise=0.01, ctrl_noise=0.1)
 
