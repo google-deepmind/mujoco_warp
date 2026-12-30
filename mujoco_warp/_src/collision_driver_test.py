@@ -1710,6 +1710,61 @@ class CollisionTest(parameterized.TestCase):
       np.testing.assert_allclose(pos[worldid == i], mjd.contact.pos, atol=1e-7)
       np.testing.assert_allclose(frame[worldid == i], mjd.contact.frame, atol=1e-4)
 
+  @parameterized.parameters(1, 2)
+  def test_box_mesh_epa_upper_bound(self, nworld):
+    """Rounding must not prune the closest face when its distance ties an earlier support bound."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option ccd_iterations="35" ccd_tolerance="1e-6"><flag multiccd="disable"/></option>
+        <asset>
+          <mesh name="chip" vertex="-.003 -.014 -.043  -.003 -.014 .043  .003 -.014 -.043  .003 -.014 .043
+                                    -.003  .014 -.043  -.003  .014 .043  .003  .014 -.043  .003  .014 .043"/>
+        </asset>
+        <worldbody>
+          <body><freejoint/><geom type="box" size=".15 .107 .012"/></body>
+          <body><freejoint/><geom type="mesh" mesh="chip" gap=".002"/></body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    # A vertex projects inside the box face. Losing that face changes the depth from 252 to 124 um.
+    mjd.qpos[:] = [
+      -1.1757257985,
+      -1.5072388643,
+      1.0996475057,
+      -0.4649748349,
+      -0.6595921109,
+      0.0713690491,
+      0.5862108059,
+      -1.1583088819,
+      -1.5872391203,
+      1.0981414130,
+      -0.2964882710,
+      -0.1108611652,
+      0.0556202446,
+      0.9469482011,
+    ]
+    qpos = np.tile(mjd.qpos, (nworld, 1))
+    qpos[1:, 0] += 0.6
+    d.qpos.assign(qpos)
+    mjw.fwd_kinematics(m, d)
+    d.nacon.fill_(-1)
+    d.contact.worldid.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    mjw.collision(m, d)
+
+    ncon = d.nacon.numpy()[0]
+    self.assertEqual(ncon, 1)
+    worldid = d.contact.worldid.numpy()[:ncon]
+    self.assertEqual(worldid[0], 0)
+    for i in range(nworld):
+      mjd.qpos[:] = qpos[i]
+      mujoco.mj_forward(mjm, mjd)
+      self.assertEqual(mjd.ncon, int(i == 0))
+      np.testing.assert_allclose(d.contact.dist.numpy()[:ncon][worldid == i], mjd.contact.dist, atol=1e-6)
+
   def test_box_mesh_gjk_tuned_direction(self):
     """Matches MuJoCo for a mesh resting on a table-sized box, where GJK tunes its direction.
 
