@@ -1565,6 +1565,61 @@ class ForwardTest(parameterized.TestCase):
         err_msg=f"step {i} qvel mismatch between {integrator} and MuJoCo",
       )
 
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.product(
+    integrator=(IntegratorType.IMPLICIT, IntegratorType.IMPLICITFAST),
+    nworld=(1, 2),
+  )
+  def test_standalone_free_body_implicit_fluid_coef(self, integrator, nworld):
+    """Verify standalone free body implicit step scales fluid derivative by geom_fluid coef."""
+    mjm, mjd, m_warp, d_warp = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.05" density="5" viscosity="0.05" wind="1 -0.5 0.3"/>
+        <worldbody>
+          <body pos="0.1 -0.2 0.5" euler="20 -30 40">
+            <freejoint/>
+            <geom size="0.05" mass="0.5"/>
+            <geom type="ellipsoid" size="0.15 0.25 0.4" mass="0.5" pos="0.04 -0.02 0.03"
+                  euler="15 -25 35" fluidshape="ellipsoid"/>
+            <geom type="ellipsoid" size="0.12 0.08 0.22" mass="0.5" pos="-0.03 0.05 -0.02"
+                  euler="-20 10 -30" fluidshape="ellipsoid"/>
+          </body>
+        </worldbody>
+        <keyframe>
+          <key qpos="0.1 -0.2 0.5 1 0 0 0" qvel="1 -0.5 0.8 5 -3 2"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+      overrides={"opt.integrator": integrator},
+      batch_sizes={"geom_fluid": nworld},
+    )
+    geom_fluid = np.tile(mjm.geom_fluid, (nworld, 1, 1))
+    geom_fluid[0, 1, 0] = 2.3
+    geom_fluid[0, 2, 0] = 0.0
+    if nworld == 2:
+      geom_fluid[1, 1, 0] = 0.6
+      geom_fluid[1, 2, 0] = 1.7
+    m_warp.geom_fluid.assign(geom_fluid)
+
+    d_warp.qacc.fill_(wp.inf)
+    mjw.step(m_warp, d_warp)
+    qvel_warp = d_warp.qvel.numpy()
+
+    for w in range(nworld):
+      mjm.geom_fluid[:] = geom_fluid[w]
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = mjd.qpos
+      mjd_w.qvel[:] = mjd.qvel
+      mujoco.mj_step(mjm, mjd_w)
+      _assert_eq(qvel_warp[w], mjd_w.qvel, f"qvel ({integrator}, world {w})")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(qvel_warp[0], qvel_warp[1]))
+
   @parameterized.parameters(IntegratorType.IMPLICIT, IntegratorType.IMPLICITFAST)
   def test_free_root_massless_fluid_child(self, integrator):
     """Verify free root with massless welded child carrying fluid geom matches MuJoCo."""

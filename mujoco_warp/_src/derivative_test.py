@@ -2386,6 +2386,87 @@ class DerivativeTest(parameterized.TestCase):
     else:
       _assert_eq(mjw_out, mj_out, name)
 
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.product(
+    integrator=(mujoco.mjtIntegrator.mjINT_IMPLICITFAST, mujoco.mjtIntegrator.mjINT_DISCRETE),
+    nworld=(1, 2),
+  )
+  def test_ellipsoid_fluid_interaction_coef(self, integrator, nworld):
+    """Tests ellipsoid fluid derivative scaling by geom_fluid interaction coef."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.01" density="100" viscosity="0.05" wind="1 -0.5 0.3"/>
+        <worldbody>
+          <body>
+            <joint axis="0 1 0"/>
+            <geom size="0.05" mass="0.5"/>
+            <geom type="ellipsoid" size="0.08 0.16 0.3" pos="0.03 -0.02 0.04"
+                  euler="15 -25 35" fluidshape="ellipsoid"/>
+            <geom type="ellipsoid" size="0.12 0.07 0.22" pos="-0.04 0.05 -0.02"
+                  euler="-20 10 -30" fluidshape="ellipsoid"/>
+            <body pos="0.2 0 0">
+              <joint axis="1 0 0"/>
+              <geom size="0.05" mass="0.5"/>
+              <geom type="ellipsoid" size="0.09 0.18 0.25" pos="0 0.04 -0.12"
+                    euler="25 15 -10" fluidshape="ellipsoid"/>
+            </body>
+          </body>
+        </worldbody>
+        <keyframe>
+          <key qvel="1.5 -1.3"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+      overrides={"opt.integrator": integrator},
+      batch_sizes={"geom_fluid": nworld},
+    )
+    geom_fluid = np.tile(mjm.geom_fluid, (nworld, 1, 1))
+    geom_fluid[0, 1, 0] = 2.3
+    geom_fluid[0, 2, 0] = 0.0
+    geom_fluid[0, 4, 0] = 0.7
+    if nworld == 2:
+      geom_fluid[1, 1, 0] = 0.6
+      geom_fluid[1, 2, 0] = 1.7
+      geom_fluid[1, 4, 0] = 2.1
+    m.geom_fluid.assign(geom_fluid)
+
+    if integrator == mujoco.mjtIntegrator.mjINT_IMPLICITFAST:
+      out = wp.full(d.M.shape, wp.inf, dtype=float)
+      mjw.deriv_smooth_vel(m, d, out)
+      out_np = out.numpy()
+      for w in range(nworld):
+        mjm.geom_fluid[:] = geom_fluid[w]
+        mjd_w = mujoco.MjData(mjm)
+        mjd_w.qpos[:] = mjd.qpos
+        mjd_w.qvel[:] = mjd.qvel
+        mujoco.mj_step(mjm, mjd_w)
+        mjw_out = np.zeros((m.nv, m.nv))
+        mujoco.mju_sym2dense(mjw_out, out_np[w].astype(np.float64), mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
+        mj_qDeriv = np.zeros((mjm.nv, mjm.nv))
+        mujoco.mju_sparse2dense(mj_qDeriv, mjd_w.qDeriv, mjm.D_rownnz, mjm.D_rowadr, mjm.D_colind)
+        mj_M = np.zeros((mjm.nv, mjm.nv))
+        mujoco.mju_sym2dense(mj_M, mjd_w.M, mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
+        _assert_eq(mjw_out, mj_M - mjm.opt.timestep * mj_qDeriv, f"M - dt * qDeriv (world {w})")
+      if nworld == 2:
+        self.assertFalse(np.allclose(out_np[0], out_np[1]))
+    else:
+      d.efm_fluid.fill_(wp.inf)
+      mjw.forward(m, d)
+      efm_np = d.efm_fluid.numpy()
+      for w in range(nworld):
+        mjm.geom_fluid[:] = geom_fluid[w]
+        mjd_w = mujoco.MjData(mjm)
+        mjd_w.qpos[:] = mjd.qpos
+        mjd_w.qvel[:] = mjd.qvel
+        mujoco.mj_forward(mjm, mjd_w)
+        _assert_eq(efm_np[w], mjd_w.efm_fluid, f"efm_fluid (world {w})")
+      if nworld == 2:
+        self.assertFalse(np.allclose(efm_np[0], efm_np[1]))
+
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
