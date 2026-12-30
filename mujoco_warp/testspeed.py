@@ -124,6 +124,13 @@ def _print_trace(trace, indent):
     _print_trace(sub_trace, indent + 1)
 
 
+def _bucket_stats(values, num_buckets: int) -> list[list[float]]:
+  """Summarize per-step measurements as (mean, std, min, max) over at most num_buckets buckets."""
+  # a rollout with fewer steps than buckets gets one bucket per step
+  buckets = np.array_split(np.array(values), min(num_buckets, len(values)))
+  return [[np.mean(b), np.std(b), np.min(b), np.max(b)] for b in buckets]
+
+
 def _print_table(matrix, headers, title):
   """Print a matrix in a tabular format."""
   num_cols = len(headers)
@@ -322,29 +329,11 @@ Total converged worlds: {nconverged} / {d.nworld}""")
       _print_trace(trace, 0)
 
     if _MEASURE_ALLOC.value:
-      idx = 0
-      nacon_matrix, nefc_matrix = [], []
-      for i in range(_NUM_BUCKETS.value):
-        size = cli.NSTEP.value // _NUM_BUCKETS.value + (i < (cli.NSTEP.value % _NUM_BUCKETS.value))
-        nacon_arr = np.array(nacon[idx : idx + size])
-        nefc_arr = np.array(nefc[idx : idx + size])
-        nacon_matrix.append([np.mean(nacon_arr), np.std(nacon_arr), np.min(nacon_arr), np.max(nacon_arr)])
-        nefc_matrix.append([np.mean(nefc_arr), np.std(nefc_arr), np.min(nefc_arr), np.max(nefc_arr)])
-        idx += size
-
-      _print_table(nacon_matrix, ("mean", "std", "min", "max"), "nacon alloc")
-      _print_table(nefc_matrix, ("mean", "std", "min", "max"), "nefc alloc")
+      _print_table(_bucket_stats(nacon, _NUM_BUCKETS.value), ("mean", "std", "min", "max"), "nacon alloc")
+      _print_table(_bucket_stats(nefc, _NUM_BUCKETS.value), ("mean", "std", "min", "max"), "nefc alloc")
 
     if _MEASURE_SOLVER.value:
-      idx = 0
-      matrix = []
-      for i in range(_NUM_BUCKETS.value):
-        size = cli.NSTEP.value // _NUM_BUCKETS.value + (i < (cli.NSTEP.value % _NUM_BUCKETS.value))
-        arr = np.array(solver_niter[idx : idx + size])
-        matrix.append([np.mean(arr), np.std(arr), np.min(arr), np.max(arr)])
-        idx += size
-
-      _print_table(matrix, ("mean", "std", "min", "max"), "solver niter")
+      _print_table(_bucket_stats(solver_niter, _NUM_BUCKETS.value), ("mean", "std", "min", "max"), "solver niter")
 
     if _MEMORY.value:
       device_mem = device.total_memory if device.is_cuda else 0
