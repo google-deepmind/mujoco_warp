@@ -1479,6 +1479,21 @@ def _ls_pack_3alphas(lo: wp.vec3, hi: wp.vec3, mid: wp.vec3) -> wp.mat33:
   return wp.mat33(lo[0], hi[0], mid[0], lo[1], hi[1], mid[1], lo[2], hi[2], mid[2])
 
 
+# Each four-lane group can exit the bracket loop independently. Its shuffle
+# mask must exclude other trees, including groups with no active contact.
+@wp.func_native(
+  snippet="""
+#if defined(__CUDA_ARCH__)
+unsigned mask = 15u << (threadIdx.x & 28);
+v += __shfl_xor_sync(mask, v, 2);
+v += __shfl_xor_sync(mask, v, 1);
+#endif
+return v;
+"""
+)
+def _tree_sum(v: float) -> float: ...
+
+
 @functools.lru_cache(maxsize=None)
 def linesearch_iterative_kernel_func(
   ls_iterations: int,
@@ -1601,14 +1616,24 @@ def linesearch_iterative_kernel_func(
     dw = worldid
     dofadr = int(0)
     dofend = nv
+    # Up to eight trees share a warp. Only trees rejecting the full step enter the bracket loop.
+    lane = tid
+    stride = wp.block_dim()
+    independent = False
     if wp.static(split):
-      tree = problems.slot
-      if tree >= 0:
-        ro = problems.bounds[worldid, 2 * tree]
-        ne = ro
-        nefc = problems.bounds[worldid, 2 * tree + 1]
-        dofadr = problems.tree_dofadr[tree]
-        dofend = dofadr + problems.tree_dofnum[tree]
+      independent = problems.slot >= 0
+      if independent:
+        stride = wp.min(4, wp.block_dim())
+        tree = problems.slot + tid // stride
+        lane = tid % stride
+        nefc = 0
+        if tree < problems.ntree and (problems.split_mask[worldid] & (1 << tree)) != 0:
+          ro = problems.bounds[worldid, 2 * tree]
+          ne = ro
+          nefc = problems.bounds[worldid, 2 * tree + 1]
+          dofadr = problems.tree_dofadr[tree]
+          dofend = dofadr + problems.tree_dofnum[tree]
+
     if wp.static(ISLAND):
       ro = problems.rowadr[worldid]
       dw = worldid // problems.ntree
@@ -1627,7 +1652,7 @@ def linesearch_iterative_kernel_func(
       if wp.static(INCREMENTAL):
         recompute_jv = not ctx_search_unchanged_in[worldid]
       if recompute_jv:
-        for efcid in range(ro + tid, nefc, wp.block_dim()):
+        for efcid in range(ro + lane, nefc, stride):
           if wp.static(IS_SPARSE):
             jv = _sparse_row_dot(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, rw, efcid, ctx_search_in)
           else:
@@ -1645,7 +1670,7 @@ def linesearch_iterative_kernel_func(
       # elliptic-only config values
       impratio_invsqrt = opt_impratio_invsqrt[dw % opt_impratio_invsqrt.shape[0]]
 
-      for efcid in range(ro + tid, nefc, wp.block_dim()):
+      for efcid in range(ro + lane, nefc, stride):
         # Only compute and store quad for CONTACT_ELLIPTIC (needs inter-row data)
         if efc_type_in[rw, efcid] == types.ConstraintType.CONTACT_ELLIPTIC:
           conid = efc_id_in[rw, efcid]
@@ -1672,6 +1697,10 @@ def linesearch_iterative_kernel_func(
 
       tile_sync()  # ensure all quads are written before reading
 
+    # Empty groups still participate in the Jv and cone barriers above.
+    if independent and nefc == 0:
+      return
+
     # gtol (tolerance values loaded here, deferred from kernel start)
     tolerance = opt_tolerance[dw % opt_tolerance.shape[0]]
     ls_tolerance = opt_ls_tolerance[dw % opt_ls_tolerance.shape[0]]
@@ -1681,10 +1710,10 @@ def linesearch_iterative_kernel_func(
     # quad_gauss = [0, search.T @ Ma - search.T @ qfrc_smooth, 0.5 * search.T @ mv] + equality
     local_gauss = wp.vec2(0.0)
     local_stats = wp.vec3(0.0)
-    for dofid in range(dofadr + tid, dofend, wp.block_dim()):
+    for dofid in range(dofadr + lane, dofend, stride):
       search = ctx_search_in[dw, dofid]
       if wp.static(split):
-        if tree >= 0:
+        if independent:
           diag = problems.M[dw, problems.M_rowadr[dofid] + problems.M_rownnz[dofid] - 1]
           local_stats += wp.vec3(diag, search * search, -search * problems.grad[dw, dofid])
       local_gauss += wp.vec2(
@@ -1695,7 +1724,7 @@ def linesearch_iterative_kernel_func(
     eq_end = ne
     if wp.static(ISLAND):
       eq_end = nefc
-    for efcid in range(ro + tid, eq_end, wp.block_dim()):
+    for efcid in range(ro + lane, eq_end, stride):
       if wp.static(ISLAND):
         if efc_type_in[rw, efcid] != types.ConstraintType.EQUALITY:
           continue
@@ -1718,7 +1747,7 @@ def linesearch_iterative_kernel_func(
     # p0 (Newton: lo_in and the row cost at alpha = 0) via reduction over non-equality constraints
     local_p0 = wp.vec3(0.0)
     local_lo_in = wp.vec4(0.0)
-    for efcid in range(ne + tid, nefc, wp.block_dim()):
+    for efcid in range(ne + lane, nefc, stride):
       rne = ne
       rnf = nf
       if wp.static(ISLAND):
@@ -1820,14 +1849,21 @@ def linesearch_iterative_kernel_func(
     lo_in_rows = wp.vec3(0.0)
     if wp.static(NEWTON):
       initial6 = types.vec6(local_gauss[0], local_gauss[1], local_lo_in[0], local_lo_in[1], local_lo_in[2], local_lo_in[3])
-      initial6_sum = wp.tile_reduce(wp.add, wp.tile(initial6, preserve_type=True))[0]
+      initial6_sum = initial6
+      if independent:
+        for j in range(6):
+          initial6_sum[j] = _tree_sum(initial6[j])
+      else:
+        initial6_sum = wp.tile_reduce(wp.add, wp.tile(initial6, preserve_type=True))[0]
       ctx_quad_gauss = wp.vec3(0.0, initial6_sum[0], initial6_sum[1])
       lo_in_rows = wp.vec3(initial6_sum[2], initial6_sum[3], initial6_sum[4])
 
       newton_decrement = ctx_newton_decrement_in[worldid]
       if wp.static(split):
-        if tree >= 0:
-          stats = wp.tile_reduce(wp.add, wp.tile(local_stats, preserve_type=True))[0]
+        if independent:
+          stats = wp.vec3(0.0)
+          for j in range(3):
+            stats[j] = _tree_sum(local_stats[j])
           gtol = tolerance * ls_tolerance * wp.sqrt(stats[1]) * stats[0]
           newton_decrement = stats[2]
       if wp.static(ISLAND):
@@ -1865,7 +1901,7 @@ def linesearch_iterative_kernel_func(
       lo_in = wp.vec3(0.0)
 
       if not ls_converged:
-        for efcid in range(ne + tid, nefc, wp.block_dim()):
+        for efcid in range(ne + lane, nefc, stride):
           rne = ne
           rnf = nf
           if wp.static(ISLAND):
@@ -1950,7 +1986,7 @@ def linesearch_iterative_kernel_func(
         local_hi = wp.vec3(0.0)
         local_mid = wp.vec3(0.0)
 
-        for efcid in range(ne + tid, nefc, wp.block_dim()):
+        for efcid in range(ne + lane, nefc, stride):
           rne = ne
           rnf = nf
           if wp.static(ISLAND):
@@ -2022,8 +2058,13 @@ def linesearch_iterative_kernel_func(
         # reduce with packed mat33 (3 vec3s into columns: col0=lo, col1=hi, col2=mid)
         # this is faster than 3 vec3 reductions because it avoids synchronization barriers
         local_combined = _ls_pack_3alphas(local_lo, local_hi, local_mid)
-        combined_tile = wp.tile(local_combined, preserve_type=True)
-        result = wp.tile_reduce(wp.add, combined_tile)[0]
+        result = local_combined
+        if independent:
+          for j in range(3):
+            for k in range(3):
+              result[j, k] = _tree_sum(local_combined[j, k])
+        else:
+          result = wp.tile_reduce(wp.add, wp.tile(local_combined, preserve_type=True))[0]
 
         # extract columns back to vec3s and add quad_gauss contributions
         gauss_lo, gauss_hi, gauss_mid = _eval_pt_3alphas(ctx_quad_gauss, lo_next_alpha, hi_next_alpha, mid_alpha)
@@ -2051,7 +2092,7 @@ def linesearch_iterative_kernel_func(
           break
 
     # qacc and Ma update
-    for dofid in range(dofadr + tid, dofend, wp.block_dim()):
+    for dofid in range(dofadr + lane, dofend, stride):
       qacc_out[dw, dofid] += alpha * ctx_search_in[dw, dofid]
       efc_Ma_out[dw, dofid] += alpha * ctx_mv_in[dw, dofid]
       if wp.static(ISLAND):
@@ -2059,7 +2100,7 @@ def linesearch_iterative_kernel_func(
         problems.frc[dw, dofid] = 0.0
 
     # Jaref update
-    for efcid in range(ro + tid, nefc, wp.block_dim()):
+    for efcid in range(ro + lane, nefc, stride):
       ctx_Jaref_out[rw, efcid] += alpha * ctx_jv_in[rw, efcid]
 
       if wp.static(UPDATE_EFC):
@@ -2084,9 +2125,10 @@ def linesearch_iterative_kernel_func(
         efc_force_out[rw, efcid] = force
         efc_state_out[rw, efcid] = state
 
-    if tid == 0:
-      ctx_improvement_out[worldid] = improvement
-      ctx_alpha_out[worldid] = alpha
+    if lane == 0:
+      if not independent:
+        ctx_improvement_out[worldid] = improvement
+        ctx_alpha_out[worldid] = alpha
       if wp.static(INCREMENTAL):
         # (for the island, problems.grad_scale)
         ctx_ls_remaining_out[worldid] = wp.where(accepted, 0.0, ctx_grad_scale_in[worldid] - alpha)
@@ -2203,10 +2245,9 @@ def _linesearch_iterative_kernel(
       mask = problems.split_mask[worldid]
       if mask != 0 and solver_niter_in[worldid] == 0:
         count = problems.ntree
-    for slot in range(count):
+    # A CPU block has one lane and visits the same trees sequentially.
+    for slot in range(0, count, wp.max(1, wp.block_dim() // 4)):
       if wp.static(split):
-        if count > 1 and (mask & (1 << slot)) == 0:
-          continue
         problems.slot = wp.where(count > 1, slot, -1)
       linesearch_iterative_kernel_fn(
         nv,
@@ -2285,6 +2326,10 @@ def _linesearch_iterative(
   newton = m.opt.solver == types.SolverType.NEWTON and not (is_discrete and (m.opt.enableflags & types.EnableBit.SLEEP))
   tol = m.opt.tolerance if tolerance is None else tolerance
   split = ctx.component_rows is not None
+  block_dim = m.block_dim.linesearch_iterative
+  if split:
+    # Shuffles require complete four-lane groups. The CPU reduction uses one lane.
+    block_dim = 4 * max(1, (block_dim + 3) // 4) if d.qacc.device.is_cuda else 1
   wp.launch_tiled(
     _linesearch_iterative_kernel(
       m.opt.ls_iterations,
@@ -2350,7 +2395,7 @@ def _linesearch_iterative(
       ctx.ls_exhausted,
       ctx.ls_remaining,
     ],
-    block_dim=m.block_dim.linesearch_iterative,
+    block_dim=block_dim,
   )
 
 

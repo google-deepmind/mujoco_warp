@@ -185,29 +185,11 @@ def initial_scale(compact: bool, split: bool):
     w, lane = wp.tid()
     if s.done[w]:
       return
-    if wp.static(compact):
-      edges = _constraint_graph(w, s, lane, wp.block_dim())
-      graph = wp.tile_reduce(wp.bit_or, wp.tile(edges))[0]
-    sums = wp.vec3(0.0)
-    for i in range(lane, s.nv, wp.block_dim()):
-      tree = s.dof_treeid[i]
-      diag = s.M[w, s.M_rowadr[i] + s.M_rownnz[i] - 1]
-      if wp.static(compact):
-        constrained = (graph & (wp.uint64(1) << wp.uint64(9 * tree))) != wp.uint64(0)
-      else:
-        constrained = s.tree_island[w, tree] >= 0
-      # External forces or a warm start can leave an unconstrained tree in the search.
-      moving = not constrained and s.search[w, i] != 0.0
-      sums += wp.vec3(diag, wp.where(constrained, diag, 0.0), float(moving))
-    total = wp.tile_reduce(wp.add, wp.tile(sums, preserve_type=True))[0]
-    if lane == 0:
-      trace = wp.where(total[2] == 0.0 and total[1] > 0.0, total[1], total[0])
-      s.inertia_scale[w] = 1.0 / wp.max(types.MJ_MINVAL, trace)
     if wp.static(split):
       mask = int(0)
       # Split only when each tree owns one contiguous run of contact rows.
       n = s.nefc[w]
-      if n <= wp.min(s.njmax, 32) and total[2] == 0.0:
+      if n <= wp.min(s.njmax, 32):
         owners = wp.tile_zeros(shape=32, dtype=int, storage="shared")
         bits = int(0)
         for row in range(lane, 32, wp.block_dim()):
@@ -237,8 +219,33 @@ def initial_scale(compact: bool, split: bool):
               s.bounds[w, 2 * tree] = row
             if row + 1 == n or owners[row + 1] != tree:
               s.bounds[w, 2 * tree + 1] = row + 1
-      if lane == 0:
-        s.split_mask[w] = mask
+      # The line search computes its own scale when every tree participates.
+      if mask == (1 << s.ntree) - 1:
+        if lane == 0:
+          s.split_mask[w] = mask
+          s.inertia_scale[w] = 1.0
+        return
+
+    if wp.static(compact):
+      edges = _constraint_graph(w, s, lane, wp.block_dim())
+      graph = wp.tile_reduce(wp.bit_or, wp.tile(edges))[0]
+    sums = wp.vec3(0.0)
+    for i in range(lane, s.nv, wp.block_dim()):
+      tree = s.dof_treeid[i]
+      diag = s.M[w, s.M_rowadr[i] + s.M_rownnz[i] - 1]
+      if wp.static(compact):
+        constrained = (graph & (wp.uint64(1) << wp.uint64(9 * tree))) != wp.uint64(0)
+      else:
+        constrained = s.tree_island[w, tree] >= 0
+      # External forces or a warm start can leave an unconstrained tree in the search.
+      moving = not constrained and s.search[w, i] != 0.0
+      sums += wp.vec3(diag, wp.where(constrained, diag, 0.0), float(moving))
+    total = wp.tile_reduce(wp.add, wp.tile(sums, preserve_type=True))[0]
+    if lane == 0:
+      trace = wp.where(total[2] == 0.0 and total[1] > 0.0, total[1], total[0])
+      s.inertia_scale[w] = 1.0 / wp.max(types.MJ_MINVAL, trace)
+      if wp.static(split):
+        s.split_mask[w] = wp.where(total[2] == 0.0, mask, 0)
 
   return kernel
 
@@ -252,12 +259,12 @@ def check(newton_converged: wp.Function, compact: bool, width: int):
     if s.done[worldid]:
       return
     tol = s.opt_tolerance[worldid % s.opt_tolerance.shape[0]]
-    alpha = s.alpha[worldid]
     previous = int(0)
     if s.solver_niter[worldid] > 0:
       previous = s.retry[worldid]
     # A split step has no single alpha or improvement. Check its components directly.
     split = s.split_mask.shape[0] > 0 and s.solver_niter[worldid] == 0 and s.split_mask[worldid] != 0
+    alpha = 0.0 if split else s.alpha[worldid]
     done = (
       split
       or previous != 0
