@@ -763,6 +763,18 @@ def _flg_gravcomp(
 
 def _set_bound(m: types.Model):
   """Compute geom bounding boxes and spheres."""
+  # worlds that share a row overwrite each other's bounds
+  nrow = m.geom_size.shape[0]
+  outputs = ["geom_aabb", "geom_rbound"]
+  if m.nhfield:
+    # the size of a height field geom comes from geom_dataid
+    nrow = max(nrow, m.geom_dataid.shape[0])
+    outputs.append("geom_size")
+  for name in outputs:
+    size = getattr(m, name).shape[0]
+    if size < nrow:
+      raise ValueError(f"{name} has batch size {size} but needs {nrow}, one row per world of geom_size or geom_dataid.")
+
   nworld_geom = np.max([m.geom_dataid.shape[0], m.geom_size.shape[0], m.geom_aabb.shape[0], m.geom_rbound.shape[0]])
   wp.launch(
     _compute_geom_bound,
