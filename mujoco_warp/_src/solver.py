@@ -1714,7 +1714,7 @@ def linesearch_iterative_kernel_func(
       search = ctx_search_in[dw, dofid]
       if wp.static(split):
         if independent:
-          diag = problems.M[dw, problems.M_rowadr[dofid] + problems.M_rownnz[dofid] - 1]
+          diag = component_newton.mass_diag(problems, dw, dofid)
           local_stats += wp.vec3(diag, search * search, -search * problems.grad[dw, dofid])
       local_gauss += wp.vec2(
         search * (efc_Ma_out[dw, dofid] - qfrc_smooth_in[dw, dofid]),
@@ -2166,7 +2166,7 @@ def _linesearch_iterative_kernel(
   newton: bool,
   components: bool = False,
   split: bool = False,
-  single: bool = False,
+  single_batch: bool = False,
 ):
   Problems = component_newton.State if split else IslandProblems
   linesearch_iterative_kernel_fn = linesearch_iterative_kernel_func(
@@ -2243,12 +2243,11 @@ def _linesearch_iterative_kernel(
     if wp.static(split):
       if ctx_done_in[worldid]:
         return
-      mask = problems.split_mask[worldid]
-      if mask != 0 and solver_niter_in[worldid] == 0:
+      if solver_niter_in[worldid] == 0 and problems.split_mask[worldid] != 0:
         count = problems.ntree
     # A CPU block has one lane and visits the same trees sequentially.
-    end = 1 if wp.static(single) else count
-    step = 1 if wp.static(single) else wp.max(1, wp.block_dim() // 4)
+    end = 1 if wp.static(single_batch) else count
+    step = 1 if wp.static(single_batch) else wp.max(1, wp.block_dim() // 4)
     for slot in range(0, end, step):
       if wp.static(split):
         problems.slot = wp.where(count > 1, slot, -1)
@@ -2382,7 +2381,7 @@ def _linesearch_iterative(
       ctx.jv,
       ctx.quad,
       ctx.done,
-      component_newton.state(m, d, ctx, None) if split else IslandProblems(),
+      component_newton.state(m, d, ctx) if split else IslandProblems(),
       ctx.component_retry,
     ],
     outputs=[
@@ -10165,9 +10164,7 @@ def _solve_megakernel(
     for _iter in range(opt_iterations):
       # Read again in the loop: with a loop-invariant world index the compiler keeps every array's
       # row address in a register across iterations, which spills at the register bound.
-      worldid = slot
-      if wp.static(not components):
-        worldid = worlds_in[slot]
+      worldid = slot if wp.static(components) else worlds_in[slot]
       # linesearch
       for dofid in range(tid, wp.static(NV), wp.block_dim()):
         if wp.static(INCREMENTAL):
@@ -10298,9 +10295,7 @@ def _solve_megakernel(
             ctx_grad_dot_out,
           )
         # The discrete metric includes the diagonal correction in qH.
-        metric = M_in
-        if wp.static(components):
-          metric = components_in.qH
+        metric = components_in.qH if wp.static(components) else M_in
         jtdaj_dense(
           wp.static(NV),
           M_colind,

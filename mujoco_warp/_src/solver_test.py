@@ -479,7 +479,7 @@ class SolverTest(parameterized.TestCase):
       self.assertFalse(np.array_equal(acc[0], acc[1]))
     return refs, acc
 
-  def _independent_spheres(self, nworld, mass, general=False, payload=0.064, timestep=0.01):
+  def _independent_spheres(self, nworld, mass, general=False, payload=0.064, timestep=0.01, speed=0.002):
     # An unloaded tendon selects general island discovery without coupling the spheres.
     tendon = '<tendon><spatial><site site="a"/><site site="b"/></spatial></tendon>' if general else ""
     mjm, _, m, d = test_data.fixture(
@@ -502,7 +502,7 @@ class SolverTest(parameterized.TestCase):
     pos = d.qpos.numpy().copy()
     pos[:, 2] = 0.01996
     vel = np.zeros((nworld, m.nv))
-    vel[:, :3] = [0.002, 0.0004, -0.002]
+    vel[:, :3] = [speed, 0.2 * speed, -speed]
     vel[1:, 0] *= -1
     return mjm, m, d, pos, vel
 
@@ -520,13 +520,10 @@ class SolverTest(parameterized.TestCase):
   def test_component_newton_independent_linesearch(self, nworld, general, touching, case):
     """An independent tree must not change the first line search near the slope tolerance."""
     idle, hz = case
-    mjm, m, d, pos, vel = self._independent_spheres(nworld, idle, general, payload=0.001, timestep=1 / hz)
+    mjm, m, d, pos, vel = self._independent_spheres(nworld, idle, general, payload=0.001, timestep=1 / hz, speed=12e-6)
     pos[:, 2] = 0.02 - 2.4e-7
     if touching:
-      pos[:, 9] = 0.1 - 2.4e-7
-      pos[1:, 9] = 1.0
-    vel[:, :3] = [12e-6, 2.4e-6, -12e-6]
-    vel[1:, 0] *= -1
+      pos[0, 9] = 0.1 - 2.4e-7
     refs, acc = self._component_forward(mjm, m, d, pos, vel)
     self._check_light_sphere(d, refs, acc, mass=0.001)
     np.testing.assert_allclose(acc[:, 6:], [ref.qacc[6:] for ref in refs], rtol=1e-5, atol=1e-5)

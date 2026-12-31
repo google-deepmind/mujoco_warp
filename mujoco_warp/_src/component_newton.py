@@ -86,7 +86,7 @@ class State:
   efm_diag: wp.array2d[float]
 
 
-def state(m: types.Model, d: types.Data, ctx: types.SolverContext, nsolving: wp.array) -> State:
+def state(m: types.Model, d: types.Data, ctx: types.SolverContext, nsolving: wp.array | None = None) -> State:
   s = State()
   s.nv = m.nv
   s.ntree = m.ntree
@@ -142,6 +142,17 @@ def width(m: types.Model) -> int:
 
 
 @wp.func
+def mass_diag(s: State, worldid: int, i: int) -> float:
+  return s.M[worldid, s.M_rowadr[i] + s.M_rownnz[i] - 1]
+
+
+@wp.func
+def _contact_trees(s: State, contact: int) -> tuple[int, int]:
+  pair = s.contact_geom[contact]
+  return s.body_treeid[s.geom_bodyid[pair[0]]], s.body_treeid[s.geom_bodyid[pair[1]]]
+
+
+@wp.func
 def _constraint_graph(worldid: int, s: State, start: int, stride: int) -> wp.uint64:
   graph = wp.uint64(0)
   # Diagonal bits mark active trees. Off-diagonal bits join coupled trees.
@@ -164,9 +175,7 @@ def _constraint_graph(worldid: int, s: State, start: int, stride: int) -> wp.uin
     elif kind == types.ConstraintType.LIMIT_JOINT:
       a = s.dof_treeid[s.jnt_dofadr[idx]]
     else:
-      pair = s.contact_geom[idx]
-      a = s.body_treeid[s.geom_bodyid[pair[0]]]
-      b = s.body_treeid[s.geom_bodyid[pair[1]]]
+      a, b = _contact_trees(s, idx)
     if a >= 0:
       graph |= wp.uint64(1) << wp.uint64(9 * a)
     if b >= 0:
@@ -195,9 +204,7 @@ def initial_scale(compact: bool, split: bool):
         for row in range(lane, 32, wp.block_dim()):
           tree = int(-1)
           if row < n and s.efc_type[w, row] >= types.ConstraintType.CONTACT_FRICTIONLESS:
-            pair = s.contact_geom[s.efc_id[w, row]]
-            a = s.body_treeid[s.geom_bodyid[pair[0]]]
-            b = s.body_treeid[s.geom_bodyid[pair[1]]]
+            a, b = _contact_trees(s, s.efc_id[w, row])
             if a < 0 or b < 0 or a == b:
               tree = wp.max(a, b)
           wp.tile_scatter_add(owners, row, tree, row < n)
@@ -232,7 +239,7 @@ def initial_scale(compact: bool, split: bool):
     sums = wp.vec3(0.0)
     for i in range(lane, s.nv, wp.block_dim()):
       tree = s.dof_treeid[i]
-      diag = s.M[w, s.M_rowadr[i] + s.M_rownnz[i] - 1]
+      diag = mass_diag(s, w, i)
       if wp.static(compact):
         constrained = (graph & (wp.uint64(1) << wp.uint64(9 * tree))) != wp.uint64(0)
       else:
@@ -259,24 +266,18 @@ def check(newton_converged: wp.Function, compact: bool, width: int):
     if s.done[worldid]:
       return
     tol = s.opt_tolerance[worldid % s.opt_tolerance.shape[0]]
+    first_step = s.solver_niter[worldid] == 0
     previous = int(0)
-    if s.solver_niter[worldid] > 0:
+    if not first_step:
       previous = s.retry[worldid]
-    # A split step has no single alpha or improvement. Check its components directly.
-    split = s.split_mask.shape[0] > 0 and s.solver_niter[worldid] == 0 and s.split_mask[worldid] != 0
+    # A split step has no world-level alpha or improvement.
+    split = first_step and s.split_mask.shape[0] > 0 and s.split_mask[worldid] != 0
     alpha = 0.0 if split else s.alpha[worldid]
-    done = (
-      split
-      or previous != 0
-      or newton_converged(
-        tol,
-        s.inertia_scale[worldid],
-        alpha,
-        s.improvement[worldid],
-        s.grad_dot[worldid],
-        s.newton_decrement[worldid],
+    done = split or previous != 0
+    if not done:
+      done = newton_converged(
+        tol, s.inertia_scale[worldid], alpha, s.improvement[worldid], s.grad_dot[worldid], s.newton_decrement[worldid]
       )
-    )
     graph = wp.uint64(0)
     count = int(0)
     retry = int(0)
@@ -293,7 +294,7 @@ def check(newton_converged: wp.Function, compact: bool, width: int):
           g = scale * s.grad[worldid, i]
           dec = -g * (scale * s.search[worldid, i])
           abs_dec += wp.abs(dec)
-          sums += wp.vec3(s.M[worldid, s.M_rowadr[i] + s.M_rownnz[i] - 1], g * g, dec)
+          sums += wp.vec3(mass_diag(s, worldid, i), g * g, dec)
         # A common bound holds for any union of trees. Leave room for rounding
         # and fall back if cancellation makes the decrement's sign uncertain.
         bound = tol * sums[0]
@@ -310,9 +311,7 @@ def check(newton_converged: wp.Function, compact: bool, width: int):
           count = s.nisland[worldid]
 
     # Retry indices are one-based. Advance past a component whose own search found no descent.
-    first = previous
-    if previous != 0 and alpha != 0.0:
-      first -= 1
+    first = previous - 1 if previous != 0 and alpha != 0.0 else previous
     for root in range(first, count):
       mask = int(0)
       if wp.static(compact):
@@ -332,7 +331,7 @@ def check(newton_converged: wp.Function, compact: bool, width: int):
         if (mask & (1 << s.dof_treeid[i])) != 0:
           g = scale * s.grad[worldid, i]
           p = s.search[worldid, i]
-          local += wp.vec4(s.M[worldid, s.M_rowadr[i] + s.M_rownnz[i] - 1], g * g, -g * (scale * p), p * p)
+          local += wp.vec4(mass_diag(s, worldid, i), g * g, -g * (scale * p), p * p)
       trace, grad_sq, dec, search_sq = local[0], local[1], local[2], local[3]
       inv_trace = 1.0 / wp.max(types.MJ_MINVAL, trace)
       if inv_trace * wp.sqrt(grad_sq) < tol or (dec >= 0.0 and 0.5 * inv_trace * dec < tol):
