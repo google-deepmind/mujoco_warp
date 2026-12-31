@@ -3268,6 +3268,7 @@ def _implicit_free_body(
   opt_density: wp.array[float],
   opt_viscosity: wp.array[float],
   opt_integrator: int,
+  opt_disableflags: int,
   opt_enableflags: int,
   body_rootid: wp.array[int],
   body_dofadr: wp.array[int],
@@ -3350,7 +3351,10 @@ def _implicit_free_body(
   viscosity = opt_viscosity[worldid % opt_viscosity.shape[0]]
   wind = opt_wind[worldid % opt_wind.shape[0]]
 
-  if density > 0.0 or viscosity > 0.0:
+  # disabling both springs and dampers disables all passive forces, including fluid
+  dsbl_passive = (opt_disableflags & DisableBit.SPRING) and (opt_disableflags & DisableBit.DAMPER)
+
+  if (density > 0.0 or viscosity > 0.0) and not dsbl_passive:
     subtree_root = subtree_com_in[worldid, bodyid]
 
     for b in range(bodyid, nbody):
@@ -3520,6 +3524,7 @@ def implicit_free_body(
       m.opt.density,
       m.opt.viscosity,
       m.opt.integrator,
+      m.opt.disableflags,
       m.opt.enableflags,
       m.body_rootid,
       m.body_dofadr,
