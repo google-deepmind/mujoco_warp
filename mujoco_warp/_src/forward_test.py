@@ -1290,6 +1290,63 @@ class ForwardTest(parameterized.TestCase):
         err_msg=f"step {i} qvel mismatch between {integrator} and MuJoCo",
       )
 
+  @parameterized.product(
+    integrator=(IntegratorType.IMPLICIT, IntegratorType.IMPLICITFAST),
+    fluidshape=("none", "ellipsoid"),
+    nworld=(1, 2),
+  )
+  def test_standalone_free_body_fluid_passive_disabled(self, integrator, fluidshape, nworld):
+    """Disabling springs and dampers removes fluid derivatives from the free-body solve."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.005" density="1000" viscosity="0.1" wind="1 2 3">
+          <flag spring="disable" damper="disable" invdiscrete="enable"/>
+        </option>
+        <worldbody>
+          <body pos="0.1 -0.2 0.5" euler="20 -30 40">
+            <freejoint/>
+            <geom type="ellipsoid" size=".1 .2 .3" mass="2" pos=".04 -.02 .03" fluidshape="{fluidshape}"/>
+          </body>
+        </worldbody>
+        <keyframe>
+          <key qpos="0.1 -0.2 0.5 1 0 0 0" qvel="1 -0.5 0.8 5 -3 2"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      overrides={"opt.integrator": integrator},
+      nworld=nworld,
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      mujoco.mj_resetDataKeyframe(mjm, mjd1, 0)
+      mjd1.qvel[:] = [-2, 1, 0.5, -1, 4, 3]
+      mjds.append(mjd1)
+      d.qvel.assign(np.array([data.qvel for data in mjds]))
+
+    # inverse dynamics at the same state, from an arbitrary acceleration
+    qacc = np.array([1, 2, 3, 4, 5, 6])
+    mjw.forward(m, d)
+    d.qacc.assign(np.tile(qacc, (nworld, 1)))
+    d.qfrc_inverse.fill_(wp.inf)
+    mjw.inverse(m, d)
+    for w, data in enumerate(mjds):
+      mujoco.mj_forward(mjm, data)
+      data.qacc[:] = qacc
+      mujoco.mj_inverse(mjm, data)
+      _assert_eq(d.qfrc_inverse.numpy()[w], data.qfrc_inverse, f"qfrc_inverse (world {w})")
+
+    mjw.step(m, d)
+    for w, data in enumerate(mjds):
+      mujoco.mj_step(mjm, data)
+      np.testing.assert_allclose(d.qvel.numpy()[w], data.qvel, atol=1e-5, rtol=1e-5, err_msg=f"qvel (world {w})")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.qvel.numpy()[0], d.qvel.numpy()[1]))
+
   @parameterized.parameters(IntegratorType.IMPLICIT, IntegratorType.IMPLICITFAST)
   def test_free_root_massless_fluid_child(self, integrator):
     """Verify free root with massless welded child carrying fluid geom matches MuJoCo."""
