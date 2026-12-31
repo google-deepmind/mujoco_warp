@@ -35,6 +35,7 @@ from mujoco_warp._src import collision_flex
 from mujoco_warp._src import derivative
 from mujoco_warp._src import io
 from mujoco_warp._src import passive
+from mujoco_warp._src import sph
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 
@@ -12798,19 +12799,19 @@ class FlexRodBendingTest(parameterized.TestCase):
     self.assertTrue(np.all(np.isfinite(qacc_l_det)))
 
     # Verify row-parallel CSR metric H (+ qH diagonal) matches mul_add action on a random vector.
-    visc_state = passive.flex_visc_build_state(m_l, d_l)
+    sph_state = sph.sph_build_state(m_l, d_l)
     h_mat = wp.zeros((1, m_l.nv, m_l.nv), dtype=float, device=d_l.qacc.device)
     done = wp.zeros(1, dtype=bool, device=d_l.qacc.device)
-    passive.flex_visc_add_metric_h(m_l, d_l, h_mat, done, visc_state=visc_state)
+    sph.flex_visc_add_metric_h(m_l, d_l, h_mat, done, sph_state=sph_state)
     qh_visc = wp.zeros((1, m_l.nC), dtype=float, device=d_l.qacc.device)
-    passive.flex_visc_add_qH_diag(m_l, d_l, qh_visc, visc_state=visc_state)
+    sph.flex_visc_add_qH_diag(m_l, d_l, qh_visc, sph_state=sph_state)
     diag_idx = mjm_l.M_rowadr + mjm_l.M_rownnz - 1
     h_np = h_mat.numpy()[0]
     h_full = h_np + h_np.T + np.diag(qh_visc.numpy()[0, diag_idx])
     vec_np = rng.normal(scale=1.0, size=(1, m_l.nv)).astype(np.float32)
     vec_wp = wp.array(vec_np, dtype=float, device=d_l.qacc.device)
     res_wp = wp.zeros((1, m_l.nv), dtype=float, device=d_l.qacc.device)
-    passive.flex_visc_mul_add(m_l, d_l, res_wp, vec_wp, visc_state=visc_state)
+    sph.flex_visc_mul_add(m_l, d_l, res_wp, vec_wp, sph_state=sph_state)
     res_np = res_wp.numpy()[0]
     self.assertTrue(np.all(np.isfinite(h_full)))
     self.assertGreater(float(np.abs(res_np).max()), 0.0)
@@ -12870,7 +12871,7 @@ class FlexRodBendingTest(parameterized.TestCase):
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
   @parameterized.parameters(1, 2)
   def test_flex_dim0_viscosity_discrete_ipc_multistep(self, nworld):
-    """Test in-place visc_state refresh across multi-step discrete IPC (including njmax=0)."""
+    """Test in-place sph_state refresh across multi-step discrete IPC (including njmax=0)."""
     xml = """
     <mujoco>
       <option timestep="0.002" gravity="0 0 -9.81" integrator="discrete"
@@ -12925,7 +12926,7 @@ class FlexRodBendingTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(d.qvel.numpy()[0], d.qvel.numpy()[1]))
 
-    # Also verify njmax=0 IPC path refreshes visc_state in-place without entering _solve.
+    # Also verify njmax=0 IPC path refreshes sph_state in-place without entering _solve.
     xml_nf = xml.replace('<geom name="floor" type="plane" size="5 5 0.1"/>', "")
     mjm_nf, mjd_nf0, m_nf, _ = self._visc_fixture(xml_nf, [0.0, 80.0], nworld=nworld)
     mjd_nf_list = [mujoco.MjData(mjm_nf) for _ in range(nworld)]
@@ -13152,6 +13153,472 @@ class FlexRodBendingTest(parameterized.TestCase):
     d.qfrc_adhesion.fill_(wp.inf)
     mjw.forward(m, d)
     np.testing.assert_allclose(d.qfrc_adhesion.numpy()[0], mjd.qfrc_adhesion, atol=1e-4, rtol=1e-4)
+
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.product(
+    integrator=["implicitfast", "discrete"],
+    nworld=[1, 2],
+  )
+  def test_flex_dim0_fluid_primal_parity(self, integrator, nworld):
+    """Test matrix-free primal CG fluid incompressibility parity against C MuJoCo."""
+    xml = f"""
+    <mujoco>
+      <option integrator="{integrator}"/>
+      <worldbody>
+        <geom name="floor" type="box" pos="0 0 -0.01" size="0.06 0.06 0.01" condim="1"/>
+        <geom name="px" type="box" pos="0.041 0 0.08" size="0.01 0.06 0.08" condim="1"/>
+        <geom name="nx" type="box" pos="-0.041 0 0.08" size="0.01 0.06 0.08" condim="1"/>
+        <geom name="py" type="box" pos="0 0.041 0.08" size="0.06 0.01 0.08" condim="1"/>
+        <geom name="ny" type="box" pos="0 -0.041 0.08" size="0.06 0.01 0.08" condim="1"/>
+        <flexcomp name="water" type="grid" dim="0" count="3 3 3"
+                  spacing="0.02 0.02 0.02" pos="0 0 0.031" radius="0.01" mass="0.216">
+          <contact selfcollide="none" condim="1" priority="1"/>
+        </flexcomp>
+        <body name="piston" pos="0 0 0.075">
+          <joint name="pz" type="slide"/>
+          <geom type="box" size="0.030 0.030 0.012" mass="1.0" condim="1"/>
+        </body>
+      </worldbody>
+      <actuator>
+        <motor name="press" joint="pz"/>
+      </actuator>
+    </mujoco>
+    """
+    spec = mujoco.MjSpec.from_string(xml)
+    spec.flexes[0].restdensity = 1000.0
+    if integrator == "discrete":
+      spec.flexes[0].viscosity = 0.01
+    mjm = spec.compile()
+    m = mjw.put_model(mjm)
+    self.assertTrue(m.has_flex_pressure)
+    np.testing.assert_allclose(m.flex_restdensity.numpy(), mjm.flex_restdensity, atol=1e-5)
+
+    d = mjw.make_data(mjm, nworld=nworld, nconmax=128, njmax=256)
+    rng = np.random.default_rng(13)
+    qpos_base = mjm.qpos0.copy()
+    # Compress initial cloud by 15% around its center so fluid pressure is active on step 1.
+    center = np.array([0.0, 0.0, 0.031])
+    for i in range(mjm.flex_vertnum[0]):
+      b = int(mjm.flex_vertbodyid[i])
+      qa = int(mjm.jnt_qposadr[mjm.body_jntadr[b]])
+      qpos_base[qa : qa + 3] = -0.15 * (mjm.body_pos[b] - center)
+    qpos0 = np.tile(qpos_base, (nworld, 1)).astype(np.float32)
+    qvel0 = np.zeros((nworld, mjm.nv), dtype=np.float32)
+    if nworld == 2:
+      qvel0[1] = rng.uniform(-0.15, 0.15, size=mjm.nv).astype(np.float32)
+    d.qpos.assign(qpos0)
+    d.qvel.assign(qvel0)
+    ctrl = np.full((nworld, mjm.nu), -10.0, dtype=np.float32)
+    d.ctrl.assign(ctrl)
+
+    mjds = []
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos0[w]
+      mjd_w.qvel[:] = qvel0[w]
+      mjd_w.ctrl[:] = ctrl[w]
+      mjds.append(mjd_w)
+
+    for _ in range(5):
+      for mjd_w in mjds:
+        mujoco.mj_step(mjm, mjd_w)
+      mjw.step(m, d)
+
+    qpos_w = d.qpos.numpy()
+    qvel_w = d.qvel.numpy()
+    qacc_w = d.qacc.numpy()
+    for w, mjd_w in enumerate(mjds):
+      self.assertGreater(np.linalg.norm(mjd_w.qfrc_constraint), 1.0)
+      np.testing.assert_allclose(qpos_w[w], mjd_w.qpos, rtol=1e-3, atol=2e-4)
+      np.testing.assert_allclose(qvel_w[w], mjd_w.qvel, rtol=5e-3, atol=5e-3)
+      np.testing.assert_allclose(qacc_w[w], mjd_w.qacc, rtol=2e-2, atol=5e-2)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qpos_w[0], qpos_w[1]))
+
+    # Verify inverse dynamics parity (stateless fluid + contact constraint forces).
+    for mjd_w in mjds:
+      mujoco.mj_forward(mjm, mjd_w)
+      mujoco.mj_inverse(mjm, mjd_w)
+    mjw.forward(m, d)
+    mjw.inverse(m, d)
+    qfrc_con_inv = d.qfrc_constraint.numpy()
+    qfrc_inv = d.qfrc_inverse.numpy()
+    for w, mjd_w in enumerate(mjds):
+      np.testing.assert_allclose(qfrc_con_inv[w], mjd_w.qfrc_constraint, rtol=1e-2, atol=1e-2)
+      np.testing.assert_allclose(qfrc_inv[w], mjd_w.qfrc_inverse, rtol=2e-2, atol=5e-2)
+
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  def test_flex_dim0_fluid_edge_cases(self):
+    """Test fluid primal CG with njmax=0, sparse nefc=0, timestep=0, iterations=0, and skip."""
+    xml = """
+    <mujoco>
+      <option timestep="0.002" gravity="0 0 0" integrator="discrete"/>
+      <worldbody>
+        <flexcomp name="water" type="grid" dim="0" count="3 3 3"
+                  spacing="0.02 0.02 0.02" pos="0 0 0.05" radius="0.01" mass="0.216">
+          <contact selfcollide="none" contype="0" conaffinity="0"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    spec = mujoco.MjSpec.from_string(xml)
+    spec.flexes[0].restdensity = 1000.0
+    mjm = spec.compile()
+    mjd = mujoco.MjData(mjm)
+    center = np.array([0.0, 0.0, 0.05])
+    for i in range(mjm.flex_vertnum[0]):
+      b = int(mjm.flex_vertbodyid[i])
+      qa = int(mjm.jnt_qposadr[mjm.body_jntadr[b]])
+      mjd.qpos[qa : qa + 3] = -0.2 * (mjm.body_pos[b] - center)
+
+    # njmax == 0 (fluid-only, zero efc rows): forward + inverse parity.
+    m = mjw.put_model(mjm)
+    d0 = mjw.put_data(mjm, mjd, nworld=1, nconmax=0, njmax=0)
+    mujoco.mj_forward(mjm, mjd)
+    mjw.forward(m, d0)
+    self.assertGreater(np.linalg.norm(mjd.qfrc_constraint), 0.1)
+    np.testing.assert_allclose(d0.qacc.numpy()[0], mjd.qacc, rtol=1e-2, atol=2e-2)
+    np.testing.assert_allclose(d0.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, rtol=1e-2, atol=2e-2)
+    mujoco.mj_inverse(mjm, mjd)
+    mjw.inverse(m, d0)
+    np.testing.assert_allclose(d0.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, rtol=1e-2, atol=2e-2)
+
+    # Sparse world with njmax > 0 and nefc == 0: stale qfrc_constraint must be cleared.
+    d_sp = mjw.put_data(mjm, mjd, nworld=2, nconmax=16, njmax=32)
+    d_sp.qfrc_constraint.fill_(999.0)
+    mjw.forward(m, d_sp)
+    np.testing.assert_allclose(d_sp.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, rtol=1e-2, atol=2e-2)
+
+    # skip mask: skipped world's qacc and qfrc_constraint must remain untouched.
+    d_sk = mjw.put_data(mjm, mjd, nworld=2, nconmax=16, njmax=32)
+    mjw.fwd_position(m, d_sk)
+    mjw.fwd_velocity(m, d_sk)
+    mjw.fwd_actuation(m, d_sk)
+    mjw.fwd_acceleration(m, d_sk)
+    qacc_sentinel = np.full((2, mjm.nv), 7.5, dtype=np.float32)
+    qfrc_sentinel = np.full((2, mjm.nv), -3.25, dtype=np.float32)
+    d_sk.qacc.assign(qacc_sentinel)
+    d_sk.qfrc_constraint.assign(qfrc_sentinel)
+    skip = wp.array(np.array([0, 1], dtype=np.int32), dtype=int)
+    mjw._src.solver.solve(m, d_sk, skip=skip)
+    np.testing.assert_array_equal(d_sk.qacc.numpy()[1], qacc_sentinel[1])
+    np.testing.assert_array_equal(d_sk.qfrc_constraint.numpy()[1], qfrc_sentinel[1])
+    np.testing.assert_allclose(d_sk.qacc.numpy()[0], mjd.qacc, rtol=1e-2, atol=2e-2)
+
+    # opt.timestep == 0: no divide-by-zero / NaN.
+    m.opt.timestep.fill_(0.0)
+    d_dt0 = mjw.put_data(mjm, mjd, nworld=1, nconmax=0, njmax=0)
+    mjw.forward(m, d_dt0)
+    self.assertTrue(np.all(np.isfinite(d_dt0.qacc.numpy())))
+    self.assertTrue(np.all(np.isfinite(d_dt0.qfrc_constraint.numpy())))
+
+    # Runtime dual noslip with pressure active must raise NotImplementedError.
+    m_noslip = mjw.put_model(mjm)
+    m_noslip.opt.noslip_iterations = 5
+    d_ns = mjw.put_data(mjm, mjd, nworld=1, nconmax=0, njmax=0)
+    with self.assertRaises(NotImplementedError):
+      mjw.solve(m_noslip, d_ns)
+
+    # IPC with pressure active must raise NotImplementedError at put_model and runtime.
+    m_ipc = mjw.put_model(mjm)
+    m_ipc.opt.enableflags |= mjw.EnableBit.IPC
+    d_ipc = mjw.put_data(mjm, mjd, nworld=1, nconmax=0, njmax=0)
+    with self.assertRaises(NotImplementedError):
+      mjw._src.ipc.ipc(m_ipc, d_ipc)
+    mjm_ipc = mujoco.MjModel.from_xml_string(xml)
+    mjm_ipc.flex_restdensity[0] = 1000.0
+    mjm_ipc.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_IPC
+    with self.assertRaises(NotImplementedError):
+      mjw.put_model(mjm_ipc)
+
+    # opt.iterations == 0: zero solver iterations and finite output.
+    mjm.opt.iterations = 0
+    m0 = mjw.put_model(mjm)
+    d_it0 = mjw.put_data(mjm, mjd, nworld=1, nconmax=0, njmax=0)
+    mjw.forward(m0, d_it0)
+    self.assertEqual(int(d_it0.solver_niter.numpy()[0]), 0)
+    self.assertTrue(np.all(np.isfinite(d_it0.qacc.numpy())))
+
+    # PGS solver with fluid restdensity > 0 must raise NotImplementedError.
+    mjm.opt.solver = mujoco.mjtSolver.mjSOL_PGS
+    with self.assertRaises(NotImplementedError):
+      mjw.put_model(mjm)
+
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.parameters(
+    ("implicitfast", "Newton"),
+    ("implicitfast", "CG"),
+    ("discrete", "Newton"),
+  )
+  def test_flex_dim0_fluid_primal_multiflex_articulated_sleep_parity(self, integrator, solver):
+    """Test multi-flex (flex_vertadr > 0), articulated tree (non-compact M), and sleep parity."""
+    opt_attrs = []
+    if integrator != "Euler":
+      opt_attrs.append(f'integrator="{integrator}"')
+    if solver != "Newton":
+      opt_attrs.append(f'solver="{solver}"')
+    opt_tag = f"<option {' '.join(opt_attrs)}>" if opt_attrs else "<option>"
+    sleep_flag = '<flag sleep="enable"/>' if integrator == "discrete" else ""
+    xml = f"""
+    <mujoco>
+      {opt_tag}
+        {sleep_flag}
+      </option>
+      <worldbody>
+        <geom name="floor" type="box" pos="0 0 -0.01" size="0.5 0.5 0.01" condim="1"/>
+        <flexcomp name="dummy" type="grid" dim="0" count="2 2 1"
+                  spacing="0.02 0.02 0.02" pos="-0.25 0 0.02" radius="0.01" mass="0.04">
+          <contact selfcollide="none" condim="1"/>
+        </flexcomp>
+        <flexcomp name="water" type="grid" dim="0" count="2 2 2"
+                  spacing="0.02 0.02 0.02" pos="0 0 0.03" radius="0.01" mass="0.08">
+          <contact selfcollide="none" condim="1" priority="1"/>
+        </flexcomp>
+        <body name="as0" pos="0.25 0 0.03" gravcomp="1">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide"/>
+          <inertial pos="0 0 0" mass="0.002" diaginertia="1e-6 1e-6 1e-6"/>
+        </body>
+        <body name="as1" pos="0.26 0 0.03" gravcomp="1">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide"/>
+          <inertial pos="0 0 0" mass="0.002" diaginertia="1e-6 1e-6 1e-6"/>
+        </body>
+        <body name="arm0" pos="0 0 0.09">
+          <freejoint/>
+          <geom type="capsule" fromto="0 0 0 0 0 -0.03" size="0.01" mass="0.2" condim="1"/>
+          <body name="arm1" pos="0 0 -0.03">
+            <joint name="j1" axis="0 1 0"/>
+            <geom type="box" pos="0 0 -0.015" size="0.025 0.025 0.01" mass="0.3" condim="1"/>
+          </body>
+        </body>
+      </worldbody>
+      <deformable>
+        <flex name="asleep_water" dim="0" radius="0.01"
+              body="as0 as1" vertex="0 0 0  0 0 0" element="0 1">
+          <contact selfcollide="none" contype="0" conaffinity="0"/>
+        </flex>
+      </deformable>
+    </mujoco>
+    """
+    spec = mujoco.MjSpec.from_string(xml)
+    for fl in spec.flexes:
+      if fl.name in ("water", "asleep_water"):
+        fl.restdensity = 1000.0
+    mjm = spec.compile()
+    water_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "water")
+    asleep_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "asleep_water")
+    mjd = mujoco.MjData(mjm)
+    asleep_vadr = int(mjm.flex_vertadr[asleep_id])
+    asleep_trees = [
+      int(mjm.body_treeid[mjm.flex_vertbodyid[asleep_vadr + k]]) for k in range(int(mjm.flex_vertnum[asleep_id]))
+    ]
+    if integrator == "discrete":
+      # Let asleep_water (rho ~ 800 < 1000, gravcomp=1) settle naturally to sleep.
+      for _ in range(30):
+        mujoco.mj_step(mjm, mjd)
+        if all(mjd.tree_asleep[t] >= 0 for t in asleep_trees):
+          break
+      self.assertTrue(all(mjd.tree_asleep[t] >= 0 for t in asleep_trees))
+      # Lower asleep_water restdensity below its current density so unmasked fluid would trigger.
+      mjm.flex_restdensity[asleep_id] = 500.0
+    m = mjw.put_model(mjm)
+    self.assertGreater(int(mjm.flex_vertadr[water_id]), 0)
+    self.assertTrue(any(tile.elemid.size > 0 for tile in m.M_tiles))
+
+    # Compress awake water so fluid pressure is active while asleep_water stays asleep (under discrete).
+    vadr = int(mjm.flex_vertadr[water_id])
+    center = np.array([0.0, 0.0, 0.03])
+    for k in range(int(mjm.flex_vertnum[water_id])):
+      b = int(mjm.flex_vertbodyid[vadr + k])
+      qa = int(mjm.jnt_qposadr[mjm.body_jntadr[b]])
+      mjd.qpos[qa : qa + 3] = -0.15 * (mjm.body_pos[b] - center)
+    d = mjw.put_data(mjm, mjd, nworld=1, nconmax=128, njmax=256)
+
+    for _ in range(3):
+      mujoco.mj_step(mjm, mjd)
+      mjw.step(m, d)
+
+    qpos_w = d.qpos.numpy()[0]
+    qvel_w = d.qvel.numpy()[0]
+    qfrc_w = d.qfrc_constraint.numpy()[0]
+    np.testing.assert_allclose(qpos_w, mjd.qpos, rtol=1e-3, atol=2e-4)
+    np.testing.assert_allclose(qvel_w, mjd.qvel, rtol=5e-3, atol=5e-3)
+    if integrator == "discrete":
+      # Sleeping fluid flex DOFs must have zero constraint force.
+      asleep_vadr = int(mjm.flex_vertadr[asleep_id])
+      for k in range(int(mjm.flex_vertnum[asleep_id])):
+        b = int(mjm.flex_vertbodyid[asleep_vadr + k])
+        da = int(mjm.body_dofadr[b])
+        np.testing.assert_array_equal(qfrc_w[da : da + 3], np.zeros(3, dtype=np.float32))
+
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not wp.get_device().is_cuda, "CUDA graph batch test requires GPU")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  def test_flex_dim0_fluid_cuda_graph(self):
+    """Test CUDA graph capture, batched rollout, and memory footprint for fluid primal CG."""
+    xml = """
+    <mujoco>
+      <option timestep="0.005" integrator="discrete" solver="CG" iterations="80"/>
+      <worldbody>
+        <geom name="floor" type="box" pos="0 0 -0.01" size="0.12 0.12 0.01" condim="1"/>
+        <geom name="px" type="box" pos="0.092 0 0.12" size="0.01 0.12 0.12" condim="1"/>
+        <geom name="nx" type="box" pos="-0.092 0 0.12" size="0.01 0.12 0.12" condim="1"/>
+        <geom name="py" type="box" pos="0 0.092 0.12" size="0.12 0.01 0.12" condim="1"/>
+        <geom name="ny" type="box" pos="0 -0.092 0.12" size="0.12 0.01 0.12" condim="1"/>
+        <flexcomp name="water" type="grid" dim="0" count="8 8 8"
+                  spacing="0.02 0.02 0.02" pos="0 0 0.081" radius="0.01" mass="4.096">
+          <contact selfcollide="none" condim="1" priority="1"/>
+        </flexcomp>
+        <body name="piston" pos="0 0 0.177">
+          <joint name="pz" type="slide"/>
+          <geom type="box" size="0.081 0.081 0.015" mass="2.0" condim="1"/>
+        </body>
+      </worldbody>
+      <actuator>
+        <motor name="press" joint="pz"/>
+      </actuator>
+    </mujoco>
+    """
+    spec = mujoco.MjSpec.from_string(xml)
+    spec.flexes[0].restdensity = 1000.0
+    spec.flexes[0].viscosity = 0.005
+    mjm = spec.compile()
+    mjd = mujoco.MjData(mjm)
+    piston_bid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "piston")
+    m = mjw.put_model(mjm)
+
+    for nworld in (1, 16):
+      d = mjw.put_data(mjm, mjd, nworld=nworld, nconmax=640, njmax=768, njmax_nnz=4096)
+      d.ctrl.fill_(-50.0)
+      # Warmup JIT + allocations before graph capture.
+      mjw.step(m, d)
+      with wp.ScopedCapture() as capture:
+        mjw.step(m, d)
+      for _ in range(10):
+        wp.capture_launch(capture.graph)
+      wp.synchronize()
+      self.assertTrue(np.all(np.isfinite(d.qpos.numpy())))
+      piston_z = float(d.xpos.numpy()[0, piston_bid, 2] - 0.015)
+      self.assertGreater(piston_z, 0.08)
+      del capture, d
+
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.parameters("elliptic_pinned", "primalnoslip", "capstan")
+  def test_flex_dim0_fluid_primal_features_parity(self, mode):
+    """Tight single-forward parity for elliptic cone + pinned vertex, primalnoslip, and capstan."""
+    cone = 'cone="elliptic"' if mode == "elliptic_pinned" else ""
+    noslip = 'noslip_iterations="5"' if mode == "primalnoslip" else ""
+    primal_flag = (
+      '<flag warmstart="disable" primalnoslip="enable"/>'
+      if mode == "primalnoslip"
+      else '<flag warmstart="disable"/>'
+    )
+    pin_tag = '<pin id="0"/>' if mode == "elliptic_pinned" else ""
+    condim = "3" if mode in ("elliptic_pinned", "primalnoslip") else "1"
+    capstan_body = (
+      """
+      <site name="cs0" pos="0.2 0 0.05"/>
+      <site name="cp1" pos="0.25 0.04 0.05"/>
+      <site name="cp2" pos="0.30 -0.04 0.05"/>
+      <body name="slider" pos="0.35 0 0.05">
+        <joint name="s_jnt" type="slide" axis="1 0 0"/>
+        <geom size="0.015" mass="0.2" contype="0" conaffinity="0"/>
+        <site name="cs1"/>
+      </body>
+      """
+      if mode == "capstan"
+      else ""
+    )
+    capstan_tendon = (
+      """
+      <tendon>
+        <spatial name="cap" stiffness="200">
+          <site site="cs0"/>
+          <site site="cp1" capstan="0.4"/>
+          <site site="cp2" capstan="0.4"/>
+          <site site="cs1"/>
+        </spatial>
+      </tendon>
+      <actuator>
+        <motor name="pull" joint="s_jnt"/>
+      </actuator>
+      """
+      if mode == "capstan"
+      else ""
+    )
+    xml = f"""
+    <mujoco>
+      <option integrator="discrete" solver="CG" {cone} {noslip} iterations="100" tolerance="1e-10">
+        {primal_flag}
+      </option>
+      <worldbody>
+        <geom name="floor" type="box" pos="0 0 -0.01" size="0.5 0.5 0.01" condim="{condim}"/>
+        <flexcomp name="water" type="grid" dim="0" count="3 3 3"
+                  spacing="0.02 0.02 0.02" pos="0 0 0.024" radius="0.01" mass="0.216">
+          <contact selfcollide="none" condim="{condim}" priority="1"/>
+          {pin_tag}
+        </flexcomp>
+        {capstan_body}
+      </worldbody>
+      {capstan_tendon}
+    </mujoco>
+    """
+    spec = mujoco.MjSpec.from_string(xml)
+    spec.flexes[0].restdensity = 1000.0
+    spec.flexes[0].viscosity = 0.005
+    mjm = spec.compile()
+    m = mjw.put_model(mjm)
+    if mode == "capstan":
+      self.assertGreater(m.ncapblock, 0)
+
+    nworld = 2
+    d = mjw.make_data(mjm, nworld=nworld, nconmax=128, njmax=256)
+    center = np.array([0.0, 0.0, 0.024])
+    qpos0 = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
+    qvel0 = np.zeros((nworld, mjm.nv), dtype=np.float32)
+    for w, comp in enumerate((0.18, 0.22)):
+      for i in range(mjm.flex_vertnum[0]):
+        b = int(mjm.flex_vertbodyid[i])
+        if mjm.body_dofnum[b] == 0:
+          continue
+        qa = int(mjm.jnt_qposadr[mjm.body_jntadr[b]])
+        da = int(mjm.body_dofadr[b])
+        qpos0[w, qa : qa + 3] = -comp * (mjm.body_pos[b] - center)
+        qvel0[w, da] = 0.2 if w == 0 else -0.3
+      if mode == "capstan":
+        s_qa = int(mjm.jnt_qposadr[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "s_jnt")])
+        qpos0[w, s_qa] = 0.05 if w == 0 else 0.08
+    d.qpos.assign(qpos0)
+    d.qvel.assign(qvel0)
+    if mode == "capstan":
+      d.ctrl.assign(np.array([[2.0], [5.0]], dtype=np.float32))
+
+    mjds = []
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos0[w]
+      mjd_w.qvel[:] = qvel0[w]
+      if mode == "capstan":
+        mjd_w.ctrl[0] = 2.0 if w == 0 else 5.0
+      mujoco.mj_forward(mjm, mjd_w)
+      mjds.append(mjd_w)
+
+    mjw.forward(m, d)
+    qacc_w = d.qacc.numpy()
+    qfrc_w = d.qfrc_constraint.numpy()
+    for w, mjd_w in enumerate(mjds):
+      self.assertGreater(mjd_w.nefc, 0)
+      self.assertGreater(np.linalg.norm(mjd_w.qfrc_constraint), 1.0)
+      np.testing.assert_allclose(qacc_w[w], mjd_w.qacc, rtol=1e-3, atol=2e-3)
+      np.testing.assert_allclose(qfrc_w[w], mjd_w.qfrc_constraint, rtol=1e-3, atol=2e-3)
+    self.assertFalse(np.allclose(qacc_w[0], qacc_w[1]))
 
 
 if __name__ == "__main__":

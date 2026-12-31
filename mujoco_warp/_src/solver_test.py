@@ -8569,6 +8569,7 @@ class CapstanSolverTest(parameterized.TestCase):
         jv,
         zb,
         z((1, 1, 1), wp.vec3),
+        solver.PressureLinesearch(),
       ]
       out0 = [qo, zf, z(1, float), z((1, 4), float), z(1, bool), z(1, bool), z(1, int), z(1, wp.vec3), dp0, z(1, float)]
       wp.launch_tiled(solver._capstan_ls_p0_kernel(ell, disc), dim=1, inputs=in0, outputs=out0, block_dim=32)
@@ -8587,6 +8588,7 @@ class CapstanSolverTest(parameterized.TestCase):
           wa([[0.0, -1.0, 0.5]], wp.vec3),
           tol,
           wa([[0.0, -1.0, 1.0]], wp.vec3),
+          solver.PressureLinesearch(),
         ]
         outi = [ai, zf, fl((1, 4), 1.0, float), z(1, bool), ci, li, z(1, wp.vec3), z((1, 2), float)]
         wp.launch_tiled(solver._capstan_ls_init_bracket_kernel(4, ell, disc), dim=1, inputs=ini, outputs=outi, block_dim=32)
@@ -8606,6 +8608,7 @@ class CapstanSolverTest(parameterized.TestCase):
             tq,
             wa([[0.0, -0.5, 0.5]], wp.vec3),
             tol,
+            solver.PressureLinesearch(),
           ]
           outz = [
             az,

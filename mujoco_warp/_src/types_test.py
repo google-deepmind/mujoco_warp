@@ -372,6 +372,7 @@ class TypesTest(parameterized.TestCase):
       "has_flex_snh",
       "has_flex_stiff",
       "has_flex_viscosity",
+      "has_flex_pressure",
       "flex_stiff_possible",
       "has_non_simple_flex",
       "has_flex_edge_stiff_damp",
@@ -823,6 +824,7 @@ class TypesTest(parameterized.TestCase):
       "flex_vert0",
       "flex_vertweight",
       "flex_viscosity",
+      "flex_restdensity",
       "flex_yield",
       "flexedge_invweight0",
       "flexedge_length0",
@@ -989,6 +991,8 @@ class TypesTest(parameterized.TestCase):
         mj_fields.insert(mj_fields.index("wrap_capstan") + 1, "cap_tendonid")
       if "flex_viscosity" not in mj_fields:
         mj_fields.insert(mj_fields.index("flex_damping") + 1, "flex_viscosity")
+      if "flex_restdensity" not in mj_fields:
+        mj_fields.insert(mj_fields.index("flex_viscosity") + 1, "flex_restdensity")
       # TODO(team): remove once mujoco >= 4.2.1 is required.
       if "actuator_gravcomp" not in mj_fields:
         mj_fields.insert(mj_fields.index("actuator_armature") + 1, "actuator_gravcomp")

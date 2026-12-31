@@ -426,16 +426,24 @@ _CAPSTAN_CASES = (
 _EFFICIENCY_CASES = (dict(testcase_name="euler", overrides={}, covers=("constraint._efficiency_refresh_kernel",)),)
 
 _FLEX_VISC_CASES = (
-  dict(testcase_name="euler", overrides={}, covers=("passive._flex_visc_force",)),
+  dict(testcase_name="euler", overrides={}, covers=("sph._flex_visc_force",)),
   dict(
     testcase_name="discrete_cg",
     overrides={"opt.integrator": int(mujoco.mjtIntegrator.mjINT_DISCRETE), "opt.solver": int(mujoco.mjtSolver.mjSOL_CG)},
-    covers=("passive._flex_visc_force", "passive._flex_visc_add_qH_diag"),
+    covers=("sph._flex_visc_force", "sph._flex_visc_add_qH_diag"),
   ),
   dict(
     testcase_name="discrete_newton",
     overrides={"opt.integrator": int(mujoco.mjtIntegrator.mjINT_DISCRETE), "opt.solver": int(mujoco.mjtSolver.mjSOL_NEWTON)},
-    covers=("passive._flex_visc_force", "passive._flex_visc_add_qH_diag"),
+    covers=("sph._flex_visc_force", "sph._flex_visc_add_qH_diag"),
+  ),
+)
+
+_FLEX_FLUID_CASES = (
+  dict(
+    testcase_name="implicitfast",
+    overrides={"opt.integrator": int(mujoco.mjtIntegrator.mjINT_IMPLICITFAST)},
+    covers=("sph._sph_mul_jt_add_kernel",),
   ),
 )
 
@@ -734,6 +742,43 @@ class DeterminismTest(parameterized.TestCase):
     m = mjw.put_model(mjm)
     test_data.override_model(m, overrides)
     d = mjw.put_data(mjm, mjd, nworld=2)
+    self._check_scene(mjm, m, d, covers)
+
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.named_parameters(*_FLEX_FLUID_CASES)
+  def test_flex_fluid(self, overrides, covers):
+    """0D incompressible fluid flex with matrix-free primal CG and contact constraints."""
+    xml = """
+      <mujoco>
+        <worldbody>
+          <geom type="box" pos="0 0 -0.01" size="0.06 0.06 0.01" condim="1"/>
+          <flexcomp name="water" type="grid" dim="0" count="3 3 2"
+                    spacing="0.02 0.02 0.02" pos="0 0 0.018" radius="0.01" mass="0.144">
+            <contact selfcollide="none" condim="1" priority="1"/>
+          </flexcomp>
+          <body name="lid" pos="0 0 0.042">
+            <joint type="slide"/>
+            <geom type="box" size="0.03 0.03 0.01" mass="0.5" condim="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+    """
+    spec = mujoco.MjSpec.from_string(xml)
+    spec.flexes[0].restdensity = 1000.0
+    mjm = spec.compile()
+    test_data.override_model(mjm, overrides)
+    mjd = mujoco.MjData(mjm)
+    center = np.array([0.0, 0.0, 0.018])
+    for i in range(int(mjm.flex_vertnum[0])):
+      b = int(mjm.flex_vertbodyid[i])
+      qa = int(mjm.jnt_qposadr[mjm.body_jntadr[b]])
+      mjd.qpos[qa : qa + 3] = -0.15 * (mjm.body_pos[b] - center)
+    mujoco.mj_forward(mjm, mjd)
+    mjd.qacc_warmstart = mjd.qacc
+    m = mjw.put_model(mjm)
+    test_data.override_model(m, overrides)
+    d = mjw.put_data(mjm, mjd, nworld=2, nconmax=128, njmax=256)
     self._check_scene(mjm, m, d, covers)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
@@ -1541,6 +1586,7 @@ class DeterminismTest(parameterized.TestCase):
       *_CAPSTAN_CASES,
       *_EFFICIENCY_CASES,
       *_FLEX_VISC_CASES,
+      *_FLEX_FLUID_CASES,
     ):
       covers.update(case["covers"])
     self.assertSetEqual(covers, set(_DET_FACTORIES))
