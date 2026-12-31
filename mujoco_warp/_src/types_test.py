@@ -98,6 +98,7 @@ class TypesTest(parameterized.TestCase):
       "broadphase",
       "broadphase_filter",
       "graph_conditional",
+      "component_newton",
       "run_collision_detection",
       "run_rne_postconstraint",
       "run_qacc_smooth",

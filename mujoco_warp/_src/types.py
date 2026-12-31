@@ -1228,6 +1228,8 @@ class Option:
                              contacts matched after this value is exceeded will be ignored
     warn_overflow: overflow warning bitmask (OverflowType)
     deterministic: determinism bitmask (DeterminismType)
+    component_newton: retry unconverged components in dense discrete Newton solves with 2–8 trees.
+      Enabled by default. Unsupported configurations use the standard solver.
   """
 
   timestep: array("*", float)
@@ -1266,6 +1268,7 @@ class Option:
   contact_sensor_maxmatch: int
   warn_overflow: int
   deterministic: int
+  component_newton: bool = True
 
   @property
   def warn_overflow(self) -> int:
@@ -3413,6 +3416,11 @@ class SolverContext:
   quad_changed_count: wp.array[int]
   inertia_scale: wp.array[float]
   nsolving: Optional[wp.array] = None
+  component_retry: Optional[wp.array] = None
+  component_count: Optional[wp.array] = None
+  tree_component: Optional[wp.array] = None
+  component_rows: Optional[wp.array] = None
+  component_mask: Optional[wp.array] = None
   qfrc_smooth_eff: Optional[wp.array] = None
   # discrete integrator effective-metric scratch built before the solver loop, which may run
   # inside wp.capture_while where memory cannot be allocated (None otherwise)
