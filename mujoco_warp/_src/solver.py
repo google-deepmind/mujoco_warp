@@ -2166,6 +2166,7 @@ def _linesearch_iterative_kernel(
   newton: bool,
   components: bool = False,
   split: bool = False,
+  single: bool = False,
 ):
   Problems = component_newton.State if split else IslandProblems
   linesearch_iterative_kernel_fn = linesearch_iterative_kernel_func(
@@ -2183,7 +2184,7 @@ def _linesearch_iterative_kernel(
   )
 
   # fast math only approximates div/sqrt here; keep transcendentals out of this kernel
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=True, module_options={"fast_math": True})
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=not split, module_options={"fast_math": True})
   def kernel(
     # Model:
     nv: int,
@@ -2246,7 +2247,9 @@ def _linesearch_iterative_kernel(
       if mask != 0 and solver_niter_in[worldid] == 0:
         count = problems.ntree
     # A CPU block has one lane and visits the same trees sequentially.
-    for slot in range(0, count, wp.max(1, wp.block_dim() // 4)):
+    end = 1 if wp.static(single) else count
+    step = 1 if wp.static(single) else wp.max(1, wp.block_dim() // 4)
+    for slot in range(0, end, step):
       if wp.static(split):
         problems.slot = wp.where(count > 1, slot, -1)
       linesearch_iterative_kernel_fn(
@@ -2343,6 +2346,7 @@ def _linesearch_iterative(
       newton,
       ctx.component_retry is not None,
       split,
+      split and block_dim >= 4 * m.ntree,
     ),
     dim=d.nworld,
     inputs=[
