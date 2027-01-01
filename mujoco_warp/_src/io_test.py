@@ -1334,6 +1334,53 @@ class IOTest(parameterized.TestCase):
     self.assertEqual(mjd.nisland, 0)
     self.assertEqual(mjd.nidof, 0)
 
+  @parameterized.parameters(1, 2)
+  def test_get_data_into_islands_after_forward(self, nworld):
+    """Islands loaded by put_data are not exported with the rows of a later forward."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="3 3 .1"/>
+          <body name="ball" pos=".6 0 .099">
+            <freejoint/>
+            <geom size=".1"/>
+          </body>
+          <body name="arm" pos="0 0 .5">
+            <joint name="shoulder" axis="0 1 0" range="-90 30"/>
+            <geom type="capsule" fromto="0 0 0 .3 0 0" size=".03"/>
+          </body>
+        </worldbody>
+        <keyframe>
+          <key qpos=".6 0 .099 1 0 0 0 .55"/>
+        </keyframe>
+      </mujoco>
+    """,
+      keyframe=0,
+      nworld=nworld,
+    )
+    self.assertEqual(mjd.nisland, 2)
+
+    # lift the ball in world 0, move the arm off its stop in world 1
+    qpos = d.qpos.numpy()
+    qpos[0, 2] = 0.5
+    if nworld == 2:
+      qpos[1, 7] = 0.0
+    d.qpos.assign(qpos)
+    mjwarp.forward(m, d)
+
+    result = mujoco.MjData(mjm)
+    for worldid, nefc in enumerate((1, 4)[:nworld]):
+      mjd.qpos[:] = qpos[worldid]
+      mujoco.mj_forward(mjm, mjd)
+      mjwarp.get_data_into(result, mjm, d, world_id=worldid)
+      self.assertEqual(mjd.nefc, nefc)
+      self.assertEqual(result.nefc, nefc)
+      _assert_eq(result.efc_force, mjd.efc_force, "efc_force")
+      # forward only finds islands for the island solver and for sleeping
+      self.assertEqual(result.nisland, 0)
+      self.assertEqual(result.nidof, 0)
+
   # get_data_into only branches on cone (pyramidal vs elliptic) and discrete integrator.
   @parameterized.parameters(
     *((xml, ConeType.PYRAMIDAL, IntegratorType.EULER) for xml in _IO_TEST_MODELS),
