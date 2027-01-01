@@ -304,11 +304,12 @@ def _contact_kbimp(
   elif power == 1.0:
     imp = dmin + imp_x * (dmax - dmin)
   elif imp_x <= mid:
-    imp_y = (1.0 / wp.pow(mid, power - 1.0)) * wp.pow(imp_x, power)
-    imp = wp.clamp(dmin + imp_y * (dmax - dmin), dmin, dmax)
+    # divide by mid first because 1 / mid**(power - 1) can overflow
+    imp_y = mid * wp.pow(imp_x / mid, power)
+    imp = dmin + imp_y * (dmax - dmin)
   else:
-    imp_y = 1.0 - (1.0 / wp.pow(1.0 - mid, power - 1.0)) * wp.pow(1.0 - imp_x, power)
-    imp = wp.clamp(dmin + imp_y * (dmax - dmin), dmin, dmax)
+    imp_y = 1.0 - (1.0 - mid) * wp.pow((1.0 - imp_x) / (1.0 - mid), power)
+    imp = dmin + imp_y * (dmax - dmin)
 
   return wp.vec3(k, b, imp)
 

@@ -1728,6 +1728,72 @@ class ConstraintTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(efc_vel[0, :nefc], efc_vel[1, :nefc]))
 
+  @parameterized.product(
+    solimp=(
+      "0.99 0.5 0.01",
+      "0.5 0.99 0.01",
+      "0.5 0.99 0.01 0.5 150",  # 1 / midpoint**(power - 1) overflows in float32
+    ),
+    nworld=(1, 2),
+  )
+  def test_solimp_curve(self, solimp, nworld):
+    """Impedance follows MuJoCo's curve from solimp[0] to solimp[1], whichever is larger."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option>
+          <flag island="disable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 .1"/>
+          <body>
+            <joint type="slide" axis="0 0 1"/>
+            <geom size=".1" condim="1" priority="1" solimp="{solimp}"/>
+          </body>
+          <body pos="1 0 1">
+            <joint type="slide" axis="0 0 1" range="0 1" solimplimit="{solimp}"/>
+            <geom size=".1"/>
+          </body>
+          <body pos="2 0 1">
+            <joint name="joint" type="slide" axis="0 0 1"/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+        <equality>
+          <joint joint1="joint" solimp="{solimp}"/>
+        </equality>
+        <keyframe>
+          <key qpos=".097 -.007 .003"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      qpos[1] = [0.093, -0.003, 0.007]  # each constraint on the other side of the midpoint
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mjds.append(mjd1)
+
+    d.efc.D.fill_(wp.inf)
+    d.efc.aref.fill_(wp.inf)
+
+    mjw.forward(m, d)
+
+    for w in range(nworld):
+      mujoco.mj_forward(mjm, mjds[w])
+      self.assertEqual(mjds[w].nefc, 3)  # equality, limit, contact
+      _assert_eq(d.efc.D.numpy()[w, :3], mjds[w].efc_D, f"efc_D_world_{w}")
+      _assert_eq(d.efc.aref.numpy()[w, :3], mjds[w].efc_aref, f"efc_aref_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.efc.D.numpy()[0, :3], d.efc.D.numpy()[1, :3]))
+
   @parameterized.parameters(1, 2)
   def test_discrete_reference_constraint(self, nworld):
     """Verifies that discrete efc_aref and efc_D match MuJoCo C after forward actuation."""
