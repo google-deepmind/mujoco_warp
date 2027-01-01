@@ -1141,6 +1141,7 @@ class IslandMappingTest(absltest.TestCase):
     )
     m.opt.disableflags &= ~types.DisableBit.ISLAND
     _fwd_position(m, d)
+    island.island(m, d)
 
     # Poison all destination fields before computing mapping
     d.dof_island.fill_(-1)

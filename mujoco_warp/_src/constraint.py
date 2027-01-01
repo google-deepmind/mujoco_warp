@@ -149,6 +149,8 @@ def _zero_constraint_counts(
   nf_out: wp.array[int],
   nl_out: wp.array[int],
   nefc_out: wp.array[int],
+  nisland_out: wp.array[int],
+  nidof_out: wp.array[int],
   efc_jtdaj_nblock_out: wp.array[int],
   # Out:
   efc_nnz_out: wp.array[int],
@@ -160,6 +162,9 @@ def _zero_constraint_counts(
   nf_out[worldid] = 0
   nl_out[worldid] = 0
   nefc_out[worldid] = 0
+  # the islands of the previous rows (or of put_data) do not describe the new ones
+  nisland_out[worldid] = 0
+  nidof_out[worldid] = 0
   efc_jtdaj_nblock_out[worldid] = 0
   efc_nnz_out[worldid] = 0
 
@@ -8092,7 +8097,7 @@ def make_constraint_rows(m: types.Model, d: types.Data, island_rows: bool):
   wp.launch(
     _zero_constraint_counts,
     dim=d.nworld,
-    inputs=[d.ne, d.nf, d.nl, d.nefc, d.efc.jtdaj_nblock, efc_nnz],
+    inputs=[d.ne, d.nf, d.nl, d.nefc, d.nisland, d.nidof, d.efc.jtdaj_nblock, efc_nnz],
   )
 
   island_order = island_rows and d.njmax > 0 and island.island_rows(m)
