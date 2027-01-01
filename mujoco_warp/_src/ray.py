@@ -1110,8 +1110,7 @@ def _ray_geom_mesh_bvh(
       data_id = geom_dataid[worldid % geom_dataid.shape[0], geomid]
       if gtype == GeomType.MESH and has_reframed_meshes:
         mat = mat @ mesh_bvh_rot[data_id]
-      # Public ray API (mjw.ray / mjw.rays) preserves MuJoCo's mj_ray cull rule:
-      # rangefinder sensors and user-facing ray casts always cull back-faces.
+      # Like mj_ray, rays hit both sides of a face.
       t, n, u, v, f, geom_mesh_id = ray_mesh_with_bvh(
         bvh_ids,
         data_id,
@@ -1120,7 +1119,7 @@ def _ray_geom_mesh_bvh(
         pnt,
         vec,
         min_dist,
-        True,
+        False,
       )
       if t >= 0.0 and t < min_dist:
         return t, n

@@ -359,6 +359,47 @@ class RayTest(parameterized.TestCase):
     _assert_eq(bvh_dist_np, dist_np, "bvh dist")
     _assert_eq(bvh_normal_np, normal_np, "bvh normal")
 
+  @parameterized.parameters("warp", "optix")
+  def test_ray_mesh_back_face(self, backend):
+    """Tests that rays hit the back of a face, as in MuJoCo."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="room" vertex="-2 -2 -1 2 -2 -1 -2 2 -1 2 2 -1 -2 -2 1 2 -2 1 -2 2 1 2 2 1"/>
+          <mesh name="sheet" inertia="shell" vertex="0 -1 -1 0 1 -1 0 1 1 0 -1 1 .1 0 0" face="0 1 4 1 2 4 2 3 4 3 0 4"/>
+          <hfield name="hfield" nrow="2" ncol="2" elevation="1 2 2 1" size="1 1 .5 .5"/>
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="room" euler="0 0 20"/>
+          <geom type="mesh" mesh="sheet" pos="6 0 0" euler="0 0 10"/>
+          <geom type="hfield" hfield="hfield" pos="0 6 0"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    rc = mjw.create_render_context(mjm, backend=backend)
+    if rc.backend != backend:
+      self.skipTest("OptiX is unavailable")
+
+    for name, pnt_np, vec_np, geom in (
+      ("inside the room", (0.1, 0.2, 0.3), (1.0, 0.2, 0.1), 0),
+      ("front of the sheet", (9.0, 0.2, 0.1), (-1.0, 0.0, 0.0), 1),
+      ("back of the sheet", (4.0, 0.2, 0.1), (1.0, 0.0, 0.0), 1),
+      ("under the hfield surface", (0.2, 6.1, 0.1), (0.1, 0.1, 1.0), 2),
+    ):
+      mj_geomid, mj_normal = np.zeros(1, dtype=np.int32), np.zeros(3)
+      mj_dist = mujoco.mj_ray(mjm, mjd, np.array(pnt_np), np.array(vec_np), None, 1, -1, mj_geomid, mj_normal)
+      _assert_eq(mj_geomid[0], geom, f"mj_ray geom_id {name}")
+
+      pnt = wp.array([wp.vec3(*pnt_np)], dtype=wp.vec3).reshape((1, 1))
+      vec = wp.array([wp.vec3(*vec_np)], dtype=wp.vec3).reshape((1, 1))
+      for label, ray_rc in (("no bvh", None), ("bvh", rc)):
+        dist, geomid, normal = mjw.ray(m, d, pnt, vec, rc=ray_rc)
+        _assert_eq(geomid.numpy()[0, 0], geom, f"{label} geom_id {name}")
+        _assert_eq(dist.numpy()[0, 0], mj_dist, f"{label} dist {name}")
+        _assert_eq(normal.numpy()[0, 0], mj_normal, f"{label} normal {name}")
+
   def test_ray_hfield(self):
     mjm, mjd, m, d = test_data.fixture("ray.xml")
 

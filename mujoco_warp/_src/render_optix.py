@@ -582,9 +582,7 @@ def create_ray_pipeline(scene: OptixScene, geom_ray_types: Tuple[int, ...]):
 
     # the closest hit may be on a geom the ray excludes: continue past it
     while intersects_cell and tmin <= tmax:
-      query = wo.accel_query_ray(
-        ias, origin, ray_dir, tmax, tmin, _GEOM_MASK, wp.uint32(wp.static(int(wo.RayFlags.CULL_BACK_FACING_TRIANGLES)))
-      )
+      query = wo.accel_query_ray(ias, origin, ray_dir, tmax, tmin, _GEOM_MASK, wp.uint32(0))
       if not query.result:
         break
       gi = int(query.instance_id) - worldid * ngeom
@@ -618,5 +616,5 @@ def create_ray_pipeline(scene: OptixScene, geom_ray_types: Tuple[int, ...]):
     geomid_out[worldid, rayid] = min_geomid
     normal_out[worldid, rayid] = min_normal
 
-  # mj_ray culls back faces of meshes only
+  # like mj_ray, rays hit both sides of a face
   return create_pipeline(scene, ray_kernel, geom_ray_types, cull_backfaces=False)
