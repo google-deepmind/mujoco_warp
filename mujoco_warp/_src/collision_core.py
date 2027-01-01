@@ -144,6 +144,32 @@ def hillclimb_hull(geom: Geom, local_dir: wp.vec3, imax: int, max_dist: float) -
 
 
 @wp.func
+def hillclimb_hull_steps(geom: Geom, local_dir: wp.vec3, imax: int) -> int:
+  """Same as hillclimb_hull, but does not stop at vertices a few nanometers apart.
+
+  The float32 supports of such vertices are equal. This climb ranks a neighbor by the step from the
+  current vertex instead, which keeps its precision.
+  """
+  # only accept steps above the rounding error (4 * 2^-24), otherwise the climb can cycle
+  min_step = 3.0e-7 * wp.abs(local_dir)
+  prev = int(-1)
+  best = geom.graphvert[geom.vertadr + imax]
+  while imax != prev:
+    prev = imax
+    blk = geom.hullblk[geom.hullvertadr + imax]
+    for b in range(blk[0], blk[1]):
+      ev = geom.hulledge_vert[b]
+      ids = geom.hulledge_id[b]
+      for k in range(4):
+        vert = wp.vec3(ev[k], ev[4 + k], ev[8 + k])
+        edge = vert - best
+        if wp.dot(local_dir, edge) > wp.dot(min_step, wp.abs(edge)):
+          best = vert
+          imax = ids[k]
+  return imax
+
+
+@wp.func
 def make_gjk_geom(
   # Model:
   geom_dataid: wp.array2d[int],

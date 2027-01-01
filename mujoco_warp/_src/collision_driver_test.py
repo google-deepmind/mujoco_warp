@@ -1220,6 +1220,65 @@ class CollisionTest(parameterized.TestCase):
     mjm, mjd, m, d = test_data.fixture(xml=self._FIXTURES[fixture])
     self._assert_plane_mesh_contacts(mjm, mjd, m, d)
 
+  @parameterized.parameters(1, 2)
+  def test_plane_mesh_near_duplicate_vertices(self, nworld):
+    """The hull climb must not stop at vertices whose float32 supports are equal."""
+    # every vertex is repeated about 10 nm away
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="mesh" vertex="
+            0.014 -0.026 -0.027  0.01400002 -0.02599998 -0.02700001
+            -0.033 -0.015 -0.027  -0.03299998 -0.015 -0.02700001
+            0.026 0.052 0.013  0.02600002 0.05200001 0.013
+            0.044 0.044 -0.015  0.04399999 0.04399998 -0.01500002
+            -0.082 -0.03 -0.008  -0.08200001 -0.02999998 -0.00799998
+            0.061 -0.042 0.011  0.061 -0.04200002 0.01099999
+            -0.098 -0.011 0.001  -0.09800001 -0.011 0.00099999"/>
+        </asset>
+        <worldbody>
+          <geom type="plane" size="0 0 .01"/>
+          <body>
+            <freejoint/>
+            <geom type="mesh" mesh="mesh"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    # the lowest vertex is 1 mm below the plane
+    qpos = np.array(
+      [
+        [0.0, 0.0, 0.03525, 0.334, 0.026, -0.649, 0.683],
+        [0.0, 0.0, 0.04045, 0.4, -0.831, 0.127, -0.364],
+      ]
+    )[:nworld]
+    d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    mjw.collision(m, d)
+
+    nacon = d.nacon.numpy()[0]
+    worldid = d.contact.worldid.numpy()[:nacon]
+    ncon = []
+    for world in range(nworld):
+      mjd.qpos[:] = qpos[world]
+      mujoco.mj_forward(mjm, mjd)
+      conid = np.flatnonzero(worldid == world)
+      self.assertGreater(mjd.ncon, 0)
+      self.assertLen(conid, mjd.ncon)
+      _assert_eq(d.contact.dist.numpy()[conid], mjd.contact.dist, "dist")
+      _assert_eq(d.contact.pos.numpy()[conid], mjd.contact.pos, "pos")
+      _assert_eq(d.contact.frame.numpy()[conid].reshape(-1, 9), mjd.contact.frame, "frame")
+      ncon.append(mjd.ncon)
+    if nworld == 2:
+      self.assertNotEqual(ncon[0], ncon[1])
+
   def test_plane_mesh_center_filter(self):
     """Rejects vertices above the mesh center (mutant: without_mesh_center_filter)."""
     xml = self._FIXTURES["mesh_plane_complex"].replace('pos="0.0 2.0 0.0"', 'pos="0.0 2.0 -0.1"')

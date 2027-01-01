@@ -21,7 +21,7 @@ from mujoco_warp._src.collision_core import CollisionContext
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import contact_params
 from mujoco_warp._src.collision_core import geom_collision_pair
-from mujoco_warp._src.collision_core import hillclimb_hull
+from mujoco_warp._src.collision_core import hillclimb_hull_steps
 from mujoco_warp._src.collision_core import mesh_extrema_index
 from mujoco_warp._src.collision_core import mesh_outline_support
 from mujoco_warp._src.collision_core import write_contact
@@ -141,8 +141,7 @@ def plane_convex(plane_normal: wp.vec3, plane_pos: wp.vec3, convex: Geom, margin
     vert_globalid = convex.graphadr + 2 + numvert
 
     imax = convex.extrema[convex.dataid, mesh_extrema_index(local_dir)]
-    max_support = wp.dot(local_dir, convex.graphvert[convex.vertadr + imax])
-    imax = hillclimb_hull(convex, local_dir, imax, max_support)
+    imax = hillclimb_hull_steps(convex, local_dir, imax)
     vertindex = convex.graph[vert_globalid + imax]
 
   if vertindex < 0:
