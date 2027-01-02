@@ -779,7 +779,7 @@ class DeterminismTest(parameterized.TestCase):
     m = mjw.put_model(mjm)
     test_data.override_model(m, overrides)
     d = mjw.put_data(mjm, mjd, nworld=2, nconmax=128, njmax=256)
-    self._check_scene(mjm, m, d, covers)
+    self._check_scene(mjm, m, d, covers, replay=True)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(
